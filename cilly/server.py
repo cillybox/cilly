@@ -3395,6 +3395,7 @@ class App:
             "vm_notes": pol.get("vm_notes", True),
             "dash_check": pol.get("dash_check", False),
             "keep_plan": pol.get("keep_plan", False),
+            "keep_memory": pol.get("keep_memory", False),
             "managed_settings": pol.get("managed_settings", {}),
         }
         if "mcp_servers" in body:

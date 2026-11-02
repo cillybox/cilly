@@ -1016,6 +1016,11 @@ class ServerTests(unittest.TestCase):
             st, _, _ = self.req("PUT", "/api/policy", {"policy": pol}, headers=self.auth())
             self.assertEqual(st, 200)
             self.assertNotIn("About this machine", self.app.policy_for(ag)["claude_md"])
+            pol["keep_memory"] = True  # the toggle has to survive the save round-trip
+            st, _, _ = self.req("PUT", "/api/policy", {"policy": pol}, headers=self.auth())
+            self.assertEqual(st, 200)
+            self.assertTrue(json.loads(self.req("GET", "/api/policy", headers=self.auth())[2])["policy"]["keep_memory"])
+            self.assertIn("# Memory (added by cilly)", self.app.policy_for(ag)["claude_md"])  # and reaches the agent
         finally:
             self.app.manager.delete(ag.id)
         repo = vm_notes({"repo": "me/app", "mode": "persistent", "research_agent": "abcd1234",
