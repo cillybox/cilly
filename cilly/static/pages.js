@@ -431,6 +431,7 @@ VIEWS.policy = {
     P.notes = sw(true, (on, b) => { setSw(b, on); P.dirty = true; renderBar(); });
     P.dash = sw(false, (on, b) => { setSw(b, on); P.dirty = true; renderBar(); });
     P.plan = sw(false, (on, b) => { setSw(b, on); P.dirty = true; renderBar(); });
+    P.mem = sw(false, (on, b) => { setSw(b, on); P.dirty = true; renderBar(); });
     P.useRec = el("button", { class: "btn small", type: "button", disabled: true, onclick: () => addRecommended() }, "Add recommended rules…");
     P.bar = el("div", { class: "save-bar" });
     P.failed = el("div", { hidden: true });
@@ -446,7 +447,10 @@ VIEWS.policy = {
           toggle(P.dash, "Check for em and en dashes", "Each file Claude writes is checked, and it is asked to fix them."),
           toggle(P.plan, "Keep the plan through compaction", "Agents keep their plan in ~/plan.md, and it comes back each time a long conversation is compacted.",
             infoTip("Adds rules to CLAUDE.md on keeping ~/plan.md and briefing subagents, and a managed hook that puts the plan back into the "
-              + "conversation after each compaction. Useful for long tasks, and on local models, which compact often.")))),
+              + "conversation after each compaction. Useful for long tasks, and on local models, which compact often.")),
+          toggle(P.mem, "Keep memory accurate", "Agents keep what's true now in ~/memory.md, it comes back each session and after a compaction, and a check they put in ~/.claude/memory-check runs at the start.",
+            infoTip("Adds memory rules to CLAUDE.md and a managed hook (on start, resume and compaction) that puts ~/memory.md back into the "
+              + "conversation and runs ~/.claude/memory-check if the agent made one. An agent's own hooks can't do this, because cilly allows only its managed hooks.")))),
       claudemd: el("div", { class: "stack" },
       el("div", { class: "section-title" }, "CLAUDE.md ", el("span", { class: "muted" }, "Instructions and code style for every agent")), P.md,
       el("div", { class: "row" }, P.useRec)),
@@ -629,6 +633,7 @@ VIEWS.policy = {
       setSw(P.notes, policy.vm_notes !== false);
       setSw(P.dash, !!policy.dash_check);
       setSw(P.plan, !!policy.keep_plan);
+      setSw(P.mem, !!policy.keep_memory);
       P.ms.value = JSON.stringify(policy.managed_settings || {}, null, 2);
       P.mcp.value = Object.keys(mcp_servers || {}).length ? JSON.stringify(mcp_servers, null, 2) : "";
       P.lib = mcp_servers || {}; P.keys = mcp_keys || {}; P.mcpEdited = false;
@@ -656,7 +661,8 @@ VIEWS.policy = {
     try { mcp = JSON.parse(P.mcp.value.trim() || "{}"); } catch { toast("MCP servers are not valid JSON.", true); return; }
     try {
       const r = await api("PUT", "/api/policy", { policy: { permission_mode: P.mode, claude_md: P.md.value, vm_notes: P.notes.classList.contains("on"),
-        dash_check: P.dash.classList.contains("on"), keep_plan: P.plan.classList.contains("on"), managed_settings: ms }, mcp_servers: mcp });
+        dash_check: P.dash.classList.contains("on"), keep_plan: P.plan.classList.contains("on"),
+        keep_memory: P.mem.classList.contains("on"), managed_settings: ms }, mcp_servers: mcp });
       P.dirty = false;
       await P.refreshMcp(); P.mcpEdited = false; P.renderBar();
       toast(`Saved. Applied live to ${plural(r.applied_to_running_agents, "running agent")}. Others get it at their next start.`);

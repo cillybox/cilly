@@ -219,6 +219,7 @@ DEFAULT_CONFIG: dict = {
         "claude_md": CLAUDE_MD_DEFAULT,
         "dash_check": False,  # check each file Claude writes for em and en dashes (DASH_CHECK)
         "keep_plan": False,  # a plan in ~/plan.md that comes back after each compaction (KEEP_PLAN)
+        "keep_memory": False,  # ~/memory.md back each session and ~/.claude/memory-check run at start (KEEP_MEMORY)
         "managed_settings": {
             "allowManagedHooksOnly": True,
             "allowManagedPermissionRulesOnly": True,
@@ -641,6 +642,25 @@ KEEP_PLAN = {"matcher": "compact", "hooks": [{"type": "command", "timeout": 10, 
     'head -c 8000 "$f"; fi; exit 0')}]}
 
 
+# Keep memory accurate across sessions: rules in CLAUDE.md, and a managed hook that runs at the start of
+# every session (and after a compaction, since an agent's own hooks can't, with allowManagedHooksOnly).
+# It puts ~/memory.md back into the conversation and runs ~/.claude/memory-check if the agent made one,
+# so a staleness check runs even on a fresh start, not only after a compaction.
+KEEP_MEMORY_MD = """# Memory (added by cilly)
+
+- Keep what's true right now in ~/memory.md, overwritten in place, never dated copies. It comes back at the start of each session and after a compaction, so carry on from it.
+- Store durable facts in your memory files. Don't store a fact a config or a lookup can answer; store where to check it instead.
+- Save a correction the moment you learn it. Put "Verified: YYYY-MM-DD" on any fact about live state.
+- When a long conversation is compacted, keep the decisions and why, file paths, IDs, and anything the owner approved or rejected.
+- A memory check runs at the start of a session and after a compaction. Act on what it flags before you trust a live-state memory.
+- Propose cleanups and let the owner approve them. Don't delete a memory on your own.
+- A check you want run each session goes in ~/.claude/memory-check, executable. cilly runs it and shows its output; it only reads, never edits.
+"""
+KEEP_MEMORY = {"matcher": "startup|resume|compact", "hooks": [{"type": "command", "timeout": 15, "command": (
+    'm="$HOME/memory.md"; if [ -f "$m" ]; then echo "Your memory, from ~/memory.md:"; head -c 8000 "$m"; echo; fi; '
+    'c="$HOME/.claude/memory-check"; if [ -x "$c" ]; then echo "Memory check:"; "$c" 2>&1 | head -c 4000; fi; exit 0')}]}
+
+
 def effective_policy(cfg: dict) -> dict:
     """The policy as sent to agents: if the mode is not bypass, also lock
     bypass mode off so a nested `claude --dangerously-skip-permissions`
@@ -658,6 +678,12 @@ def effective_policy(cfg: dict) -> dict:
         hooks = ms.setdefault("hooks", {})
         if isinstance(hooks, dict):
             hooks["SessionStart"] = list(hooks.get("SessionStart") or []) + [copy.deepcopy(KEEP_PLAN)]
+    if pol.pop("keep_memory", False):
+        md = (pol.get("claude_md") or "").rstrip("\n")
+        pol["claude_md"] = (md + "\n\n" if md else "") + KEEP_MEMORY_MD
+        hooks = ms.setdefault("hooks", {})
+        if isinstance(hooks, dict):
+            hooks["SessionStart"] = list(hooks.get("SessionStart") or []) + [copy.deepcopy(KEEP_MEMORY)]
     if pol["permission_mode"] != "bypassPermissions":
         ms.setdefault("permissions", {})["disableBypassPermissionsMode"] = "disable"
     return pol
@@ -676,6 +702,8 @@ def validate(cfg: dict) -> None:
         raise ValueError("claude_policy.dash_check must be true or false")
     if not isinstance(pol.get("keep_plan", False), bool):
         raise ValueError("claude_policy.keep_plan must be true or false")
+    if not isinstance(pol.get("keep_memory", False), bool):
+        raise ValueError("claude_policy.keep_memory must be true or false")
     if not isinstance(pol.get("managed_settings", {}), dict):
         raise ValueError("claude_policy.managed_settings must be a JSON object")
     if len(json.dumps(pol.get("managed_settings", {}))) > 200_000:

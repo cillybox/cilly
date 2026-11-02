@@ -321,6 +321,41 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             C.validate(c)
 
+    def test_keep_memory_adds_rules_and_a_hook_at_session_start(self):
+        c = self.cfg()
+        c["claude_policy"]["claude_md"] = "# Mine\n\n- Be brief.\n"
+        c["claude_policy"]["managed_settings"]["hooks"] = {"SessionStart": [{"matcher": "startup", "hooks": []}]}
+        off = C.effective_policy(c)
+        self.assertNotIn("memory.md", json.dumps(off))  # off by default
+        c["claude_policy"]["keep_memory"] = True
+        C.validate(c)
+        eff = C.effective_policy(c)
+        self.assertNotIn("keep_memory", eff)  # not a Claude Code setting
+        self.assertTrue(eff["claude_md"].startswith("# Mine\n\n- Be brief.\n\n# Memory (added by cilly)\n"))  # after yours
+        self.assertIn("~/memory.md", eff["claude_md"])
+        start = eff["managed_settings"]["hooks"]["SessionStart"]
+        self.assertEqual([h["matcher"] for h in start], ["startup", "startup|resume|compact"])  # yours kept, and on every start
+        # the command, as Claude Code runs it: ~/memory.md comes back, and ~/.claude/memory-check runs if the agent made one
+        cmd = start[1]["hooks"][0]["command"]
+        with tempfile.TemporaryDirectory() as home:
+            run = lambda: subprocess.run(cmd, shell=True, capture_output=True, text=True, env=dict(os.environ, HOME=home))  # noqa: E731
+            self.assertEqual((run().returncode, run().stdout), (0, ""))  # nothing yet
+            with open(os.path.join(home, "memory.md"), "w") as f:
+                f.write("- rank 1 at 0 XP\n" + "x" * 20000)
+            r = run()
+            self.assertEqual(r.returncode, 0)
+            self.assertTrue(r.stdout.startswith("Your memory, from ~/memory.md:\n- rank 1 at 0 XP\n"))
+            self.assertLess(len(r.stdout), 8200)  # a big file doesn't fill the fresh context
+            os.makedirs(os.path.join(home, ".claude"))
+            chk = os.path.join(home, ".claude", "memory-check")
+            with open(chk, "w") as f:
+                f.write("#!/bin/sh\necho '2 memories look stale'\n")
+            os.chmod(chk, 0o755)
+            self.assertIn("Memory check:\n2 memories look stale", run().stdout)  # the agent's own check runs
+        c["claude_policy"]["keep_memory"] = 1
+        with self.assertRaises(ValueError):
+            C.validate(c)
+
     def test_the_dash_check_is_a_managed_hook(self):
         c = self.cfg()
         c["claude_policy"]["managed_settings"]["hooks"] = {"PostToolUse": [{"matcher": "Bash", "hooks": []}]}
