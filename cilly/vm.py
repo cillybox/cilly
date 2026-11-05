@@ -469,10 +469,11 @@ def _atomic_write(path: str, data: bytes, mode: int = 0o600) -> None:
         raise
 
 
-CHAT_CAP = 20 * 1024 * 1024  # per agent; past this, chat stops growing (the log keeps going)
+CHAT_CAP = 20 * 1024 * 1024  # per agent; past this, chat.jsonl is trimmed to the recent window and keeps going
 MESSAGE_KEPT = 2000          # characters of your message kept in the task record; a longer one gets its own file
 TASKS_KEPT = 200             # task records per agent
-CHAT_RECENT = 5000           # events kept in memory per agent for the chat view
+CHAT_RECENT = 5000           # events kept in memory per agent for the chat view, and kept on disk after a trim
+CHAT_TRIM_NOTICE = "Older chat here was trimmed to keep this agent's chat going. The full log still has everything."
 SESSION_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")  # Claude Code session ids
 _CHAT_STR = {"text": 20000, "id": 64, "tool": 64, "verb": 20, "target": 500, "summary": 300, "file": 500,
              "detail": 4000, "out": 2000, "parent": 64, "sub": 64, "desc": 200, "last": 64}
@@ -644,6 +645,7 @@ class Agent:
         self.chat_lock = threading.Lock()
         self.chat_recent: list | None = None  # newest chat events (loaded from chat.jsonl on first use)
         self.chat_seq = 0
+        self.chat_rotated = False     # chat.jsonl was trimmed at least once this run (so the notice shows once)
         self.hide: frozenset = frozenset()  # secret values sent to this VM (RAM only): hidden in what it sends back
         self.summary_at = 0.0         # when the last summary was stored (monotonic)
         self.summary_next: str | None = None  # a newer one, waiting for SUMMARY_GAP to pass
@@ -2159,7 +2161,13 @@ class Manager:
             except FileNotFoundError:
                 size = 0
             if size > CHAT_CAP:
-                return  # full: the agent log still has everything
+                # Full: trim the file back to the recent window and carry on, instead of freezing
+                # chat for the life of the agent.  Nothing the chat view shows is lost (it serves the
+                # same window from memory), and the agent log still has everything.  Say so once.
+                self._chat_rewrite(path, a.chat_recent)
+                if not a.chat_rotated:
+                    a.chat_rotated = True
+                    clean = [{"k": "status", "text": CHAT_TRIM_NOTICE}] + clean
             ts = _now()
             lines = []
             for e in clean:
@@ -2171,6 +2179,24 @@ class Manager:
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
             with os.fdopen(fd, "a") as f:
                 f.write("\n".join(lines) + "\n")
+
+    @staticmethod
+    def _chat_rewrite(path: str, records: list) -> None:
+        """Rewrite chat.jsonl to just these records, atomically.  Call with a.chat_lock held.  A temp
+        file in the same folder is renamed over the path, so a symlink left in its place is replaced,
+        never followed, and a crash leaves the old file whole."""
+        body = ("\n".join(json.dumps(r) for r in records) + "\n") if records else ""
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".chat-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(body)
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
     @staticmethod
     def _chat_load(a: Agent) -> None:

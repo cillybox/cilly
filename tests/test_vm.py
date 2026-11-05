@@ -1107,6 +1107,40 @@ class DeliverTests(ManagerCase):
             self.assertEqual(self.a.queue[0]["id"], t["id"])
 
 
+class ChatTrimTests(ManagerCase):
+    """Past the cap, chat.jsonl is trimmed to the recent window and keeps going, instead of freezing
+    the chat for the life of the agent."""
+
+    def test_chat_keeps_going_past_the_cap(self):
+        from unittest import mock
+        V, a, tid = self.V, self.a, "aaaa0001"
+        a.meta.setdefault("tasks", []).append({"id": tid, "state": "running", "instructions": "x"})
+        path = os.path.join(a.paths.vm_dir, "chat.jsonl")
+        seen, last = [], 0
+        with mock.patch.object(V, "CHAT_CAP", 8192), mock.patch.object(V, "CHAT_RECENT", 10):
+            for i in range(120):
+                self.mgr._on_chat(a, {"type": "chat", "task": tid, "events": [{"k": "text", "text": f"line {i} " + "x" * 300}]})
+                self.assertLess(os.path.getsize(path), 8192 + 2000)  # never grows without bound
+                r = self.mgr.read_chat(a.id, after=last)
+                seen += r["events"]
+                last = r["last"]
+        texts = [e for e in seen if e["k"] == "text"]
+        notices = [e for e in seen if e["k"] == "status" and e["text"] == V.CHAT_TRIM_NOTICE]
+        self.assertEqual(len(texts), 120)  # nothing dropped: every reply kept coming through
+        self.assertEqual(len(notices), 1)  # the trim is said once, not on every rotation
+        self.assertTrue(a.chat_rotated)
+        seqs = [e["seq"] for e in seen]
+        self.assertEqual(seqs, sorted(seqs))
+        self.assertEqual(len(seqs), len(set(seqs)))  # strictly increasing, never reused across a rewrite
+        # a cold panel reloads the trimmed file without trouble and sees the recent window
+        with mock.patch.object(V, "CHAT_RECENT", 10):
+            a.chat_recent = None
+            back = self.mgr.read_chat(a.id)["events"]
+        self.assertLessEqual(len(back), 10)
+        self.assertEqual(back[-1]["text"], "line 119 " + "x" * 300)
+        self.assertEqual(back[-1]["seq"], seqs[-1])
+
+
 class AtomicWriteTests(unittest.TestCase):
     def test_two_threads_saving_at_once(self):
         """meta.json is saved from several threads; with one shared temporary name, one write could
