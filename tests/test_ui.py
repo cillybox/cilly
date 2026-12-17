@@ -42,6 +42,37 @@ Object.defineProperty(globalThis, "navigator", { value: {}, configurable: true }
 const find = (n, cls) => n.className.split(" ").includes(cls) ? n : n.kids.map((k) => find(k, cls)).find(Boolean);
 """
 
+# The Sandbox tab rendered for an agent: calls to the API and toasts are recorded, and helpers look into what it drew.
+SANDBOX = r"""
+const calls = [];
+globalThis.api = async (m, u, b) => { calls.push([m, u, b]); return {}; };
+toast = (t, bad) => calls.push(["toast", t, !!bad]); loadState = async () => {}; pollAgent = () => {}; pollInbox = async () => {};
+confirmModal = async () => true; go = (view, o) => calls.push(["go", view, o]);
+document.activeElement = document.body;
+const all = (n, pred, out = []) => { if (n instanceof Node) { if (pred(n)) out.push(n); n.kids.forEach((k) => all(k, pred, out)); } return out; };
+const byCls = (n, cls) => all(n, (x) => x.className.split(" ").includes(cls));
+const button = (n, text) => all(n, (x) => x.tag === "button" && x.textContent === text)[0];
+const settle = () => new Promise((r) => setTimeout(r));
+const sandboxState = (role, a, more) => Object.assign({ role, agents_list: [a], images: [], projects: [{ id: "p1", name: "Lantern", allow: ["proj.example.com"] }],
+  vm_defaults: { max_cpus: 8, max_memory_mb: 16384, max_disk_gb: 200, task_timeout_minutes: 120 }, secret_names: { agents: {}, research: [] },
+  mcp_servers: { gh: { type: "http", hosts: ["mcp.example.com"], secrets: [] } }, plugins: {}, skills: {}, setup: { allow: ["github.com", "pypi.org"] },
+  egress_ports: [443], permission_mode: "bypassPermissions", policy_version: 1 }, more);
+const agent = (more) => Object.assign({ id: "a1", name: "coder", state: "ready", running: true, mode: "persistent", has_disk: true, profile: "coding", tasks: [],
+  cpus: 2, memory_mb: 4096, disk_gb: 40, egress_extra: [], selftest: {} }, more);
+// renders the tab as the page does: a new view when the agent changes, the same one while it stays
+function sandbox(a, role = "owner", blocked = [], more) {
+  STATE = sandboxState(role, a, more);
+  EXTRA[a.id] = { deliveries: [], denials: blocked };
+  if (!AV || AV.id !== a.id) AV = { id: a.id, pane: new Node("div") };
+  renderSandbox(a);
+  return AV.pane;
+}
+const cards = () => byCls(AV.pane, "sbx-card");
+const card = (title) => cards().find((c) => find(c, "sbx-title").textContent === title);
+const summary = (title) => find(card(title), "sbx-sum").textContent;
+const isOpen = (title) => !!find(card(title), "sbx-body");
+const rows = (title) => byCls(card(title), "sbx-kv").map((r) => r.kids[0].kids[0].textContent);
+"""
 
 def read(path: str) -> str:
     with open(path, encoding="utf-8") as f:
@@ -456,21 +487,174 @@ class UiTests(unittest.TestCase):
         self.assertEqual(got["ages"], ["05:03", "3 d", "3 w", "5 mo", "3 y", ""])
         self.assertEqual(got["counts"], ["2 folders, 4 files", "1 file", "Empty"])
 
-    def test_self_test_collapses_to_a_summary(self):
-        got = self.run_js("""
-          AV = { id: "a1" };
-          const names = (st) => { const a = { id: "a1", selftest: st }; const s = selftestSection(a, selftestList(a));
-            const grid = find(s, "check-grid"); return [s.kids[0].textContent, grid.kids.map((k) => k.textContent)]; };
-          const ok = Object.fromEntries([1, 2, 3, 4, 5, 6].map((i) => [`check ${i}`, true]));
-          const out = [names(ok), names({ ...ok, "check 6": false })];
-          AV.stOpen = true;
-          out.push(names(ok)[1].length);
+    def test_the_sandbox_card_summaries(self):
+        got = self.run_js(SANDBOX + """
+          const checks = (bad) => Object.fromEntries(Array.from({ length: 15 }, (_, i) => [`check ${i + 1}`, !bad.includes(i + 1)]));
+          const hosts = Array.from({ length: 12 }, (_, i) => `h${i}.example.com`);
+          const out = {};
+          sandbox(agent({ egress_extra: hosts, selftest: checks([]) }));
+          out.quiet = [summary("Network"), summary("Self-test"), summary("MCP servers, plugins and skills"), !!find(card("Self-test"), "ok")];
+          const blocked = ["a.example.com", "b.example.com", "c.example.com"].map((host) => ({ host, port: 443, count: 2, last: "2026-12-17T10:00:00Z" }));
+          sandbox(agent({ id: "a2", egress_extra: hosts, selftest: checks([4, 9]), mcp: ["gh"], plugins: ["p"], skills: ["s"] }), "owner", blocked);
+          out.alert = [summary("Network"), summary("Self-test"), find(card("Self-test"), "sbx-fail").textContent, summary("MCP servers, plugins and skills"),
+            find(card("Network"), "sbx-alert").textContent];
+          // where the hosts come from: an MCP server's and its project's count too
+          sandbox(agent({ id: "a3", egress_extra: ["one.example.com"], project: "p1", mcp: ["gh"] }));
+          out.counted = summary("Network");
+          sandbox(agent({ id: "a4", egress_extra: ["one.example.com"] }));
+          out.one = [summary("Network"), summary("Self-test")];
+          sandbox(agent({ id: "a5" }));
+          out.none = summary("Network");
+          sandbox(agent({ id: "a6", profile: "research", mcp: ["gh"] }));
+          out.research = [cards().map((c) => find(c, "sbx-title").textContent), summary("Network"), summary("MCP servers"), !!find(card("Network"), "sbx-chev")];
           console.log(JSON.stringify(out));
         """)
-        self.assertEqual(got[0], ["Self-testAll 6 passed, last bootShow all 6", ["✓check 1", "✓check 2", "✓check 3", "✓check 4"]])
-        self.assertEqual(got[1][0], "Self-test1 of 6 failed, last bootShow fewer")  # a failure opens the list, failures first
-        self.assertEqual(got[1][1][0], "✗check 6")
-        self.assertEqual(got[2], 6)
+        self.assertEqual(got["quiet"], ["Global allowlist plus 12 extra hosts", "All 15 passed, last boot", "None turned on", True])
+        self.assertEqual(got["alert"], ["Global allowlist plus 13 extra hosts3 blocked requests", "13 of 15 passed, last bootcheck 4", "check 4", "3 on",
+                                        "3 blocked requests"])
+        self.assertEqual(got["counted"], "Global allowlist plus 3 extra hosts")
+        self.assertEqual(got["one"], ["Global allowlist plus 1 extra host", "Not run yet"])
+        self.assertEqual(got["none"], "Global allowlist only")
+        self.assertEqual(got["research"], [["Network", "Self-test", "Instructions", "MCP servers", "Machine", "Limits"], "Open web", "1 on", False])
+
+    def test_a_sandbox_card_opens_when_it_needs_you_and_remembers_your_choice(self):
+        got = self.run_js(SANDBOX + """
+          const blocked = [{ host: "a.example.com", port: 443, count: 2, last: "2026-12-17T10:00:00Z" }];
+          const open = () => ["Network", "Self-test", "MCP servers, plugins and skills"].map(isOpen);
+          const a = agent({ selftest: { "check 1": true, "check 2": true } }), b = agent({ id: "b1", selftest: { "check 1": false, "check 2": true } });
+          const out = [];
+          sandbox(a); out.push(open());  // nothing needs you: all closed
+          sandbox(a, "owner", blocked); out.push(open());  // a blocked request opens Network
+          find(card("Network"), "sbx-head").fire("click"); out.push(open());  // you closed it
+          sandbox(a, "owner", blocked.concat([{ ...blocked[0], host: "b.example.com" }])); out.push(open());  // and it stays closed
+          find(card("MCP servers, plugins and skills"), "sbx-head").fire("click"); out.push(open());
+          sandbox(b); out.push(open());  // a failed check opens Self-test, and the other agent's choices aren't this one's
+          AV = null; sandbox(a, "owner", blocked); out.push(open());  // back on the first agent: as you left it
+          out.push(find(card("Network"), "sbx-title").attrs["aria-expanded"], find(card("MCP servers, plugins and skills"), "sbx-title").attrs["aria-expanded"]);
+          console.log(JSON.stringify(out));
+        """)
+        self.assertEqual(got, [[False, False, False], [True, False, False], [False, False, False], [False, False, False], [False, False, True],
+                               [False, True, False], [False, False, True], "false", "true"])
+
+    def test_the_network_card_lists_blocked_requests_first_then_the_host_chips(self):
+        got = self.run_js(SANDBOX + """
+          const blocked = [{ host: "repo.example.com", port: 443, count: 7, last: "2026-12-17T10:00:00Z" }];
+          const a = agent({ egress_extra: ["own.example.com"], project: "p1", mcp: ["gh"] });
+          sandbox(a, "owner", blocked);
+          const net = card("Network"), body = find(net, "sbx-body");
+          const out = { parts: byCls(body, "sbx-sub").map((s) => s.kids[0].textContent),
+            chips: byCls(net, "sbx-host").map((c) => [c.kids[0].textContent, !!find(c, "sbx-x"), (find(c, "sbx-from") || { textContent: "" }).textContent]),
+            row: byCls(find(net, "blocked-row"), "btn").map((b) => b.textContent), tip: find(find(net, "sbx-head"), "tip-box").textContent };
+          find(net, "sbx-x").fire("click");
+          button(net, "project").fire("click");
+          button(net, "Allow").fire("click");
+          button(net, "Deny").fire("click");
+          await settle();
+          const add = find(net, "sbx-add").kids[0];
+          add.value = "  docs.example.com "; add.fire("keydown", { key: "Enter" });
+          await settle();
+          out.calls = calls.filter((c) => c[0] !== "toast");
+          out.cleared = add.value;
+          // a paired device: Allow and Deny, no Everywhere…, and the add field keeps to the standard ports
+          calls.length = 0; AV = null;
+          sandbox(a, "device", blocked);
+          out.device = byCls(find(card("Network"), "blocked-row"), "btn").map((b) => b.textContent);
+          const dadd = find(card("Network"), "sbx-add").kids[0];
+          dadd.value = "ssh.example.com:22"; dadd.fire("keydown", { key: "Enter" });
+          dadd.value = "ok.example.com"; dadd.fire("keydown", { key: "Enter" });
+          await settle();
+          out.deviceCalls = calls.filter((c) => c[0] !== "toast" || c[2]);
+          console.log(JSON.stringify(out));
+        """)
+        self.assertEqual(got["parts"], ["Blocked requests", "Extra hosts", "Global allowlist"])
+        self.assertEqual(got["chips"], [["mcp.example.com", False, "MCP"], ["proj.example.com", False, "project"], ["own.example.com", True, ""]])
+        self.assertEqual(got["row"], ["Allow", "Deny", "Everywhere…"])
+        self.assertIn("Only allowlisted sites are reachable", got["tip"])
+        self.assertEqual(got["calls"], [["POST", "/api/agents/a1/disallow", {"host": "own.example.com"}], ["go", "project", {"projectId": "p1"}],
+                                        ["POST", "/api/agents/a1/allow", {"host": "repo.example.com", "scope": "agent"}],
+                                        ["POST", "/api/agents/a1/denials/dismiss", {"host": "repo.example.com", "port": 443}],
+                                        ["POST", "/api/agents/a1/allow", {"host": "docs.example.com", "scope": "agent"}]])
+        self.assertEqual(got["cleared"], "")
+        self.assertEqual(got["device"], ["Allow", "Deny"])
+        self.assertEqual(got["deviceCalls"], [["toast", "Other ports can only be allowed from the panel on your PC.", True],
+                                              ["POST", "/api/agents/a1/allow", {"host": "ok.example.com", "scope": "agent"}]])
+
+    def test_the_self_test_card_lists_failures_first_in_one_column(self):
+        got = self.run_js(SANDBOX + """
+          const a = agent({ selftest: { "check 1": true, "check 2": false, "check 3": true } });
+          sandbox(a);
+          const list = find(card("Self-test"), "sbx-checks");
+          console.log(JSON.stringify([list.kids.map((k) => [k.className, k.textContent])]));
+        """)
+        self.assertEqual(got, [[["check err", "✗check 2"], ["check", "✓check 1"], ["check", "✓check 3"]]])
+
+    def test_the_instructions_card_shows_two_lines_until_you_edit(self):
+        got = self.run_js(SANDBOX + """
+          const text = "## Role\\n\\n- You coordinate.\\n- Keep the plan.";
+          const a = agent({ claude_md: text });
+          const ta = () => find(card("Instructions"), "editor");
+          const preview = () => { const p = find(card("Instructions"), "sbx-preview"); return p ? p.kids.map((k) => k.textContent) : null; };
+          const out = [];
+          sandbox(a); out.push([preview(), !!ta(), !!button(card("Instructions"), "Edit")]);
+          button(card("Instructions"), "Edit").fire("click");
+          out.push([preview(), ta().value, AV.instr.save.disabled, find(card("Instructions"), "row").textContent]);
+          ta().value = "Be brief."; ta().fire("input");
+          out.push([AV.instr.save.disabled, AV.instr.note.textContent]);
+          sandbox(a); out.push(ta().value);  // a redraw keeps the draft
+          button(card("Instructions"), "Cancel").fire("click");
+          out.push([preview(), AV.instr.ta.value]);
+          button(card("Instructions"), "Edit").fire("click");
+          ta().value = "Be brief."; ta().fire("input");
+          button(card("Instructions"), "Save").fire("click");
+          await settle(); await settle();
+          out.push([calls.filter((c) => c[0] === "POST"), !!preview()]);
+          sandbox(agent({ id: "a2" })); out.push(preview());
+          AV = null; sandbox(a, "device");
+          out.push([preview(), !!button(card("Instructions"), "Edit"), !!ta()]);
+          console.log(JSON.stringify(out));
+        """)
+        self.assertEqual(got[0], [["## Role", "- You coordinate."], False, True])
+        self.assertEqual(got[1], [None, "## Role\n\n- You coordinate.\n- Keep the plan.", True, "Used from its next task.CancelSave"])
+        self.assertEqual(got[2], [False, "Unsaved changes"])
+        self.assertEqual(got[3], "Be brief.")
+        self.assertEqual(got[4], [["## Role", "- You coordinate."], "## Role\n\n- You coordinate.\n- Keep the plan."])
+        self.assertEqual(got[5], [[["POST", "/api/agents/a1/claude-md", {"text": "Be brief."}]], True])
+        self.assertEqual(got[6], ["None yet"])
+        self.assertEqual(got[7], [["## Role", "- You coordinate.", "Changed on your PC."], False, False])
+
+    def test_the_machine_and_limits_cards_keep_their_rows_and_calls(self):
+        got = self.run_js(SANDBOX + """
+          const a = agent({ state: "stopped", running: false, mem_used_mb: 775 });
+          sandbox(a);
+          const out = { machine: rows("Machine"), limits: rows("Limits"), id: find(card("Machine"), "mono").textContent };
+          const sel = (title, label) => all(card(title), (x) => x.tag === "select" && x.attrs["aria-label"] === label)[0];
+          const pick = (s, v) => { s.value = v; s.fire("change"); };
+          pick(sel("Machine", "VM image"), "");
+          pick(sel("Machine", "Route"), "tor");
+          pick(sel("Limits", "vCPUs"), "4"); button(card("Limits"), "Save").fire("click");
+          await settle();
+          pick(sel("Limits", "Task limit"), "240"); button(sel("Limits", "Task limit").parent, "Save").fire("click");
+          await settle();
+          out.calls = calls.filter((c) => c[0] === "POST").map((c) => c.slice(1));
+          out.owner = [!!button(card("Machine"), "Add"), !!button(card("Machine"), "Edit"), !sel("Limits", "vCPUs").disabled];
+          // a paired device: no host folder or policy changes, and sizes only from the PC
+          AV = null; sandbox(a, "device");
+          out.device = [!!button(card("Machine"), "Add"), !!button(card("Machine"), "Edit"), card("Machine").textContent.includes("Changed on your PC"),
+            sel("Limits", "vCPUs").disabled, find(byCls(card("Limits"), "sbx-kv")[0], "tip-box").textContent];
+          // running: what it uses now is in the Limits header, and sizes wait for a stop
+          AV = null; sandbox(Object.assign({}, a, { state: "ready", running: true }));
+          out.running = [find(find(card("Limits"), "sbx-head"), "muted").textContent, sel("Limits", "vCPUs").disabled];
+          console.log(JSON.stringify(out));
+        """)
+        self.assertEqual(got["machine"], ["Lifecycle", "Disk", "VM image", "Host folder", "Route", "Secrets", "Policy"])
+        self.assertEqual(got["limits"], ["Size", "Bash command", "Background", "Task", "Check in after"])
+        self.assertEqual(got["id"], "a1")
+        self.assertEqual(got["calls"], [["/api/agents/a1/image", {"image": None}], ["/api/agents/a1/route", {"route": "tor"}],
+                                        ["/api/agents/a1/resources", {"cpus": 4, "memory_mb": 4096, "disk_gb": 40}],
+                                        ["/api/agents/a1/limits", {"task_limit_minutes": 240}]])
+        self.assertEqual(got["owner"], [True, True, True])
+        self.assertEqual(got["device"], [False, False, True, True, "Changed on your PC. Idle VMs give unused memory back to your PC."])
+        self.assertEqual(got["running"], ["Using 775 MiB now", True])
 
     def test_the_memory_in_use_changes_without_redrawing_the_sandbox(self):
         got = self.run_js("""
@@ -2624,9 +2808,9 @@ class UiTests(unittest.TestCase):
           console.log(JSON.stringify([sizes(Object.assign({ disk_gb: 60, mode: "persistent" }, base)),
             sizes(Object.assign({ disk_gb: 60, mode: "ephemeral" }, base)), sizes(Object.assign({ mode: "ephemeral" }, base))]));
         """)
-        self.assertEqual(got, [["60 GB disk,80 GB disk,100 GB disk,150 GB disk,200 GB disk", "60"],
-                               ["20 GB disk,30 GB disk,40 GB disk,60 GB disk,80 GB disk,100 GB disk,150 GB disk,200 GB disk", "60"],
-                               ["20 GB disk,30 GB disk,40 GB disk,60 GB disk,80 GB disk,100 GB disk,150 GB disk,200 GB disk", "20"]])
+        self.assertEqual(got, [["60 GB,80 GB,100 GB,150 GB,200 GB", "60"],
+                               ["20 GB,30 GB,40 GB,60 GB,80 GB,100 GB,150 GB,200 GB", "60"],
+                               ["20 GB,30 GB,40 GB,60 GB,80 GB,100 GB,150 GB,200 GB", "20"]])
 
     def test_secrets_list_order_and_names(self):
         got = self.run_js("""
@@ -4934,7 +5118,7 @@ class StyleTokenTests(unittest.TestCase):
         block = self.css[self.css.index("/* ---- touch:"):]
         block = block[:block.index("\n}\n")]
         for sel in [".st-btn", ".sb-chip", ".br-chip", ".meta-btn", ".pr-chip", ".send-pill", ".q-act", ".tool-line.clickable", ".running-row", ".file-chip .x",
-                    ".inert-note", ".ask-opt", ".host-add"]:
+                    ".inert-note", ".ask-opt", ".sbx-add input"]:
             self.assertIn(sel, block, sel)
         for small in ["min-height: 36px", "min-height: 40px"]:  # a phone rule later in the file would beat the shared 44 px
             self.assertNotIn(".q-act, .queued-card .btn.small { " + small, self.css)

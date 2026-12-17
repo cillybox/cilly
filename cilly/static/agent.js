@@ -413,45 +413,68 @@ function blockedRow(a, d, sheet) {
   return el("div", { class: "blocked-row" + (sheet ? " sheet" : "") }, inp,
     el("span", { class: "muted small nowrap" }, `${d.count}×, last at ${fmtTime(d.last)}`), holdTag(a.id, d),
     el("div", { class: "blocked-acts" },
-      el("button", { class: "btn small primary", onclick: () => allowAction(a, "allow", { host: inp.value, scope: "agent" }) }, `Allow for ${a.name}`),
+      el("button", { class: "btn small primary", title: sheet ? null : `Allow for ${a.name}`, onclick: () => allowAction(a, "allow", { host: inp.value, scope: "agent" }) },
+        sheet ? `Allow for ${a.name}` : "Allow"),
+      sheet ? "" : el("button", { class: "btn small", onclick: () => dismissDenial({ ...d, agent: a.id }) }, "Deny"),
       isOwner() ? el("button", { class: "btn small", onclick: everywhere }, "Everywhere…") : ""));
 }
-function section(title, sub, ...body) {
-  return el("section", { class: "sb-section" }, el("div", { class: "sec-head" }, el("span", { class: "sec-title" }, title), sub ? el("span", { class: "sec-sub" }, sub) : ""), ...body);
+// Sandbox tab cards you opened or closed, per agent ("id:card" -> open), kept while the page is open.
+// A card you haven't touched is open only while something in it needs you.
+const SANDBOX_OPEN = new Map();
+function cardOpen(a, key, needsYou) {
+  const k = `${a.id}:${key}`;
+  return SANDBOX_OPEN.has(k) ? SANDBOX_OPEN.get(k) : needsYou;
 }
+const openCards = (a) => [...SANDBOX_OPEN].filter(([k]) => k.startsWith(a.id + ":"));
+const dot = (cls) => el("span", { class: "sbx-dot " + cls });
+// A card with a one-line summary that opens on a click on its head. body() is built only while it's open; without one it doesn't open.
+function foldCard(a, key, title, tip, summary, open, body) {
+  if (!body) {
+    return el("section", { class: "card sbx-card" }, el("div", { class: "sbx-head" },
+      el("div", { class: "sbx-title-line" }, el("span", { class: "sbx-title" }, title), infoTip(tip)), el("div", { class: "sbx-sum" }, summary)));
+  }
+  const head = el("div", { class: "sbx-head foldable", onclick: (e) => {
+    if (e.target.closest?.(".info-tip")) return;
+    SANDBOX_OPEN.set(`${a.id}:${key}`, !open);
+    renderSandbox(agentById(a.id) || a);
+  } },
+  el("div", { class: "sbx-title-line" }, el("button", { class: "sbx-title", type: "button", "aria-expanded": String(open) }, title), infoTip(tip),
+    el("span", { class: "grow" }), el("span", { class: "sbx-chev" }, chevron(open))),
+  el("div", { class: "sbx-sum" }, summary));
+  return el("section", { class: "card sbx-card" + (open ? " open" : "") }, head, open ? el("div", { class: "sbx-body" }, body()) : "");
+}
+const subHead = (title, n, note) => el("div", { class: "sbx-sub" }, el("span", {}, title), n != null ? el("span", { class: "chip-n" }, String(n)) : "",
+  note ? el("span", { class: "sbx-sub-note" }, note) : "");
 function renderSandbox(a) {
   const blocked = blockedOf(a), checks = selftestList(a);
   resetPicks(a);
-  if (!changed("sandbox", [a.id, blocked, a.selftest, a.egress_extra, a.egress_skip, STATE.setup?.allow, a.mcp, projectById(a.project)?.allow, a.mode, a.has_disk, a.memory, a.image, a.base_image,
-    a.cpus, a.memory_mb, a.disk_gb, isStopped(a), a.running, STATE.vm_defaults, AV.res, AV.stOpen, a.bash_limit_minutes, a.bg_limit_minutes, a.task_limit_minutes, a.limits_ignored, AV.lim, a.checkin_minutes, a.checkin_ktokens,
+  if (!changed("sandbox", [a.id, blocked, a.selftest, a.egress_extra, a.egress_skip, STATE.setup?.allow, a.mcp, a.plugins, a.plugin_state, a.skills, STATE.plugins, STATE.skills,
+    projectById(a.project)?.allow, a.mode, a.has_disk, a.memory, a.image, a.base_image, a.moved, a.route, a.inject, openCards(a), AV.instr?.aid === a.id && AV.instr.editing,
+    a.cpus, a.memory_mb, a.disk_gb, isStopped(a), a.running, STATE.vm_defaults, AV.res, a.bash_limit_minutes, a.bg_limit_minutes, a.task_limit_minutes, a.limits_ignored, AV.lim, a.checkin_minutes, a.checkin_ktokens,
     a.inject_source, a.repo, a.project, a.claude_md, isOwner(), STATE.mcp_servers, STATE.egress_ports, STATE.images, STATE.permission_mode, a.policy_version, STATE.policy_version, STATE.base_image, STATE.research_base_image])) {
     memUsed(a);  // changes every few seconds: updated in place, so the tab never redraws under your hands
     return;
   }
   // the text fields are kept across redraws, but moving them drops the focus: put it back where you were typing
   const f = document.activeElement, typing = [AV.instr?.ta, AV.hostIn?.input].includes(f) ? [f, f.selectionStart, f.selectionEnd, f.scrollTop] : null;
-  const main = [el("div", { class: "sb-intro" }, isResearch(a)
-    ? `${openWebLine()} This PC, your local network, VPNs and addresses in Never reach stay blocked.`
-    : `Only allowlisted sites are reachable, through the egress proxy. A site gets ${portsText(STATE.egress_ports || [443])} unless it names its own, like example.com:8080.`)];
-  if (blocked.length) main.push(section("Blocked requests", blocked.some((d) => d.fixable !== false) ? "Edit a host into a wildcard before allowing."
-    : "Allowing the host wouldn't help with these.", ...paged("blocked:" + a.id, blocked, (d) => blockedRow(a, d), { step: 10 })));
-  main.push(selftestSection(a, checks));
-  main.push(section("Instructions for this agent", a.project && !isResearch(a) ? "Added to CLAUDE.md after your Claude policy and the project's instructions."
-    : "Added to CLAUDE.md after your Claude policy.", instructionsCard(a)));
-  if (!isResearch(a)) {
-    const hosts = extraHosts(a);
-    main.push(section("Extra hosts", "Added to the global allowlist for this agent. Applies live.", el("div", { class: "list-card" },
-      hosts.length ? hosts.map(([h, mcp, p]) => el("div", { class: "list-line" },
-        el("code", { class: "grow ellipsis" }, mcp ? `${h} (MCP: ${mcp})` : p ? `${h} (project: ${p.name})` : h),
-        mcp ? el("button", { class: "link quiet", onclick: () => setMcp(a, (a.mcp || []).filter((x) => x !== mcp)) }, "Turn off MCP")
-          : p ? el("button", { class: "link quiet", onclick: () => go("project", { projectId: p.id }) }, "Open project")
-          : el("button", { class: "link quiet danger-hover", onclick: () => allowAction(a, "disallow", { host: h }) }, "Remove")))
-        : el("div", { class: "list-line muted" }, "None. This agent uses only the global allowlist."),
-      addHostLine(a))));
-  }
-  if (!isResearch(a)) {
+  const main = [networkCard(a, blocked), selftestCard(a, checks), instructionsCard(a), addonsCard(a)];
+  AV.pane.replaceChildren(el("div", { class: "two-cols sbx" }, el("div", { class: "col-main sbx-main" }, main),
+    el("div", { class: "col-side sbx-side" }, machineCard(a), limitsCard(a))));
+  if (typing) { typing[0].focus({ preventScroll: true }); typing[0].setSelectionRange(typing[1], typing[2]); typing[0].scrollTop = typing[3]; }
+}
+function networkCard(a, blocked) {
+  const research = isResearch(a), hosts = research ? [] : extraHosts(a);
+  const tip = research ? `${openWebLine()} This PC, your local network, VPNs and addresses in Never reach stay blocked.`
+    : `Only allowlisted sites are reachable, through the egress proxy. A site gets ${portsText(STATE.egress_ports || [443])} unless it names its own, like example.com:8080. Changes apply live.`;
+  const summary = [el("span", {}, research ? "Open web" : hosts.length ? `Global allowlist plus ${plural(hosts.length, "extra host")}` : "Global allowlist only"),
+    blocked.length ? el("span", { class: "sbx-alert" }, dot("err"), plural(blocked.length, "blocked request")) : ""];
+  const blockedPart = () => !blocked.length ? "" : [
+    subHead("Blocked requests", blocked.length, blocked.some((d) => d.fixable !== false) ? "Edit a host into a wildcard before allowing." : "Allowing the host wouldn't help with these."),
+    el("div", { class: "sbx-blocked" }, paged("blocked:" + a.id, blocked, (d) => blockedRow(a, d), { step: 10 }))];
+  const body = research ? (blocked.length ? blockedPart : null) : () => {
     const skip = a.egress_skip || [];
-    main.push(section("Global allowlist", skip.length ? `${skip.length} left out for this agent. Applies live.` : "From Settings. Uncheck a site to leave it out for this agent. Applies live.",
+    return [blockedPart(), subHead("Extra hosts", hosts.length), hostChips(a, hosts),
+      subHead("Global allowlist", null, skip.length ? `${skip.length} left out for this agent.` : "From Settings. Uncheck a site to leave it out for this agent."),
       ...globalSites(skip, async (next) => {
         const back = skip.find((h) => !next.includes(h)), out = next.find((h) => !skip.includes(h));
         try {
@@ -459,30 +482,43 @@ function renderSandbox(a) {
           toast(out ? `${out} left out for ${a.name}` : `${back} allowed again for ${a.name}`);
         } catch (e) { toast(e.message, true); }
         await loadState(); pollAgent(true);
-      }, a.repo)));
-  }
-  main.push(section("MCP servers", "Applied live. Remote hosts join this agent's allowlist.", el("div", { class: "card stack" }, ...mcpControls(a))));
-  if (!isResearch(a)) main.push(section("Plugins", "Installed in its VM before the next task, through its own network rules.", el("div", { class: "card stack" }, ...pluginControls(a))),
-    section("Skills", "Your own skills, added to ~/.claude/skills in its VM before the next task.", el("div", { class: "card stack" }, ...skillControls(a))));
-  AV.pane.replaceChildren(el("div", { class: "two-cols" }, el("div", { class: "col-main" }, main), el("div", { class: "col-side" }, thisVmCard(a))));
-  if (typing) { typing[0].focus({ preventScroll: true }); typing[0].setSelectionRange(typing[1], typing[2]); typing[0].scrollTop = typing[3]; }
+      }, a.repo)];
+  };
+  return foldCard(a, "network", "Network", tip, summary, cardOpen(a, "network", blocked.length > 0), body);
 }
-function selftestSection(a, checks) {
-  const failed = checks.filter((c) => !c.ok).length;
-  if (!checks.length) return section("Self-test", "Runs at every boot.", el("div", { class: "muted" }, "Not started yet."));
-  const open = AV.stOpen ?? failed > 0, shown = open ? checks : checks.slice(0, Math.max(4, failed));  // failures come first
-  const toggle = checks.length > 4 ? el("button", { class: "link", onclick: () => { AV.stOpen = !open; renderSandbox(agentById(a.id) || a); } },
-    open ? "Show fewer" : `Show all ${checks.length}`) : "";
-  return el("section", { class: "sb-section" },
-    el("div", { class: "sec-head" }, el("span", { class: "sec-title" }, "Self-test"),
-      el("span", { class: "sec-sub " + (failed ? "err" : "ok") }, `${failed ? `${failed} of ${checks.length} failed` : `All ${checks.length} passed`}, last boot`),
-      el("span", { class: "grow" }), toggle),
-    el("div", { class: "check-grid" }, shown.map((c) => el("div", { class: "check" + (c.ok ? "" : " err") }, el("span", { class: "mk" }, c.ok ? "✓" : "✗"), el("span", {}, c.name)))));
+// This agent's extra hosts as chips. Its own have an × to remove them; ones from an MCP server or its project are changed there.
+function hostChips(a, hosts) {
+  return el("div", { class: "sbx-hosts" }, hosts.map(([h, mcp, p]) => el("span", { class: "chip static sbx-host" }, el("code", {}, h),
+    mcp ? el("span", { class: "sbx-from", title: `From the MCP server ${mcp}` }, "MCP")
+      : p ? el("button", { class: "sbx-from link", title: `From the project ${p.name}`, onclick: () => go("project", { projectId: p.id }) }, "project")
+      : el("button", { class: "sbx-x", type: "button", title: "Remove", "aria-label": `Remove ${h}`, onclick: () => allowAction(a, "disallow", { host: h }) }, "×"))),
+  addHostLine(a));
+}
+function selftestCard(a, checks) {
+  const bad = checks.filter((c) => !c.ok);  // failures come first
+  const tip = "Runs at every boot. It tries to get around the proxy and checks that the VM can't reach your PC.";
+  if (!checks.length) return foldCard(a, "selftest", "Self-test", tip, el("span", {}, "Not run yet"), false, null);
+  const summary = bad.length ? [el("span", {}, dot("err"), `${checks.length - bad.length} of ${checks.length} passed, last boot`), el("span", { class: "sbx-fail ellipsis" }, bad[0].name)]
+    : el("span", {}, dot("ok"), `All ${checks.length} passed, last boot`);
+  return foldCard(a, "selftest", "Self-test", tip, summary, cardOpen(a, "selftest", bad.length > 0),
+    () => el("div", { class: "sbx-checks" }, checks.map((c) => el("div", { class: "check" + (c.ok ? "" : " err") }, el("span", { class: "mk" }, c.ok ? "✓" : "✗"), el("span", {}, c.name)))));
+}
+function addonsCard(a) {
+  const research = isResearch(a);
+  const on = (a.mcp || []).length + (research ? 0 : (a.plugins || []).length + (a.skills || []).length);
+  const body = () => [subHead("MCP servers", null, "Applied live."), el("div", { class: "stack" }, ...mcpControls(a)),
+    research ? "" : [subHead("Plugins", null, "Installed before the next task, through its own network rules."), el("div", { class: "stack" }, ...pluginControls(a)),
+      subHead("Skills", null, "Added to ~/.claude/skills before the next task."), el("div", { class: "stack" }, ...skillControls(a))]];
+  return foldCard(a, "addons", research ? "MCP servers" : "MCP servers, plugins and skills",
+    research ? "MCP servers apply live, and their remote hosts join this agent's allowlist."
+      : "MCP servers apply live, and their remote hosts join this agent's allowlist. Plugins and your own skills are installed in its VM before the next task.",
+    el("span", {}, on ? `${on} on` : "None turned on"), cardOpen(a, "addons", false), body);
 }
 // Kept across redraws, like the instructions, so what you type survives the tab updating
 function addHostLine(a) {
   if (AV.hostIn?.aid !== a.id) {
-    const input = el("input", { class: "host-add mono", placeholder: "Add a host, such as *.example.com", spellcheck: false, "aria-label": "Add a host for this agent" });
+    const input = el("input", { class: "mono", placeholder: "Add a host", spellcheck: false, enterkeyhint: "done", "aria-label": "Add a host for this agent",
+      title: "A host such as docs.example.com, or *.example.com for all its subdomains. Press Enter to add it." });
     const add = async () => {
       const host = input.value.trim();
       if (!host) return;
@@ -491,65 +527,74 @@ function addHostLine(a) {
       await allowAction(a, "allow", { host, scope: "agent" });
     };
     input.addEventListener("keydown", (e) => { if (e.key === "Enter") add(); });
-    AV.hostIn = { aid: a.id, input, node: el("div", { class: "list-line add-line" }, input, el("button", { class: "btn small", onclick: add }, "Add")) };
+    AV.hostIn = { aid: a.id, input, node: el("span", { class: "chip static sbx-add" }, input) };
   }
   return AV.hostIn.node;
 }
-function vmRow(label, ...body) {
-  return el("div", { class: "vm-row" }, typeof label === "string" ? el("span", { class: "vm-k" }, label) : label, ...body);
+// a label on the left, the value or a control on the right, the longer help behind an (i), and a note below when one is needed
+function kvRow(label, tip, value, note) {
+  return el("div", { class: "sbx-kv" }, el("span", { class: "sbx-k" }, label, tip ? infoTip(tip) : ""), el("div", { class: "sbx-v" }, value), note || "");
 }
-function thisVmCard(a) {
+const kvNote = (text, cls) => el("div", { class: "sbx-note " + (cls || "") }, text);
+function cardHead(title, right) {
+  return el("div", { class: "sbx-head" }, el("div", { class: "sbx-title-line" }, el("span", { class: "sbx-title" }, title), el("span", { class: "grow" }), right));
+}
+function machineCard(a) {
   const disk = a.mode === "persistent" ? (a.has_disk ? "Kept across restarts" : "None yet (the next start is clean)") : "Deleted when it stops";
   const rows = [
-    vmRow("Lifecycle", el("span", {}, MODE_LABEL[a.mode]), el("span", { class: "vm-note" },
-      MODE_HELP[a.mode] + (!isResearch(a) && !a.repo ? " There's no repository, so tasks run in a scratch folder with no git, GitHub token or PR." : ""))),
-    vmRow("Disk", el("span", {}, disk))];
+    kvRow("Lifecycle", MODE_HELP[a.mode] + (!isResearch(a) && !a.repo ? " There's no repository, so tasks run in a scratch folder with no git, GitHub token or PR." : ""),
+      el("span", {}, MODE_LABEL[a.mode])),
+    kvRow("Disk", null, el("span", {}, disk))];
   if (a.mode === "memory") {
     const m = a.memory;
-    rows.push(vmRow("Memory", el("span", {}, !m ? "Nothing saved yet. It's saved when the agent stops." : m.error ? `${m.error} (${m.at}). The previous memory was kept.`
-      : m.imported ? `Saved ${plural(m.files, "file")}, ${fmtBytes(m.bytes)} at ${m.at}` + (m.left_out ? `. ${leftOut(m.left_out)}` : "") : `Nothing exported at ${m.at}`),
-      m?.skipped ? el("span", { class: "vm-note" }, `${m.skipped} saved path${m.skipped === 1 ? " was" : "s were"} too long or too deep, so ${m.skipped === 1 ? "it" : "they"} didn't go into the VM at its last start.`) : ""));
+    rows.push(kvRow("Memory", m?.skipped ? `${m.skipped} saved path${m.skipped === 1 ? " was" : "s were"} too long or too deep, so ${m.skipped === 1 ? "it" : "they"} didn't go into the VM at its last start.` : null,
+      el("span", { class: "pretty" }, !m ? "Nothing saved yet. It's saved when the agent stops." : m.error ? `${m.error} (${m.at}). The previous memory was kept.`
+        : m.imported ? `Saved ${plural(m.files, "file")}, ${fmtBytes(m.bytes)} at ${m.at}` + (m.left_out ? `. ${leftOut(m.left_out)}` : "") : `Nothing exported at ${m.at}`)));
   }
-  rows.push(resourcesRow(a));
-  rows.push(limitRow(a, "bash_limit_minutes", "Bash command limit", 10, [5, 15, 30, 60, 120, 240],
-    "Claude Code gives a command 2 min unless it asks for more, up to this limit."));
-  rows.push(limitRow(a, "bg_limit_minutes", "Background work limit", 720, [0, 30, 60, 120, 240, 720, 1440],
-    "How long background commands and subagents may still run after Claude's last reply. Then Claude Code stops them. The task time limit bounds it too."));
-  rows.push(limitRow(a, "task_limit_minutes", "Task time limit", STATE.vm_defaults.task_timeout_minutes, [30, 60, 120, 240, 480, 720, 1440],
-    "A task that runs longer is stopped."));
-  rows.push(checkinRow(a));
   const using = (STATE.images || []).find((i) => i.name === (a.mode === "persistent" && a.has_disk && a.base_image ? a.base_image
     : a.image || (isResearch(a) ? STATE.research_base_image : STATE.base_image)));
-  rows.push(vmRow("VM image", imageSelect(a.image, async (v) => {
-    try { await api("POST", `/api/agents/${a.id}/image`, { image: v || null }); toast("Image saved"); } catch (e) { toast(e.message, true); }
-    await loadState();
-  }, a.profile), el("span", { class: "vm-note" }, (using ? toolchainText(using).replace(/^./, (c) => c.toUpperCase()) + ". " : "None built yet. ")
+  rows.push(kvRow("VM image", (using ? toolchainText(using).replace(/^./, (c) => c.toUpperCase()) + ". " : "None built yet. ")
     + (a.mode === "persistent" && a.has_disk ? `This disk was made from ${imageNamed(a.base_image)}. To switch and keep its files, use Move to new image in the ··· menu.`
       : "Used from its next start.")
-    + (a.moved?.to && a.moved.to === a.base_image ? ` Moved from ${imageNamed(a.moved.from)} on ${String(a.moved.at || "").slice(0, 10)}.` : ""))));
+    + (a.moved?.to && a.moved.to === a.base_image ? ` Moved from ${imageNamed(a.moved.from)} on ${String(a.moved.at || "").slice(0, 10)}.` : ""),
+  imageSelect(a.image, async (v) => {
+    try { await api("POST", `/api/agents/${a.id}/image`, { image: v || null }); toast("Image saved"); } catch (e) { toast(e.message, true); }
+    await loadState();
+  }, a.profile)));
   rows.push(hostFolderRow(a));
-  const route = a.route || inheritedRoute(a.project);
-  rows.push(vmRow("Route", routeSelect(a.route, async (v) => {
+  rows.push(kvRow("Route", routeNote(a.route || inheritedRoute(a.project)), routeSelect(a.route, async (v) => {
     try {
       await api("POST", `/api/agents/${a.id}/route`, { route: v });
       toast(v ? `Route: ${routeLabel(v)}. It applies at once.` : "It follows its project or Settings again.");
     } catch (e) { toast(e.message, true); }
     await loadState();
-  }, `Same as ${a.project ? "its project" : "Settings"} (${routeLabel(inheritedRoute(a.project))})`),
-  el("span", { class: "vm-note" }, routeNote(route))));
+  }, `Same as ${a.project ? "its project" : "Settings"} (${routeLabel(inheritedRoute(a.project))})`)));
   const names = secretNames(a);
-  rows.push(vmRow("Secrets", names.length ? el("div", { class: "row tight-row" }, names.map((n) => el("code", { class: "chip-code" }, n))) : el("span", { class: "muted" }, "None"),
-    el("span", { class: "vm-note" }, "Sent to the VM with each task.")));
-  rows.push(vmRow("Policy", el("div", { class: "row nowrap" }, el("span", { class: "grow" }, policyLine(a)),
-    isOwner() ? el("button", { class: "link", onclick: () => go("policy") }, "Edit") : el("span", { class: "muted small" }, "Changed on your PC"))));
-  return el("div", { class: "vm-card" }, el("div", { class: "vm-head" }, el("span", { class: "grow sec-title" }, "This VM"), el("span", { class: "mono muted small" }, a.id)), rows);
+  rows.push(kvRow("Secrets", "Sent to the VM with each task.", names.length ? el("div", { class: "sbx-codes" }, names.map((n) => el("code", { class: "chip-code" }, n)))
+    : el("span", { class: "muted" }, "None")));
+  rows.push(kvRow("Policy", null, [el("span", {}, policyLine(a)),
+    isOwner() ? el("button", { class: "link", onclick: () => go("policy") }, "Edit") : el("span", { class: "muted small" }, "Changed on your PC")]));
+  return el("section", { class: "card sbx-card" }, cardHead("Machine", el("span", { class: "mono muted small" }, a.id)), el("div", { class: "sbx-rows" }, rows));
+}
+function limitsCard(a) {
+  AV.memUsed = el("span", { class: "muted small" });
+  memUsed(a);
+  return el("section", { class: "card sbx-card" }, cardHead("Limits", AV.memUsed), el("div", { class: "sbx-rows" },
+    resourcesRow(a),
+    limitRow(a, "bash_limit_minutes", "Bash command", 10, [5, 15, 30, 60, 120, 240],
+      "Claude Code gives a command 2 min unless it asks for more, up to this limit."),
+    limitRow(a, "bg_limit_minutes", "Background", 720, [0, 30, 60, 120, 240, 720, 1440],
+      "How long background commands and subagents may still run after Claude's last reply. Then Claude Code stops them. The task time limit bounds it too."),
+    limitRow(a, "task_limit_minutes", "Task", STATE.vm_defaults.task_timeout_minutes, [30, 60, 120, 240, 480, 720, 1440],
+      "A task that runs longer is stopped."),
+    checkinRow(a)));
 }
 const gib = (mb) => `${+(mb / 1024).toFixed(mb % 1024 ? 1 : 0)} GiB`;
 const memText = (mb) => (mb >= 1024 ? gib(mb) : `${mb} MiB`);
 function memUsed(a) {
   if (AV.memUsed) AV.memUsed.textContent = a.running && a.mem_used_mb ? `Using ${memText(a.mem_used_mb)} now` : "";
 }
-function resetPicks(a) {  // picks in This VM wait here until saved: resources only while stopped (and from the PC), limits any time
+function resetPicks(a) {  // picks in the Limits card wait here until saved: resources only while stopped (and from the PC), limits any time
   if (AV.res?.aid !== a.id || !isOwner() || !isStopped(a)) AV.res = { aid: a.id, cpus: a.cpus, mem: a.memory_mb, disk: diskOf(a) };
   if (AV.lim?.aid !== a.id) AV.lim = { aid: a.id };
 }
@@ -565,7 +610,7 @@ function resourcesRow(a) {
     opts([1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64].map((g) => g * 1024).filter((m) => m <= lim.max_memory_mb), r.mem).map((m) => el("option", { value: m }, gib(m))));
   const disk = el("select", { class: "select", "aria-label": "Disk", disabled: !may },
     opts([20, 30, 40, 60, 80, 100, 150, 200, 300, 400, 500].filter((g) => g <= (lim.max_disk_gb || 200) && (!kept || g >= diskOf(a))), r.disk)
-      .map((g) => el("option", { value: g }, `${g} GB disk`)));
+      .map((g) => el("option", { value: g }, `${g} GB`)));
   cpus.value = r.cpus; mem.value = r.mem; disk.value = r.disk;
   const pick = () => { Object.assign(AV.res, { cpus: +cpus.value, mem: +mem.value, disk: +disk.value }); renderSandbox(agentById(a.id) || a); };
   cpus.addEventListener("change", pick); mem.addEventListener("change", pick); disk.addEventListener("change", pick);
@@ -576,19 +621,16 @@ function resourcesRow(a) {
     } catch (e) { toast(e.message, true); return; }
     await loadState();
   };
-  AV.memUsed = el("span", { class: "vm-note" });
-  memUsed(a);
-  return vmRow(el("div", { class: "row nowrap" }, el("span", { class: "vm-k grow" }, "Resources", infoTip("Idle VMs give unused memory back to your PC.")), AV.memUsed),
-    el("div", { class: "row res-picks" }, cpus, mem, disk, may && dirty ? el("button", { class: "btn small primary", onclick: save }, "Save") : ""),
-    el("span", { class: "vm-note" }, !isOwner() ? "Changed on your PC." : !isStopped(a) ? "Stop the agent to change these."
-      : `Applied at its next start. Limits: ${lim.max_cpus} vCPU, ${gib(lim.max_memory_mb)}, ${lim.max_disk_gb || 200} GB disk.`
-        + (kept ? " Its disk is kept, so it can only grow." : "")));
+  return kvRow("Size", (!isOwner() ? "Changed on your PC." : !isStopped(a) ? "Stop the agent to change these."
+    : `Applied at its next start. Limits: ${lim.max_cpus} vCPU, ${gib(lim.max_memory_mb)}, ${lim.max_disk_gb || 200} GB disk.` + (kept ? " Its disk is kept, so it can only grow." : ""))
+    + " Idle VMs give unused memory back to your PC.",
+  el("div", { class: "sbx-size" }, cpus, mem, disk, may && dirty ? el("button", { class: "btn small primary", onclick: save }, "Save") : ""));
 }
 const minText = (m) => (m === 0 ? "Until the task ends" : m % 60 ? `${m} min` : `${m / 60} h`);  // 0: no limit of its own
 // One of the agent's limits, in minutes (null: the default). A pick waits in AV.lim until you save it.
 function limitRow(a, key, label, def, list, help) {  // a[key] is what the server uses: an out-of-range saved value shows as the default
   const cur = a[key] ?? null, pick = key in AV.lim ? AV.lim[key] : cur;
-  const sel = el("select", { class: "select", "aria-label": label },
+  const sel = el("select", { class: "select", "aria-label": `${label} limit` },
     el("option", { value: "" }, `Default (${minText(def)})`),
     [...new Set([...list.filter((m) => m !== def), cur].filter((m) => m != null))].sort((x, y) => x - y).map((m) => el("option", { value: m }, minText(m))));
   sel.value = pick ?? "";
@@ -599,9 +641,9 @@ function limitRow(a, key, label, def, list, help) {  // a[key] is what the serve
     delete AV.lim[key];
     await loadState();
   };
-  return vmRow(el("span", { class: "vm-k" }, label, infoTip(help + " Applies from the next message you send.")),
-    el("div", { class: "row nowrap" }, sel, pick !== cur ? el("button", { class: "btn small primary", onclick: save }, "Save") : ""),
-    (a.limits_ignored || []).includes(key) ? el("span", { class: "vm-note" }, "The saved value is out of range, so the default applies.") : "");
+  return kvRow(label, help + " Applies from the next message you send.",
+    [sel, pick !== cur ? el("button", { class: "btn small primary", onclick: save }, "Save") : ""],
+    (a.limits_ignored || []).includes(key) ? kvNote("The saved value is out of range, so the default applies.") : "");
 }
 // Check in after: minutes and thousand tokens of one task (null: off). The inputs are kept, so a redraw never takes one from under you.
 const checkinVal = (input) => (+input.value > 0 ? Math.round(+input.value) : null);
@@ -622,10 +664,10 @@ function checkinRow(a) {
   }
   const c = AV.checkin;
   checkinSync(a);
-  return vmRow(el("span", { class: "vm-k" }, "Check in after", infoTip("Claude gets a note to tell you where it is, what is left and whether to go on. "
-    + "It comes between two steps, never in the middle of one, and again each time that much more has passed. Applies to the running task too.")),
-  el("div", { class: "row nowrap" }, c.mins, el("span", { class: "muted small nowrap" }, "min"), c.ktok, el("span", { class: "muted small nowrap" }, "k tokens"), c.save),
-  (a.limits_ignored || []).some((k) => k.startsWith("checkin")) ? el("span", { class: "vm-note" }, "The saved value is out of range, so it's off.") : "");
+  return kvRow("Check in after", "Claude gets a note to tell you where it is, what is left and whether to go on. "
+    + "It comes between two steps, never in the middle of one, and again each time that much more has passed. Applies to the running task too.",
+  [c.mins, el("span", { class: "muted small nowrap" }, "min"), c.ktok, el("span", { class: "muted small nowrap" }, "k tokens"), c.save],
+  (a.limits_ignored || []).some((k) => k.startsWith("checkin")) ? kvNote("The saved value is out of range, so it's off.") : "");
 }
 function checkinSync(a, saved) {  // the saved values, unless you changed one; Save shows while they differ
   const c = AV.checkin, now = [a.checkin_minutes ?? null, a.checkin_ktokens ?? null];
@@ -638,12 +680,11 @@ function checkinSync(a, saved) {  // the saved values, unless you changed one; S
   c.save.hidden = checkinVal(c.mins) === now[0] && checkinVal(c.ktok) === now[1];
 }
 function hostFolderRow(a) {
-  if (isResearch(a)) return vmRow("Host folder", el("span", { class: "muted" }, "None"), el("span", { class: "vm-note" }, "Research agents never get host folders."));
+  if (isResearch(a)) return kvRow("Host folder", "Research agents never get host folders.", el("span", { class: "muted" }, "None"));
   const src = a.inject_source, owner = isOwner() && !isPhone();  // the folder browser needs your PC
   if (!src) {
-    return vmRow("Host folder", el("div", { class: "row nowrap" }, el("span", { class: "muted grow" }, "None"),
-      owner ? el("button", { class: "btn small", onclick: () => hostFolderDialog(a) }, "Add a folder…") : ""),
-      el("span", { class: "vm-note" }, owner ? "Read-only at /inject. Takes effect at the next start." : "Host folders are given from the panel on your PC."));
+    return kvRow("Host folder", owner ? "Read-only at /inject. Takes effect at the next start." : "Host folders are given from the panel on your PC.",
+      [el("span", { class: "muted" }, "None"), owner ? el("button", { class: "link", onclick: () => hostFolderDialog(a) }, "Add") : ""]);
   }
   const now = a.inject;  // what the running VM got at its start
   const pending = a.running && (!now?.root || now.root !== src.root || now.mode !== src.mode);
@@ -652,15 +693,14 @@ function hostFolderRow(a) {
     catch (e) { toast(e.message, true); }
     loadState();
   };
-  return vmRow("Host folder", el("code", { class: "ellipsis vm-path", title: src.root }, src.root),
-    el("span", { class: "vm-note" }, [src.mode === "share" ? "Live share" : "One-time copy",
-      src.files != null ? `${src.files} file${src.files === 1 ? "" : "s"}, ${fmtBytes(src.bytes)}` : "", "read-only at /inject"].filter(Boolean).join(", ")
-      + (src.to_scratch ? ", with a working copy in ~/scratch." : ".")),
-    pending ? el("span", { class: "vm-note warn" }, "Takes effect at the next start") : "",
-    el("div", { class: "row vm-links" },
-      owner ? el("button", { class: "link", onclick: () => hostFolderDialog(a) }, "Change") : "",
-      owner ? el("button", { class: "link quiet", onclick: () => hostFolderDialog(a, true) }, "Rescan") : "",
-      el("button", { class: "link quiet danger-hover", onclick: remove }, "Remove")));
+  return kvRow("Host folder", [src.mode === "share" ? "Live share" : "One-time copy",
+    src.files != null ? `${src.files} file${src.files === 1 ? "" : "s"}, ${fmtBytes(src.bytes)}` : "", "read-only at /inject"].filter(Boolean).join(", ")
+    + (src.to_scratch ? ", with a working copy in ~/scratch." : "."),
+  el("code", { class: "ellipsis sbx-path", title: src.root }, src.root),
+  el("div", { class: "sbx-note row" }, pending ? el("span", { class: "warn" }, "Takes effect at the next start") : "", el("span", { class: "grow" }),
+    owner ? el("button", { class: "link", onclick: () => hostFolderDialog(a) }, "Change") : "",
+    owner ? el("button", { class: "link quiet", onclick: () => hostFolderDialog(a, true) }, "Rescan") : "",
+    el("button", { class: "link quiet danger-hover", onclick: remove }, "Remove")));
 }
 // Add, change or rescan the folder an agent gets at every start. It's saved now and injected
 // when the agent next starts; the panel scans it again then, as for Start.
@@ -699,30 +739,39 @@ function hostFolderDialog(a, rescan) {
   if (src) inj.scan(src.root);
   if (!rescan) back.querySelector("input")?.focus();
 }
-// Kept across redraws, so a draft survives the Sandbox tab updating under it
+// Kept across redraws, so a draft survives the Sandbox tab updating under it. The card shows the first lines until you press Edit.
 function instructionsCard(a) {
   if (AV.instr?.aid !== a.id) {
-    const ta = el("textarea", { class: "editor prose", rows: 4, spellcheck: true, "aria-label": "Instructions for this agent",
+    const ta = el("textarea", { class: "editor prose", rows: 8, spellcheck: true, "aria-label": "Instructions for this agent",
       placeholder: "What only this agent should know, such as its part of the work or how it should answer." });
     const note = el("span", { class: "muted small grow" });
     const dirty = () => {
       save.disabled = ta.value === (agentById(a.id)?.claude_md || "");
       note.textContent = save.disabled ? "Used from its next task." : "Unsaved changes";
     };
+    const done = () => { I.editing = false; renderSandbox(agentById(a.id) || a); };
     const save = el("button", { class: "btn small primary", disabled: true, onclick: async () => {
       save.disabled = true;
       try { await api("POST", `/api/agents/${a.id}/claude-md`, { text: ta.value }); toast("Saved. The agent gets it at its next task."); await loadState(); }
-      catch (e) { toast(e.message, true); save.disabled = false; }
+      catch (e) { toast(e.message, true); save.disabled = false; dirty(); return; }
       dirty();
+      done();
     } }, "Save");
+    const cancel = el("button", { class: "btn small ghost", onclick: () => { ta.value = agentById(a.id)?.claude_md || ""; dirty(); done(); } }, "Cancel");
     ta.addEventListener("input", dirty);
-    AV.instr = { aid: a.id, ta, save, note, node: el("div", { class: "stack tight" }, ta, el("div", { class: "row" }, note, save)) };
+    const I = AV.instr = { aid: a.id, ta, save, note, editing: false, node: el("div", { class: "sbx-body sbx-edit" }, ta, el("div", { class: "row nowrap" }, note, cancel, save)) };
   }
-  const { ta, save, note } = AV.instr, owner = isOwner();
-  if (save.disabled) ta.value = a.claude_md || "";
-  ta.readOnly = !owner; save.hidden = !owner;
-  note.textContent = !owner ? "Changed on your PC." : save.disabled ? "Used from its next task." : "Unsaved changes";
-  return AV.instr.node;
+  const I = AV.instr, owner = isOwner(), editing = owner && I.editing;
+  if (I.save.disabled) { I.ta.value = a.claude_md || ""; I.note.textContent = "Used from its next task."; }
+  const edit = owner && !editing ? el("button", { class: "btn small", onclick: () => { I.editing = true; renderSandbox(agentById(a.id) || a); I.ta.focus(); } }, "Edit") : "";
+  const head = el("div", { class: "sbx-head" }, el("div", { class: "sbx-title-line" }, el("span", { class: "sbx-title" }, "Instructions"),
+    infoTip(a.project && !isResearch(a) ? "Added to CLAUDE.md after your Claude policy and the project's instructions. Used from its next task."
+      : "Added to CLAUDE.md after your Claude policy. Used from its next task."), el("span", { class: "grow" }), edit));
+  if (editing) return el("section", { class: "card sbx-card" }, head, I.node);
+  const lines = (a.claude_md || "").split("\n").filter((l) => l.trim()).slice(0, 2);
+  return el("section", { class: "card sbx-card" }, head, el("div", { class: "sbx-preview" },
+    lines.length ? lines.map((l) => el("div", { class: "ellipsis" }, l)) : el("div", {}, "None yet"),
+    owner ? "" : el("div", { class: "small" }, "Changed on your PC.")));
 }
 // This agent's own sites, on top of the global allowlist: paste a list (URLs, bullets and
 // commas are fine), and the panel keeps the host names. Applies live.
