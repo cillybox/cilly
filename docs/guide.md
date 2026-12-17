@@ -336,7 +336,7 @@ The agent writes the files it wants to send to `~/outbox/`, then `~/outbox/hando
 
 - `to` is the other agent's name, as you typed it, or its id. It can be in any project. The agent's notes list your other coding agents by name, with their [role](#roles), the ones in its project first, so it knows who there is. The list is refreshed when you make, rename, move, archive or delete an agent, or change its role.
 - `why` is one or two sentences, at most 500 characters. `message` says what the other agent should do, at most 4000.
-- `files` lists up to 10 paths under `~/outbox/`, with safe names. They can be any kind of file, told apart by their content, not their name:
+- `files` lists up to 10 paths under `~/outbox/`, with safe names, or stays empty for a handoff that is only a message. They can be any kind of file, told apart by their content, not their name:
   - A text file (valid UTF-8) can be at most 1 MB. Secrets the panel knows are hidden in it, as they are in `why` and `message`.
   - Any other file, such as a jar, a zip or an image, can be at most 64 MB (`handoff.max_file_bytes`). It goes as it is, because changing a single byte could break it. So if it holds a secret the panel knows, the handoff is refused: "contains a secret the panel knows".
   - All the files of one handoff together can be at most 128 MB (`handoff.max_bytes`).

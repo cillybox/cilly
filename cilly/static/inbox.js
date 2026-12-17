@@ -67,9 +67,9 @@ function itemTitle(it) {
   if (it.kind === "findings") return it.for_agent ? `Forward findings to ${agentName(it.for_agent)}?` : `Findings from ${agentName(it.agent)}`;
   if (it.kind === "new_agent") return `${agentName(it.agent)} asks for a new agent: ${it.role || it.name}`;
   if (it.kind === "handoff" && it.done) return it.reply_to ? `${agentName(it.agent)} replied to ${agentName(it.to)}`
-    : `${agentName(it.agent)} sent ${plural(it.files.length, "file")} to ${agentName(it.to)}`;
+    : `${agentName(it.agent)} sent ${it.files.length ? plural(it.files.length, "file") : "a message"} to ${agentName(it.to)}`;
   if (it.kind === "handoff") return it.reply_to ? `${agentName(it.agent)} replies to ${agentName(it.to)}`
-    : `${agentName(it.agent)} wants to send ${plural(it.files.length, "file")} to ${agentName(it.to)}`;
+    : `${agentName(it.agent)} wants to send ${it.files.length ? plural(it.files.length, "file") : "a message"} to ${agentName(it.to)}`;
   return it.text.split("\n").find((l) => l.trim())?.slice(0, 140) || it.name;
 }
 // In the lists: a question short enough to read is shown in full, so its title doesn't repeat it

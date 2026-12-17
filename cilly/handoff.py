@@ -148,7 +148,7 @@ def check_handoff(files: list) -> list:
         return c.encode()[:HEAD_PEEK]
     left = git_left_out((p.split("/"), head(p, c)) for p, c in files)
     keep = [(p, c) for p, c in files if left_out_by(p.split("/"), left) is None]
-    if not keep:
+    if files and not keep:
         raise HandoffError("every file is in a Git folder, which the panel leaves out")
     discard([f for f in files if f not in keep])
     return keep
@@ -182,8 +182,12 @@ def parse_request(text: str) -> dict:
         raise HandoffError(f'"message" is longer than {MESSAGE_MAX} characters')
     if not isinstance(reply, bool):
         raise HandoffError('"reply" must be true or false')
-    if not isinstance(files, list) or not files or not all(isinstance(f, str) for f in files):
-        raise HandoffError('"files" must list at least one file in ~/outbox')
+    if files is None:
+        files = []
+    if not isinstance(files, list) or not all(isinstance(f, str) for f in files):
+        raise HandoffError('"files" must be a list of files in ~/outbox')
+    if not files and not message.strip():
+        raise HandoffError('it needs "files", a "message", or both')
     if len(files) > HANDOFF_FILES:
         raise HandoffError(f"it lists more than {HANDOFF_FILES} files")
     paths = [f.removeprefix("~/outbox/").strip("/") for f in files]

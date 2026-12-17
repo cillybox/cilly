@@ -890,6 +890,21 @@ class AgentHandoffTests(unittest.TestCase):
         self.assertEqual(self.handoffs(), [])
         self.assertNotIn("handoffs", coder.meta)
 
+    def test_a_handoff_with_a_message_and_no_files_goes_through(self):
+        app, coder, events = self.app, self.coder, self.events
+        self.ask(coder, name="hire.json", files=[], message="Take the tree raid event from here.", reply=False)
+        self.write(coder, "handoff/empty.json", json.dumps({"to": "omni-events", "why": "x"}))
+        self.wait(lambda: self.handoffs(), "the inbox item")
+        it = self.handoffs()[0]
+        self.assertEqual((it["files"], it["message"]), ([], "Take the tree raid event from here."))
+        self.assertIn('Handoff in ~/outbox/handoff/empty.json refused: it needs "files", a "message", or both.', self.status(coder))
+        app.api_handoff_action(coder.id, it["id"], "approve", {})
+        self.wait(lambda: events.meta["tasks"] and events.meta["tasks"][-1].get("from_agent") == coder.id, "the delivery")
+        t = events.meta["tasks"][-1]
+        self.assertEqual(t["instructions"], f"Handoff {it['id']}: a message from coder.\n\nWhy: It owns the event parser.\n\n"
+                                             "Take the tree raid event from here.")
+        self.assertNotIn("read-only", t["instructions"].split("\n")[0])
+
     def test_research_agents_never_send_handoffs(self):
         ra = self.agent("researcher", profile="research")
         self.write(ra, "handoff/send.json", json.dumps({"to": "coder", "why": "x", "files": ["report.md"]}))

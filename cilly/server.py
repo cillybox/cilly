@@ -276,7 +276,8 @@ def vm_notes(meta: dict, toolchains=(), cfg: dict | None = None, peers=(), hando
     ho = (cfg or {}).get("handoff", {})
     out.append(f"- To hand work to another of the user's coding agents, write ~/outbox/handoff/<name>.json before your "
                "turn ends, as JSON: {\"to\": \"<agent name>\", \"why\": \"<one or two sentences>\", \"files\": "
-               "[\"<path under ~/outbox>\", ...], \"message\": \"<what it should do>\", \"reply\": true}. Put the files in "
+               "[\"<path under ~/outbox>\", ...], \"message\": \"<what it should do>\", \"reply\": true}. A message alone, "
+               "without files, is fine too. Put the files in "
                "~/outbox first. Up to "
                f"{H.HANDOFF_FILES} files of any kind: UTF-8 text up to {H.size_text(H.MAX_FILE)} each, with secrets the panel knows hidden, "
                f"other files (a jar, a zip, an image) up to {H.size_text(ho.get('max_file_bytes', 64 << 20))} each and refused if they hold one, "
@@ -3383,7 +3384,8 @@ class App:
             return f"Reply from {name} to your handoff {box}: see /inbox/{box}/reply.md"
         if rec["kind"] == "reply":
             return f"Reply from {name} to your handoff {box}, read-only: {files}."
-        out = [f"Handoff {box}: {name} sent you these files, read-only: {files}.", f"Why: {rec['why']}"]
+        out = [f"Handoff {box}: {name} sent you these files, read-only: {files}." if rec["files"]
+               else f"Handoff {box}: a message from {name}.", f"Why: {rec['why']}"]
         if rec["message"]:
             out.append(rec["message"])
         if rec["reply"]:
