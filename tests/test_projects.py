@@ -44,6 +44,18 @@ class ProjectStoreTests(unittest.TestCase):
         self.assertEqual((p[0]["defaults"]["mode"], p[0]["defaults"]["model"], p[0]["defaults"]["image"]), (None, "opus", None))
         self.assertEqual([f["name"] for f in p[0]["files"]], ["guide.md"])
 
+    def test_handoffs_without_review_are_off_unless_set_to_true(self):
+        pid = self.store.create("Lantern")["id"]
+        self.assertEqual({k: self.store.get(pid)[k] for k in ("handoff_auto", "handoff_rounds", "handoff_paused")},
+                         {"handoff_auto": False, "handoff_rounds": 0, "handoff_paused": False})
+        for bad in ("yes", 1, "true", None, [True]):
+            p = self.store.update(pid, handoff_auto=bad, handoff_rounds=-1, handoff_paused="yes")
+            self.assertEqual((p["handoff_auto"], p["handoff_rounds"], p["handoff_paused"]), (False, 0, False), bad)
+        self.assertEqual(self.store.update(pid, handoff_rounds=True)["handoff_rounds"], 0)
+        self.store.update(pid, handoff_auto=True, handoff_rounds=2, handoff_paused=True)
+        again = ProjectStore(self.path, "").get(pid)
+        self.assertEqual((again["handoff_auto"], again["handoff_rounds"], again["handoff_paused"]), (True, 2, True))
+
     def test_a_file_saved_by_an_earlier_version_is_renamed_and_kept(self):
         """main stored "Guide (v2).md", which the VM refuses: it's renamed on disk and stays in the project."""
         d = os.path.join(self.files_root, "deadbeef", "files")

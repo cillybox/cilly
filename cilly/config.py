@@ -167,6 +167,8 @@ DEFAULT_CONFIG: dict = {
         # VMs get stand-ins, and the egress proxy puts the real Claude and GitHub tokens in on the way out
         "keep_tokens": True,
         "push_own_branches": True,  # with keep_tokens: an agent's git pushes go only to its own branches
+        # How long a connection to a site that isn't allowed waits while you decide (seconds, 0 = refused at once)
+        "hold_seconds": 90,
     },
     "build_egress_extra": [],
     "identity": {
@@ -275,6 +277,8 @@ DEFAULT_CONFIG: dict = {
     # /etc/claude-code/managed-mcp.json (exclusive: nothing else loads).
     "mcp_servers": {},
     "mcp_secrets": {},
+    # Where the sign-in of each server with "auth": "oauth" is saved on this PC (by server name).
+    "mcp_oauth": {},
     # Claude Code plugins agents can be given (Claude policy → Plugins), by the name the plugin has in
     # its marketplace: {"impeccable": {"marketplace": "pbakaus/impeccable"}}.  The marketplace is a GitHub
     # owner/repo or an https git URL.  Each agent's VM installs the ones ticked for it before its next
@@ -304,7 +308,11 @@ DEFAULT_CONFIG: dict = {
     # Empty = no microphone button.  Audio goes only there, from the panel.
     "speech": {"enabled": True, "whisper_url": "", "language": "", "max_seconds": 120, "timeout_s": 60},
     # How the panel looks: the standard theme, and the themes you saved (themes.py).
-    "appearance": {"theme": "dusk", "themes": {}},
+    "appearance": {"theme": "classic", "themes": {}},
+    # What agents may know about you: your time zone and local time only when you switch it on
+    "owner": {"share_timezone": False},
+    # Messages to agents at set times (schedules.py), changed from Settings → Schedules
+    "schedules": [],
 }
 
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
@@ -315,7 +323,7 @@ def valid_repo(name: str) -> bool:
 
 
 # Settings that replace the default as a whole instead of merging into it key by key
-_WHOLE = ("tokens", "agents", "managed_settings", "secrets", "mcp_servers", "mcp_secrets", "themes", "model_servers", "plugins")
+_WHOLE = ("tokens", "agents", "managed_settings", "secrets", "mcp_servers", "mcp_secrets", "mcp_oauth", "themes", "model_servers", "plugins")
 
 
 def _merge(base: dict, over: dict) -> dict:
@@ -459,6 +467,9 @@ def _validate_routes(eg: dict) -> None:
     for k in ("keep_tokens", "push_own_branches"):
         if not isinstance(eg.get(k, True), bool):
             raise ValueError(f"egress.{k} must be true or false")
+    hold = eg.get("hold_seconds", 90)
+    if type(hold) is not int or not 0 <= hold <= 600:
+        raise ValueError("egress.hold_seconds must be a number of seconds from 0 to 600")
     from .egress_proxy import parse_doh
     d = eg.get("doh", "")
     if isinstance(d, dict):
@@ -508,6 +519,23 @@ def mcp_hosts(server: dict) -> list[str]:
             return []
         return [u.hostname.lower() + (f":{port}" if port else "")] if u.hostname else []
     return []
+
+
+OAUTH_VAR_PREFIX = "MCP_OAUTH_"  # the ${VAR} of a server that signs in with OAuth: its access token's stand-in
+
+
+def oauth_var(name: str) -> str:
+    return OAUTH_VAR_PREFIX + re.sub(r"[^A-Z0-9]", "_", name.upper())
+
+
+def mcp_for_vm(name: str, server: dict) -> dict:
+    """A server as a VM gets it.  One that signs in with OAuth sends its access token as a ${VAR},
+    which the VM only ever holds a stand-in for."""
+    if server.get("auth") != "oauth":
+        return server
+    out = {k: v for k, v in server.items() if k not in ("auth", "client_id", "scope")}
+    out["headers"] = dict(server.get("headers") or {}, Authorization="Bearer ${" + oauth_var(name) + "}")
+    return out
 
 
 MCP_LOGIN_HEADERS = ("authorization", "x-api-key")  # the headers the egress proxy swaps a stand-in in (TOKEN_HEADERS)
@@ -616,9 +644,13 @@ def _validate_mcp(cfg: dict) -> None:
                 raise ValueError(f"{where}.env must map names to strings")
         else:
             raise ValueError(f"{where}.type must be http, sse or stdio")
+        _validate_mcp_oauth(where, name, srv)
         for var in mcp_vars(srv):
-            if var in _RESERVED_VARS:
+            if var in _RESERVED_VARS or var.startswith(OAUTH_VAR_PREFIX):
                 raise ValueError(f"{where}: ${{{var}}} is reserved")
+    names = [oauth_var(n) for n, s in servers.items() if s.get("auth") == "oauth"]
+    if len(names) != len(set(names)):
+        raise ValueError("mcp_servers: two servers that sign in with OAuth differ only in - and _")
     sec = cfg.get("mcp_secrets", {})
     if not isinstance(sec, dict):
         raise ValueError("mcp_secrets must be an object")
@@ -626,6 +658,44 @@ def _validate_mcp(cfg: dict) -> None:
         if not re.match(r"^[A-Z][A-Z0-9_]{0,63}$", var):
             raise ValueError(f"mcp_secrets: bad name {var!r}")
         _check_secret_ref(ref, f"mcp_secrets.{var}")
+    signins = cfg.get("mcp_oauth", {})
+    if not isinstance(signins, dict):
+        raise ValueError("mcp_oauth must be an object")
+    for name, ref in signins.items():
+        if not MCP_NAME.match(name):
+            raise ValueError(f"mcp_oauth: bad name {name!r}")
+        _check_secret_ref(ref, f"mcp_oauth.{name}")
+
+
+def _validate_mcp_oauth(where: str, name: str, srv: dict) -> None:
+    """A server that signs in with OAuth: its token can only stay on this PC on port 443 of a host name."""
+    from urllib.parse import urlparse
+    from .tlsca import HOST_RE
+    if "auth" not in srv:
+        if "client_id" in srv or "scope" in srv:
+            raise ValueError(f"{where}: client_id and scope go only with \"auth\": \"oauth\"")
+        return
+    if srv["auth"] != "oauth" or srv.get("type") not in ("http", "sse"):
+        raise ValueError(f"{where}.auth can only be \"oauth\", on a remote server")
+    u = urlparse(srv["url"])
+    try:
+        port = u.port
+    except ValueError:
+        port = -1
+    try:
+        ipaddress.ip_address(u.hostname or "")
+        port = -1  # by name only: the start's certificates and the proxy go by host name
+    except ValueError:
+        pass
+    if port not in (None, 443) or not HOST_RE.match(u.hostname or ""):
+        raise ValueError(f"{where}: a server that signs in with OAuth needs a host name on port 443")
+    if any(k.lower() in MCP_LOGIN_HEADERS for k in srv.get("headers") or {}):
+        raise ValueError(f"{where}: a server that signs in with OAuth can't also have a key header")
+    for k, most in (("client_id", 512), ("scope", 1000)):
+        v = srv.get(k)
+        if v is not None and (not isinstance(v, str) or not 0 < len(v) <= most or not v.isprintable()
+                              or (k == "client_id" and " " in v) or "${" in v):
+            raise ValueError(f"{where}.{k} must be up to {most} printable characters")
 
 
 # Keep the plan through compaction: rules in CLAUDE.md, and a managed hook that puts ~/plan.md back into
@@ -742,6 +812,8 @@ def validate(cfg: dict) -> None:
         raise ValueError("speech.timeout_s must be 5..600")
     if cfg["attachments"]["max_file_bytes"] > 100 * 1024**2:
         raise ValueError("attachments.max_file_bytes is at most 100 MiB")
+    if not isinstance(cfg.get("owner"), dict) or not isinstance(cfg["owner"].get("share_timezone"), bool):
+        raise ValueError("owner.share_timezone must be true or false")
     if not isinstance(vm.get("nested_virt"), bool):
         raise ValueError("vm.nested_virt must be true or false")
     rh = cfg.get("remote_hosts", [])
@@ -818,6 +890,8 @@ def validate(cfg: dict) -> None:
         raise ValueError(f"identity.branch_names must be one of {', '.join(BRANCH_NAMES)}")
     from .themes import check_appearance
     check_appearance(cfg.get("appearance", {}))
+    from .schedules import check_all
+    check_all(cfg.get("schedules", []))
 
 
 def _check_identity(ident: dict, where: str) -> None:

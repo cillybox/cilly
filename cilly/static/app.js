@@ -236,9 +236,10 @@ function changed(key, value) {  // re-render guard so live updates don't clobber
 }
 
 // Whether you're typing in a field inside node, so a redraw waits until you leave it
+const typingField = (f) => !!f && (f.tagName === "TEXTAREA" || (f.tagName === "INPUT" && !["checkbox", "radio", "button"].includes(f.type)));
 function typingIn(node) {
   const f = document.activeElement;
-  return !!f && !!node?.contains(f) && (f.tagName === "TEXTAREA" || (f.tagName === "INPUT" && !["checkbox", "radio", "button"].includes(f.type)));
+  return !!node?.contains(f) && typingField(f);
 }
 
 // ---- toast / modals / popovers ----
@@ -394,7 +395,7 @@ function saveSwitch(onChange) {  // "Save on this PC", on by default where it's 
 }
 function askSecret(key, why) {
   return new Promise((resolve) => {
-    const inp = el("input", { class: "input mono", type: "password", autocomplete: "off", spellcheck: false, placeholder: "paste…" });
+    const inp = el("input", { class: "input mono", type: "password", autocomplete: "off", spellcheck: false, placeholder: "Paste…" });
     let remember = true;
     const done = async (ok) => {
       if (ok && inp.value.trim()) {
@@ -502,10 +503,10 @@ document.addEventListener("mousedown", (e) => {
 
 // ---- state ----
 let STATE = null;
-const UI = { view: "home", agentId: null, tab: "chat", sbHidden: false, drawer: false, search: "", closedGroups: new Set(), showArchived: false };
+const UI = { view: "home", agentId: null, tab: "chat", sbHidden: false, drawer: false, search: "", openGroups: new Set(), showArchived: false, compact: true };
 try {
   const sp = JSON.parse(localStorage.getItem("cilly-sidebar") || "null");
-  if (sp) { UI.closedGroups = new Set(sp.closed || []); UI.showArchived = !!sp.archived; }
+  if (sp) { UI.openGroups = new Set(sp.open || []); UI.showArchived = !!sp.archived; UI.compact = sp.compact !== false; }
 } catch { /* defaults */ }
 const MODE_LABEL = { ephemeral: "Ephemeral", persistent: "Persistent", memory: "Ephemeral + memory" };
 const MODE_HELP = {
@@ -517,13 +518,13 @@ const MODE_HELP = {
 const isOwner = () => STATE?.role !== "device";
 // What DEVICE_ROUTES and device_body_ok in server.py let a paired device do
 const PAIRED_CAN = { can: ["Create agents, chat with them and send them files", "Start and stop them, and turn MCP servers, plugins and skills on and off for them", "Add a plugin from GitHub with /plugin add",
-  "Change an agent's model, route, VM image and when it stops", "Change its Bash command and task time limits", "Rename, pin or archive it, move it into a project",
+  "Change an agent's model, route, VM image and when it stops", "Change its Bash command and task time limits", "Rename, pin or archive it, give it a role, move it into a project",
   "Link it to a research agent, with YOLO on or off, and attach a repository", "Allow a site for one agent on the ports every site gets",
   "Leave sites of the global allowlist out for one agent",
-  "Open the files in an agent's VM", "Answer agents in the inbox", "Use voice input", "See pull requests and image builds",
-  "See your themes and fonts"],
-cant: ["Use folders on your PC", "Add MCP servers or skills, or plugins from other sites", "Allow a site for all agents", "Delete or reset an agent", "Add project notes",
-  "Approve another device", "Open Settings, Claude policy or secrets"] };
+  "Open the files in an agent's VM", "Reorder, change or remove its queued messages", "Answer agents in the inbox", "Use voice input", "See pull requests and image builds",
+  "See your themes and fonts", "See schedules"],
+cant: ["Use folders on your PC", "Add MCP servers or skills, or plugins from other sites", "Allow a site for all agents", "Delete or reset an agent", "Add project notes", "Change an agent's backlog or send it an item",
+  "Add, change or run schedules, or approve an agent's follow-up", "Create a new agent another agent asks for", "Approve another device", "Open Settings, Claude policy or secrets"] };
 const PAIRED_SHORT = "Approve it once on your PC and it stays signed in. It can use your agents and the inbox, but not your PC's folders, settings or secrets.";
 // The two lists, collapsed under the short sentence wherever pairing is explained
 function pairedLists() {
@@ -531,6 +532,16 @@ function pairedLists() {
     el("ul", { class: "paired-list" }, items.map((t) => el("li", {}, t))));
   return el("details", { class: "adv" }, el("summary", {}, "What a paired device can do"),
     el("div", { class: "paired-cols adv-body" }, list("Can", PAIRED_CAN.can), list("Can't", PAIRED_CAN.cant)));
+}
+// A browser or paired device as a card: name, connection, a few facts, and what you can do with it
+const agoSecs = (t) => (t ? ago(new Date(t * 1000).toISOString()) : "not yet");
+const capital = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+function deviceCard(name, sub, conn, rows, foot) {
+  return el("div", { class: "card dev-card" },
+    el("div", { class: "dev-top" }, el("div", { class: "grow stack0" }, el("span", { class: "title" }, name), el("span", { class: "muted small" }, sub)),
+      conn === null ? "" : el("span", { class: "conn" + (conn ? "" : " down") }, el("span", { class: "dot " + (conn ? "s-ready" : "s-failed") }), conn ? "Connected" : "Can't reach cilly")),
+    el("div", { class: "dev-kvs" }, rows.map(([k, ...v]) => el("div", { class: "dev-kv" }, el("span", { class: "k" }, k), el("span", { class: "v" }, ...v)))),
+    foot ? el("div", { class: "dev-foot" }, foot) : "");
 }
 // what to allow for a blocked request: the host, or host:port when the port isn't one every site gets
 function siteFor(d) { return (STATE?.egress_ports || [443]).includes(d.port) ? d.host : `${d.host}:${d.port}`; }
@@ -540,6 +551,20 @@ const allowLabel = (d) => `Allow for ${agentName(d.agent)}`;  // Allow in the in
 const PORTS_NOTE = "Other ports can only be allowed from the panel on your PC.";
 function mayAllow(site) { const m = /:(\d+)$/.exec(site); return isOwner() || !m || (STATE?.egress_ports || [443]).includes(+m[1]); }
 const canAllow = (d) => mayAllow(siteFor(d));
+// Blocked requests the agent's proxy holds open while you decide: "agent:host:port" -> when it gives up (ms)
+const HOLDS = {};
+function noteHolds(items) {
+  for (const d of items) {
+    const k = `${d.agent}:${d.host}:${d.port}`;
+    if (d.held > 0) HOLDS[k] = Date.now() + d.held * 1000; else delete HOLDS[k];
+  }
+}
+const holdLeft = (k) => Math.max(0, Math.ceil(((HOLDS[k] || 0) - Date.now()) / 1000));
+const holdText = (s) => (s > 0 ? `Waiting ${s} s` : "");
+// Counts down on its own (tickHolds), so the card around it is never redrawn for it
+const holdTag = (agent, d) => el("span", { class: "hold-left muted small nowrap", "data-hold": `${agent}:${d.host}:${d.port}` },
+  holdText(holdLeft(`${agent}:${d.host}:${d.port}`)));
+function tickHolds() { for (const n of document.querySelectorAll("[data-hold]")) n.textContent = holdText(holdLeft(n.dataset.hold)); }
 function agentById(id) { return (STATE?.agents_list || []).find((a) => a.id === id); }
 function agentName(id) { const x = agentById(id); return x ? x.name : id; }
 function hostProblems() {
@@ -571,10 +596,30 @@ function connectionBar(down) {
   document.body.append(el("div", { class: "conn-bar", role: "alert" }, el("span", { class: "grow" }, "Can't reach cilly"),
     el("button", { class: "link", type: "button", onclick: () => loadState() }, "Retry")));
 }
+// Agents see whether you're at the panel and typed lately (server.py owner_info)
+const TYPING_MS = 3 * 60 * 1000;
+let TYPED_AT = 0;
+const noteTyping = () => { TYPED_AT = Date.now(); };
+function statePath() {
+  const q = new URLSearchParams();
+  if (Date.now() - TYPED_AT < TYPING_MS) q.set("typing", "1");
+  if (STATE?.role === "owner") {  // never a paired device's
+    try { q.set("tz", Intl.DateTimeFormat().resolvedOptions().timeZone || ""); } catch { /* no Intl */ }
+  }
+  const s = q.toString();
+  return "/api/state" + (s ? "?" + s : "");
+}
+const CONN = { ok: true, at: 0 };  // whether the last state poll got through, and when one last did (ms)
 async function loadState() {
   try {
-    STATE = await api("GET", "/api/state");
-  } catch (e) { if (!REJECTED) connectionBar(true); return; }
+    STATE = await api("GET", statePath());
+  } catch (e) {
+    if (!REJECTED) connectionBar(true);
+    CONN.ok = false;
+    if (ROUTED && UI.view === "more") VIEWS.more.update();  // its connection dot turns red
+    return;
+  }
+  Object.assign(CONN, { ok: true, at: Date.now() });
   connectionBar(false);
   watchAttach();  // say why an attach failed, even if you've navigated away from its agent
   if (!ROUTED) { route(); return; }
@@ -710,6 +755,7 @@ function checkInboxNotify() {  // new things waiting on you: a blocked site, a r
   for (const it of INBOX.items) {
     if (NOTE.inbox.has(it.key)) continue;
     NOTE.inbox.add(it.key);
+    if (it.done) continue;  // a record of what was sent without review, nothing to do
     if (!p.on || !p.needs || (it.agent && watching(it.agent))) continue;
     if (it.kind === "device") notify("A device wants to use cilly", `${it.name} shows the code ${pairCode(it.code)}`);
     else notify(`${agentName(it.agent)} needs you`, itemTitle(it), it.agent);
@@ -747,7 +793,7 @@ function go(view, opts) {
   if (view !== UI.view) UI.last = { view: UI.view, agentId: UI.agentId, tab: UI.tab, projectId: UI.projectId };  // for Cancel
   Object.assign(UI, { view, sec: null }, opts || {});  // sec: a project's or Settings' own screen on a phone
   if (view !== "agent") UI.agentId = null;
-  try { sessionStorage.setItem("cilly-view", JSON.stringify({ view: UI.view, agentId: UI.agentId, tab: UI.tab, projectId: UI.projectId })); } catch { /* fine */ }
+  try { sessionStorage.setItem("cilly-view", JSON.stringify({ view: UI.view, agentId: UI.agentId, tab: UI.tab, projectId: UI.projectId, sec: view === "project" ? UI.sec : null })); } catch { /* fine */ }
   closeDrawer();
   const main = $("main");
   SIGS = {};
@@ -787,7 +833,7 @@ function mountShell() {
   search.addEventListener("input", () => { UI.search = search.value.trim().toLowerCase(); SIGS.sbAgents = null; renderSidebar(); });
   const sidebar = el("nav", { class: "sidebar", id: "sidebar" },
     el("div", { class: "sb-logo" }, el("img", { class: "logo", src: "/logo.png", alt: "" }), el("span", { class: "sb-name" }, "cilly"),
-      el("button", { class: "icon-btn", title: "Hide sidebar (⌘\\)", "aria-label": "Hide sidebar", onclick: toggleSidebar }, el("span", { class: "panel-icon" }))),
+      el("button", { class: "icon-btn", title: `Hide sidebar (${modKey()}\\)`, "aria-label": "Hide sidebar", onclick: toggleSidebar }, el("span", { class: "panel-icon" }))),
     el("div", { class: "sb-nav" },
       el("button", { class: "sb-new", id: "sb-new", onclick: () => go("new") }, el("span", { class: "plus" }, "+"), "New agent"),
       el("button", { class: "sb-link sb-inbox", id: "sb-inbox", onclick: () => (POP?.inbox ? closePop() : openInbox()) }, "Inbox",
@@ -800,10 +846,12 @@ function mountShell() {
       el("button", { class: "sb-link", id: "sb-prs", onclick: () => go("prs") }, "Pull requests"),
       el("button", { class: "sb-link", id: "sb-policy", onclick: () => go("policy") }, "Claude policy"),
       el("button", { class: "sb-link", id: "sb-settings", onclick: () => go(isOwner() ? "settings" : "more") }, "Settings"),
+      el("label", { class: "sb-density row nowrap" }, el("span", { class: "grow" }, "Compact rows"),
+        sw(UI.compact, (on, b) => { setSw(b, on); UI.compact = on; saveSidebarPrefs(); renderSidebar(); })),
       el("div", { class: "sb-host", id: "sb-host" })));
   app.replaceChildren(sidebar,
     el("div", { class: "backdrop", id: "backdrop", hidden: true, onclick: toggleSidebar }),
-    el("button", { class: "icon-btn sb-show", id: "sb-show", hidden: true, title: "Show sidebar (⌘\\)", "aria-label": "Show sidebar", onclick: toggleSidebar },
+    el("button", { class: "icon-btn sb-show", id: "sb-show", hidden: true, title: `Show sidebar (${modKey()}\\)`, "aria-label": "Show sidebar", onclick: toggleSidebar },
       el("span", { class: "panel-icon" }), el("span", { class: "dot-badge", id: "sb-show-dot", hidden: true })),
     el("main", { class: "main", id: "main" }));
   mountMobileNav();
@@ -811,7 +859,7 @@ function mountShell() {
 }
 // The line under an agent's name: its own summary (~/status.txt in the VM), else your last message, else where it works.
 function agentLine(a) {
-  return ownLine(a) || (a.profile === "research" ? "Open web, no repository" : (a.repo || "No repository, scratch folder"));
+  return ownLine(a) || (a.profile === "research" ? "Open web, no repository" : (a.repo || "No repository (scratch folder)"));
 }
 function ownLine(a) {  // without the where-it-works fallback, for the header, which shows that already
   if (a.move) return a.move.step === 2 ? `Unpacking its home folder on ${String(a.move.to || "").replace(/\.qcow2$/, "")}` : "Packing its home folder";
@@ -943,43 +991,81 @@ const IDLE_STOP_LOSS = {
   ephemeral: "Files in the VM that you haven't exported are lost when it stops.",
   memory: "Files in the VM that you haven't exported are lost when it stops. Its conversations and memory notes are kept.",
 };
+// Waiting for you: the same rule as the state icon and the inbox, worked out by the server
+const needsYou = (a) => statusKey(a) === "waiting";
+const isWorking = (a) => ["running", "starting"].includes(statusKey(a));
+// The agent list's groups: what needs you and what works, from any project, then pinned, each project (all of
+// its agents), the rest and the archived ones
+function agentGroups(list) {
+  const live = list.filter((a) => !a.archived), needs = live.filter(needsYou), working = live.filter(isWorking);
+  const above = new Set([...needs, ...working]);
+  const pinned = live.filter((a) => a.pinned && !above.has(a));
+  return { needs, working, pinned, archived: list.filter((a) => a.archived),
+    projects: (STATE.projects || []).map((p) => { const agents = live.filter((a) => a.project === p.id); return { p, agents, waiting: agents.filter(needsYou).length }; }),
+    other: live.filter((a) => !above.has(a) && !a.pinned && !projectById(a.project)) };
+}
+// A project's agents are folded away until you open it. Opening one of its agents (or the project) opens it once.
+function openViewedProject() {
+  const viewing = UI.view === "project" ? UI.projectId : UI.view === "agent" ? UI.agentId : null, key = UI.view + ":" + viewing;
+  if (UI.sbViewed === key) return;
+  UI.sbViewed = key;
+  const id = UI.view === "project" ? viewing : STATE.agents_list.find((a) => a.id === viewing)?.project;
+  if (id && projectById(id) && !UI.openGroups.has("p:" + id)) { UI.openGroups.add("p:" + id); saveSidebarPrefs(); }
+}
+function toggleProject(p) {
+  const key = "p:" + p.id;
+  UI.openGroups.has(key) ? UI.openGroups.delete(key) : UI.openGroups.add(key);
+  saveSidebarPrefs();
+}
+function attnBadge(n) {
+  const label = `${n} waiting for you`;
+  return n ? el("span", { class: "attn", role: "img", "aria-label": label, title: label }, stateIcon("waiting"), String(n)) : "";
+}
+const sbDivider = (title, n, extra) => el("div", { class: "sb-div" }, el("span", {}, title), n === undefined ? "" : el("span", { class: "dim" }, String(n)),
+  el("span", { class: "sb-div-line" }), extra || "");
 function renderSidebar() {
   if (!STATE) return;
-  const projects = STATE.projects || [];
+  openViewedProject();
   const list = STATE.agents_list.filter((a) => !UI.search || a.name.toLowerCase().includes(UI.search) || projectName(a.project).toLowerCase().includes(UI.search));
   const box = $("sb-agents");
-  if (!editingIn(box) && changed("sbAgents", [list.map((a) => [a.id, a.name, statusText(a), agentLine(a), a.pinned, a.project, a.archived]), projects.map((p) => [p.id, p.name, p.pending.length]),
-    UI.agentId, UI.projectId, UI.view, UI.search, UI.showArchived, [...UI.closedGroups], isOwner()])) {
+  box.classList.toggle("compact", UI.compact);
+  if (!editingIn(box) && changed("sbAgents", [list.map((a) => [a.id, a.name, statusText(a), agentLine(a), a.pinned, a.project, a.archived, a.role, a.role_note]),
+    (STATE.projects || []).map((p) => [p.id, p.name, p.pending.length]), UI.agentId, UI.projectId, UI.view, UI.search, UI.showArchived, [...UI.openGroups], UI.compact, isOwner()])) {
     box.replaceChildren();
-    if (!STATE.agents_list.length) box.append(el("div", { class: "sb-empty" }, "No agents yet. They'll show up here."));
-    else if (!list.length) box.append(el("div", { class: "sb-empty" }, "No agent matches."));
-    // pinned first, then each project, then the rest; archived ones only when you ask
-    const live = list.filter((a) => !a.archived), archived = list.filter((a) => a.archived);
-    const section = (title, agents) => {
-      if (!agents.length) return;
-      box.append(el("div", { class: "sb-caption" }, title), ...agents.map((a) => sidebarRow(a)));
-    };
-    const pinned = live.filter((a) => a.pinned);
-    section("Pinned", pinned);
-    // projects: the name opens the project, the arrow folds its agents away
-    const shown = projects.filter((p) => !UI.search || p.name.toLowerCase().includes(UI.search) || live.some((a) => a.project === p.id));
-    if (shown.length || isOwner()) box.append(el("div", { class: "sb-caption row nowrap" }, el("span", { class: "grow" }, "Projects"),
-      isOwner() ? el("button", { class: "icon-btn sb-add", title: "New project", "aria-label": "New project", onclick: () => newProject() }, "+") : ""));
-    for (const p of shown) {
-      const agents = live.filter((a) => !a.pinned && a.project === p.id), key = "p:" + p.id, closed = UI.closedGroups.has(key);
-      box.append(el("div", { class: "sb-project" + (UI.view === "project" && UI.projectId === p.id ? " active" : "") },
-        el("button", { class: "sb-project-name", onclick: () => go("project", { projectId: p.id }) },
-          el("span", { class: "grow ellipsis" }, p.name), p.pending.length ? el("span", { class: "count-badge", title: "Suggested notes" }, String(p.pending.length)) : ""),
-        agents.length ? el("button", { class: "icon-btn sb-fold", "aria-expanded": String(!closed), title: closed ? "Show its agents" : "Hide its agents", onclick: () => {
-          closed ? UI.closedGroups.delete(key) : UI.closedGroups.add(key); saveSidebarPrefs(); SIGS.sbAgents = null; renderSidebar();
-        } }, closed ? `${agents.length} ` : "", foldMark(!closed)) : newHere(p)));  // an empty project is one line, with a +
-      if (!closed) for (const a of agents) box.append(sidebarRow(a));
-    }
-    section(pinned.length || shown.length ? "Other agents" : "Agents", live.filter((a) => !a.pinned && !projectById(a.project)));
-    if (archived.length) {
-      box.append(el("button", { class: "sb-caption sb-group", onclick: () => { UI.showArchived = !UI.showArchived; saveSidebarPrefs(); SIGS.sbAgents = null; renderSidebar(); } },
+    const row = (a, opts) => sidebarRow(a, { compact: UI.compact, ...opts });
+    const archivedFold = (archived) => {
+      if (!archived.length) return;
+      box.append(el("button", { class: "sb-caption sb-group", "aria-expanded": String(!!UI.showArchived), onclick: () => { UI.showArchived = !UI.showArchived; saveSidebarPrefs(); renderSidebar(); } },
         el("span", { class: "grow" }, `Archived (${archived.length})`), el("span", { class: "dim" }, foldMark(UI.showArchived))));
-      if (UI.showArchived) for (const a of archived) box.append(sidebarRow(a));
+      if (UI.showArchived) for (const a of archived) box.append(row(a, { tag: true }));
+    };
+    if (!STATE.agents_list.length) box.append(el("div", { class: "sb-empty" }, "No agents yet. Press New agent to make one."));
+    else if (!list.length) box.append(el("div", { class: "sb-empty" }, "No agent matches."));
+    if (UI.search) {  // what matches, in one list
+      box.append(...list.filter((a) => !a.archived).map((a) => row(a, { tag: true })));
+      archivedFold(list.filter((a) => a.archived));
+    } else {
+      const G = agentGroups(list);
+      const group = (title, agents, tag) => { if (agents.length) box.append(sbDivider(title, agents.length), ...agents.map((a) => row(a, { tag }))); };
+      group("Needs you", G.needs, true);
+      group("Working", G.working, true);
+      group("Pinned", G.pinned, true);
+      if (G.projects.length || isOwner()) box.append(sbDivider("Projects", G.projects.length,
+        isOwner() ? el("button", { class: "icon-btn sb-add", title: "New project", "aria-label": "New project", onclick: () => newProject() }, "+") : ""));
+      // the name opens the project, the count unfolds its agents
+      for (const { p, agents, waiting } of G.projects) {
+        const open = UI.openGroups.has("p:" + p.id);
+        box.append(el("div", { class: "sb-project" + (UI.view === "project" && UI.projectId === p.id ? " active" : "") },
+          el("button", { class: "sb-project-name", onclick: () => go("project", { projectId: p.id }) },
+            el("span", { class: "grow ellipsis" }, p.name), attnBadge(waiting),
+            p.pending.length ? el("span", { class: "count-badge", title: "Suggested notes" }, String(p.pending.length)) : ""),
+          agents.length ? el("button", { class: "icon-btn sb-fold", "aria-expanded": String(open), title: open ? "Hide its agents" : "Show its agents",
+            "aria-label": `${open ? "Hide" : "Show"} the agents in ${p.name}`, onclick: () => { toggleProject(p); renderSidebar(); } },
+            `${agents.length} `, foldMark(open)) : newHere(p)));  // an empty project is one line, with a +
+        if (open) for (const a of agents) box.append(row(a, { member: true }));
+      }
+      group(G.needs.length || G.working.length || G.pinned.length || G.projects.length ? "Other agents" : "Agents", G.other);
+      archivedFold(G.archived);
     }
   }
   $("sb-new").classList.toggle("active", UI.view === "new" || UI.view === "home");
@@ -998,8 +1084,9 @@ function buildLine() {
   return el("button", { class: "link build-line", onclick: () => openSettings("images") }, el("span", { class: "pulse" }), "Building an image");
 }
 const repeatsProjectRepo = (a) => !ownLine(a) && !!a.repo && (projectById(a.project)?.repos || []).includes(a.repo);  // the project row already says it
-function sidebarRow(a, underItsProject = false) {
-  const row = el("div", { class: "sb-row" + (a.id === UI.agentId ? " active" : "") + (a.archived ? " archived" : "") });
+// member: under its project's line. tag: its role, or its project's name, where the group doesn't say it. compact: one line.
+function sidebarRow(a, { member = false, tag = false, compact = false } = {}) {
+  const row = el("div", { class: "sb-row" + (member ? " member" : "") + (compact ? " compact" : "") + (a.id === UI.agentId ? " active" : "") + (a.archived ? " archived" : "") });
   row.agentId = a.id;
   const menu = (anchor) => {
     // the list can redraw while the menu is open, so rename the row that is there by then
@@ -1009,17 +1096,22 @@ function sidebarRow(a, underItsProject = false) {
     const opened = openPop(anchor, agentListMenu(a, rename), { width: wide ? 300 : 230, align: "left", onClose: () => more.setAttribute("aria-expanded", "false") });
     if (opened) { more.setAttribute("aria-expanded", "true"); POP.node.focus(); }
   };
-  const more = el("button", { class: "icon-btn sb-more", title: "Rename, pin, group, archive…", "aria-label": `Actions for ${a.name}`, "aria-haspopup": "menu", "aria-expanded": "false", onclick: (e) => {
+  const more = el("button", { class: "icon-btn sb-more", title: "Rename, pin, move to a project, archive…", "aria-label": `Actions for ${a.name}`, "aria-haspopup": "menu", "aria-expanded": "false", onclick: (e) => {
     e.stopPropagation(); menu(more);
   } }, "⋮");
-  const line = () => (underItsProject && repeatsProjectRepo(a) ? "" : el("div", { class: "l2 ellipsis", title: agentLine(a) }, agentLine(a)));
+  const summary = member && repeatsProjectRepo(a) ? "" : agentLine(a);
+  const ptag = () => (!tag ? "" : a.role ? roleChip(a, "sb-ptag") : projectById(a.project) ? el("span", { class: "sb-ptag", title: projectName(a.project) }, projectName(a.project)) : "");
   // the open agent's row isn't redrawn on a click, so the second click of a double-click lands on it
   const open = () => (UI.view === "agent" && UI.agentId === a.id && UI.tab === "chat" ? closeDrawer() : go("agent", { agentId: a.id, tab: "chat" }));
-  const l1 = (name) => { const [icon, rest] = rowState(a); return el("div", { class: "l1" }, icon, ...rest(name)); };
+  const lines = (name) => {
+    const [icon, rest] = rowState(a), [nm, st] = rest(name);
+    if (compact) return [el("div", { class: "l1" }, icon, nm, ptag(), summary ? el("span", { class: "sum ellipsis", title: summary }, summary) : "", st)];
+    return [el("div", { class: "l1" }, icon, nm, st, ptag()), summary ? el("div", { class: "l2 ellipsis", title: summary }, summary) : ""];
+  };
   const btn = el("button", { class: "sb-agent", onclick: open, ondblclick: () => row.rename() },
-    l1(el("span", { class: "name ellipsis", title: "Double-click to rename" }, a.name)), line());
+    ...lines(el("span", { class: "name ellipsis", title: "Double-click to rename" }, a.name)));
   row.rename = () => editName(btn, a.name, (name) => renameAgent(a, name), {
-    wrap: (f) => el("div", { class: "sb-agent editing" }, l1(f), line()) });
+    wrap: (f) => el("div", { class: "sb-agent editing" }, ...lines(f)) });
   row.append(btn, more);
   onHold(row, () => menu(row));
   return row;
@@ -1060,8 +1152,8 @@ function agentListMenu(a, rename, toProjects) {
     r: () => { closePop(); rename(); },
     p: () => organize({ pinned: !a.pinned }, a.pinned ? "Unpinned" : "Pinned", { pinned: !!a.pinned }),
     m: () => showProjects(),
-    a: () => (a.archived ? organize({ archived: false }, "Back in the list", { archived: true }) : stopped ? organize({ archived: true }, `Archived ${a.name}`, { archived: false }) : toast("Stop it first", true)),
-    d: async () => { closePop(); if (!isOwner()) return; if (await confirmModal(`Delete ${a.name}?`, "A running VM is killed immediately (no memory export). Logs are kept.", "Delete", true)) agentAction(a, "delete"); },
+    a: () => (a.archived ? organize({ archived: false }, "Back in the list", { archived: true }) : stopped ? organize({ archived: true }, `Archived ${a.name}`, { archived: false }) : toast("Stop the agent first", true)),
+    d: async () => { closePop(); if (!isOwner()) return; if (await confirmModal(`Delete ${a.name}?`, "A running VM is killed immediately and its memory is not exported. Logs are kept.", "Delete", true)) agentAction(a, "delete"); },
   };
   const keys = UI.view === "agent" && UI.agentId === a.id && !isPhone();  // a phone has no keys
   const item = (label, key, fn, cls, sub) => el("button", { class: "menu-item " + (cls || ""), onclick: fn },
@@ -1073,7 +1165,7 @@ function agentListMenu(a, rename, toProjects) {
     item(a.pinned ? "Unpin" : "Pin to the top", "p", actions.p),
     item("Move to project", keys ? "m" : "›", actions.m, "", projectName(a.project)),
     el("div", { class: "sep" }),
-    item(a.archived ? "Unarchive" : "Archive", "a", actions.a, "", a.archived ? "" : stopped ? "Hides it until you need it" : "Stop it first"),
+    item(a.archived ? "Unarchive" : "Archive", "a", actions.a, "", a.archived ? "" : stopped ? "Hides it until you need it" : "Stop the agent first"),
     isOwner() ? item("Delete", "d", actions.d, "danger") : "");
   function showProjects() {
     // moving it in gives it the project's instructions, sites, research agent and files
@@ -1088,12 +1180,32 @@ function agentListMenu(a, rename, toProjects) {
   if (toProjects) showProjects(); else main();
   return box;
 }
+// What the agent does, as the owner set it. Other agents read it in their notes.
+function roleChip(a, cls = "role-chip") {
+  if (!a.role) return "";
+  const where = projectName(a.project);
+  return el("span", { class: cls, title: [a.role_note, where].filter(Boolean).join(" · ") || a.role }, a.role);
+}
+// The role and its note as two fields, each saved when you leave it or press Enter
+function roleInputs(a) {
+  const field = (key, max, placeholder, label) => {
+    const f = el("input", { class: "input role-in", value: a[key] || "", maxlength: max, placeholder, spellcheck: true, "aria-label": `${label} of ${a.name}` });
+    f.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); f.blur(); } });
+    f.addEventListener("change", () => saveRole(a, { [key]: f.value.trim() }));
+    return f;
+  };
+  return [field("role", 40, "Role, such as Reviewer", "Role"), field("role_note", 200, "What it does, in one line", "Role note")];
+}
+async function saveRole(a, body) {
+  try { await api("POST", `/api/agents/${a.id}/organize`, body); toast("Role saved"); } catch (e) { toast(e.message, true); }
+  await loadState();
+}
 async function renameAgent(a, name) {  // the server checks the name and says what it allows
   try { await api("POST", `/api/agents/${a.id}/organize`, { name }); toast(`Renamed to ${name}`); } catch (e) { toast(e.message, true); }
   await loadState();
 }
 function saveSidebarPrefs() {  // per-browser conveniences only
-  try { localStorage.setItem("cilly-sidebar", JSON.stringify({ closed: [...UI.closedGroups], archived: UI.showArchived })); } catch { /* fine */ }
+  try { localStorage.setItem("cilly-sidebar", JSON.stringify({ open: [...UI.openGroups], archived: UI.showArchived, compact: UI.compact })); } catch { /* fine */ }
 }
 
 // ---- quick switcher (⌘K / Ctrl+K): any agent, project or page ----
@@ -1120,7 +1232,7 @@ function switcherItems() {
   return [
     ...agents.map((a) => ({ label: a.name, kind: statusText(a), icon: statusKey(a), go: () => go("agent", { agentId: a.id, tab: "chat" }) })),
     ...(STATE.projects || []).map((p) => ({ label: p.name, kind: "Project", go: () => go("project", { projectId: p.id }) })),
-    page("Inbox", openInbox), page("New agent", () => go("new")), page("Pull requests", () => go("prs")),
+    page("Inbox", openInbox), page("New agent", () => go("new")), page("Who's who", () => go("team")), page("Pull requests", () => go("prs")),
     ...(isOwner() ? [page("Claude policy", () => go("policy")), page("Settings", () => go("settings")),
       ...SETTINGS_TABS.map(([k, label]) => ({ label, kind: "Settings", go: () => openSettings(k) }))]
       : [page("This device", () => go("more"))]),
@@ -1194,6 +1306,9 @@ document.addEventListener("keydown", (e) => {
     e.preventDefault(); agentShortcut(agentKey(e));
   }
   else if (mod && (e.key === "s" || e.key === "S") && UI.view === "policy") { e.preventDefault(); VIEWS.policy.save?.(); }
+  else if (e.key === "/" && !mod && !e.altKey && UI.view === "settings" && !SWITCHER && !document.querySelector(".modal-back")
+    && !typingField(document.activeElement) && document.activeElement?.tagName !== "SELECT" && !document.activeElement?.isContentEditable
+    && VIEWS.settings.focusSearch()) e.preventDefault();  // Search settings
   else if (e.key === "Escape") {
     if (SWITCHER) closeSwitcher();
     else if (typeof VOICE !== "undefined" && VOICE.on) voiceStop();
@@ -1294,7 +1409,7 @@ function showPairWait(box, req) {
 }
 function tokenForm(rememberFirst) {  // e.g. a home-screen app on your phone: paste the link once
   let remember = !!rememberFirst;
-  const inp = el("input", { class: "input mono", type: "password", autocomplete: "off", spellcheck: false, placeholder: "paste the link or the token",
+  const inp = el("input", { class: "input mono", type: "password", autocomplete: "off", spellcheck: false, placeholder: "Paste the link or the token",
     "aria-label": "Panel link or token" });
   const open = () => {
     const v = inp.value.trim(), m = v.match(/[#&]t=([A-Za-z0-9_-]+)/) || v.match(/^([A-Za-z0-9_-]{16,})$/);
@@ -1318,7 +1433,7 @@ function route() {  // the first screen, once the state is there
   try { saved = JSON.parse(sessionStorage.getItem("cilly-view") || "null"); } catch { /* fine */ }
   if (isOwner() && !STATE.setup.done && !STATE.agents_list.length) go("setup", { setupStep: 0 });
   else if (OPEN_AGENT && agentById(OPEN_AGENT)) go("agent", { agentId: OPEN_AGENT, tab: "chat" });
-  else if (saved && VIEWS[saved.view] && !["review", "setup"].includes(saved.view) && (saved.view !== "agent" || agentById(saved.agentId))) go(saved.view, { agentId: saved.agentId, tab: saved.tab || "chat", projectId: saved.projectId });
+  else if (saved && VIEWS[saved.view] && !["review", "setup"].includes(saved.view) && (saved.view !== "agent" || agentById(saved.agentId))) go(saved.view, { agentId: saved.agentId, tab: saved.tab || "chat", projectId: saved.projectId, sec: saved.sec || null });
   else if (STATE.agents_list.length) isPhone() ? go("agents") : go("agent", { agentId: STATE.agents_list[0].id, tab: "chat" });
   else go("new");
   checkNotify();
@@ -1327,7 +1442,7 @@ function route() {  // the first screen, once the state is there
 document.addEventListener("DOMContentLoaded", async () => {
   if (!TOKEN) { mountNoToken(); return; }
   mountShell();
-  try { STATE = await api("GET", "/api/state"); } catch { if (REJECTED) return; }
+  try { STATE = await api("GET", statePath()); } catch { if (REJECTED) return; }
   if (STATE) route();
   else {  // an empty shell with the same bar, until the first load works
     connectionBar(true);
@@ -1338,6 +1453,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   // keep watching in a background tab when notifications are on (browsers slow these timers down)
   setInterval(() => { if (!document.hidden || notePrefs().on) loadState(); }, 4000);
   setInterval(() => { if (!document.hidden || notePrefs().on) pollInbox(); }, 5000);
+  setInterval(tickHolds, 1000);
   let lastReturn = 0;  // back from the background: fresh data now, not at the next tick
   const refreshOnReturn = () => { if (document.hidden || Date.now() - lastReturn < 2000) return; lastReturn = Date.now(); loadState(); pollInbox(); };
   document.addEventListener("visibilitychange", refreshOnReturn);

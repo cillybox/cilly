@@ -202,6 +202,114 @@ class HandoffTests(unittest.TestCase):
         with open(ca.paths.allow_file) as f:
             self.assertNotIn("crates.io", f.read().split())
 
+    def test_the_backlog_from_the_vm_waits_for_you(self):
+        self.app.secrets.set_pasted("mcp:LEAKY", "sk-secret-for-backlog-1234")
+        _, ca = self.agents()
+        app = self.app
+        self.assertIsNone(ca.meta.get("project"))  # an agent outside a project has one too
+        iid = app.api_agent_backlog(ca.id, None, "add", {"text": "Fix the login timeout."})["backlog"][0]["id"]
+        md = app.policy_for(ca)["claude_md"]
+        self.assertIn(f"- {iid}: Fix the login timeout.", md)
+        self.assertIn("~/outbox/backlog.md", md)
+        self.assertNotIn("# Project:", md)
+        app.api_agent_message(ca.id, {"instructions": "write outbox backlog.md\n- Add a dark theme.\n- add a dark  theme.\n"
+                                                      "- Rotate sk-secret-for-backlog-1234.\n"})
+        self.wait(lambda: len(ca.meta.get("backlog_pending", [])) == 2, "suggested items")
+        self.assertEqual(sorted(n["text"] for n in ca.meta["backlog_pending"]), ["Add a dark theme.", "Rotate [hidden]."])
+        self.assertEqual([n["state"] for n in ca.meta["backlog"]], ["open"])  # nothing approved on its own
+        app.api_agent_message(ca.id, {"instructions": f"write outbox backlog-done.md\n- {iid}\n00000000\nnot an id {iid}x\n"})
+        self.wait(lambda: ca.meta["backlog"][0]["state"] == "check", "a done report")
+        self.assertEqual(len(ca.meta["backlog_pending"]), 2)  # reread, not proposed again
+        items = [i for i in app.api_inbox({})["items"] if i["kind"] == "backlog"]
+        self.assertEqual(sorted((i["text"], i["check"], i["agent"]) for i in items),
+                         [("Add a dark theme.", False, ca.id), ("Fix the login timeout.", True, ca.id), ("Rotate [hidden].", False, ca.id)])
+        self.assertEqual(ca.meta["backlog"][0]["agent_id"], ca.id)
+        self.assertNotIn("backlog_seen", ca.public())  # the hashes stay on the PC's side
+        dark = next(i for i in items if i["text"] == "Add a dark theme.")
+        app.api_agent_backlog(ca.id, dark["id"], "approve", {})
+        app.api_agent_backlog(ca.id, next(i["id"] for i in items if i["text"].startswith("Rotate")), "dismiss", {})
+        a = app.api_agent_backlog(ca.id, iid, "done", {})  # you confirm it
+        self.assertEqual([(n["text"], n["state"]) for n in a["backlog"]], [("Fix the login timeout.", "done"), ("Add a dark theme.", "open")])
+        self.assertEqual((a["backlog_pending"], [i for i in app.api_inbox({})["items"] if i["kind"] == "backlog"]), ([], []))
+        md = app.policy_for(ca)["claude_md"]
+        self.assertIn("Add a dark theme.", md)
+        self.assertNotIn("Fix the login timeout.", md)  # done items aren't listed
+
+    def test_a_project_member_keeps_its_own_backlog(self):
+        _, ca = self.agents()
+        app = self.app
+        other = app.manager.get(app.api_create_agent({"name": "helper", "profile": "coding", "mode": "persistent", "repo": "me/repo"})["id"])
+        pid = app.api_project_create({"name": "Lantern"})["id"]
+        for a in (ca, other):
+            app.api_agent_organize(a.id, {"project": pid})
+        app.api_agent_backlog(ca.id, None, "add", {"text": "Only for coder."})
+        self.assertNotIn("Only for coder.", app.policy_for(other)["claude_md"])
+        md = app.policy_for(ca)["claude_md"]
+        self.assertIn("Only for coder.", md)
+        self.assertLess(md.index("# Project: Lantern"), md.index("# Your backlog"))
+        app.api_agent_message(ca.id, {"instructions": "write outbox project-notes.md\n- Use pnpm.\n"})
+        self.wait(lambda: app.projects.get(pid)["pending"], "a suggested note")  # notes still go to the project
+        self.assertEqual([n["text"] for n in ca.meta["backlog"]], ["Only for coder."])
+
+    def test_research_agents_have_no_backlog(self):
+        from cilly.server import ApiError
+        ra, _ = self.agents()
+        for action, iid in (("add", None), ("do-now", "00000000"), ("approve", "00000000")):
+            with self.assertRaises(ApiError, msg=action) as e:
+                self.app.api_agent_backlog(ra.id, iid, action, {"text": "x"})
+            self.assertEqual(e.exception.code, 400)
+        with self.assertRaises(ApiError) as e:
+            self.app.api_agent_backlog("00000000", None, "add", {"text": "x"})
+        self.assertEqual(e.exception.code, 404)
+        self.assertNotIn("backlog", ra.meta)
+        self.assertNotIn("backlog", self.app.policy_for(ra)["claude_md"].lower())
+
+    def test_do_now_sends_the_item_to_its_agent(self):
+        from cilly.server import ApiError
+        _, ca = self.agents()
+        app = self.app
+        iid = app.api_agent_backlog(ca.id, None, "add", {"text": "/clear the cache"})["backlog"][0]["id"]
+        with self.assertRaises(ApiError) as e:
+            app.api_agent_backlog(ca.id, "00000000", "do-now", {})
+        self.assertEqual(e.exception.code, 404)
+        n = app.api_agent_backlog(ca.id, iid, "do-now", {})["backlog"][0]
+        task = ca.meta["tasks"][-1]
+        self.assertEqual((n["state"], n["task"], n["agent_id"]), ("doing", task["id"], ca.id))
+        self.assertTrue(task["instructions"].startswith(f"Backlog item {iid}: /clear the cache"))  # never a command
+        self.assertTrue(task["continue"])
+        self.wait(lambda: ca.meta["tasks"][-1]["state"] == "done", "the task")
+        app.api_state({})
+        self.assertEqual(ca.meta["backlog"][0]["state"], "doing")  # done only when you or the agent say so
+        with self.assertRaises(ApiError):
+            app.api_agent_backlog(ca.id, iid, "do-now", {})  # not twice
+        self.assertEqual(app.api_agent_backlog(ca.id, iid, "reopen", {})["backlog"][0]["state"], "open")
+
+    def test_do_now_marks_its_task_with_the_item(self):
+        _, ca = self.agents()
+        app = self.app
+        iid = app.api_agent_backlog(ca.id, None, "add", {"text": "Show the word count."})["backlog"][0]["id"]
+        app.api_agent_backlog(ca.id, iid, "do-now", {})
+        self.assertEqual(ca.meta["tasks"][-1]["backlog"], iid)
+        app.api_agent_message(ca.id, {"instructions": "Backlog item x: hi", "backlog": iid})  # only Do now sets it
+        self.assertNotIn("backlog", ca.meta["tasks"][-1])
+
+    def test_an_item_whose_task_is_interrupted_is_open_again(self):
+        _, ca = self.agents()
+        app = self.app
+        iid = app.api_agent_backlog(ca.id, None, "add", {"text": "stream events while you work"})["backlog"][0]["id"]
+        app.api_agent_backlog(ca.id, iid, "do-now", {})
+        self.wait(lambda: ca.meta["tasks"][-1]["state"] == "running", "the task runs")
+        app.api_interrupt(ca.id)
+        self.wait(lambda: ca.meta["backlog"][0]["state"] == "open", "open again")
+        n = ca.meta["backlog"][0]
+        self.assertEqual((ca.meta["tasks"][-1]["state"], n["task"], n["agent_id"]), ("interrupted", None, None))
+        # a VM that stops ends the task without after_task: the next state poll reopens it
+        app.api_agent_backlog(ca.id, iid, "do-now", {})
+        with ca.lock:
+            ca.meta["tasks"][-1]["state"] = "failed"
+        app.api_state({})
+        self.assertEqual(ca.meta["backlog"][0]["state"], "open")
+
     def test_groups_become_projects(self):
         _, ca = self.agents()
         ca.set(group="Old Group")
@@ -599,6 +707,461 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual([d["host"] for d in self.app.api_denials(ca.id, {})["denials"]], ["evil.example.net"])
         deny("example.com", 443, "2099-01-01T00:00:00Z")  # the agent itself, later
         self.assertEqual({d["host"] for d in self.app.api_denials(ca.id, {})["denials"]}, {"evil.example.net", "example.com"})
+
+
+class AgentHandoffTests(unittest.TestCase):
+    """A coding agent hands files to another one, and the reply comes back, each time approved by you."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        t = self.tmp.name
+        env = {"XDG_CONFIG_HOME": os.path.join(t, "cfg"), "XDG_DATA_HOME": os.path.join(t, "data"),
+               "XDG_RUNTIME_DIR": os.path.join(t, "run"), "PATH": FAKE_BIN + os.pathsep + os.environ["PATH"],
+               "FAKE_MEMOUT": "none"}
+        os.makedirs(env["XDG_RUNTIME_DIR"])
+        os.makedirs(os.path.join(env["XDG_CONFIG_HOME"], "cilly"))
+        with open(os.path.join(env["XDG_CONFIG_HOME"], "cilly", "config.json"), "w") as f:
+            json.dump({"vm": {"use_bwrap": "off"}}, f)
+        self.env = mock.patch.dict(os.environ, env)
+        self.env.start()
+        for f in os.listdir(FAKE_BIN):
+            os.chmod(os.path.join(FAKE_BIN, f), 0o755)
+        from cilly import vm as V
+        from cilly.server import App
+        open(os.path.join(V.images_dir(), "base-test.qcow2"), "w").close()
+        self.tools = mock.patch.object(V, "detect_tools", lambda cfg: {
+            "qemu": os.path.join(FAKE_BIN, "qemu-system-x86_64"), "qemu-img": os.path.join(FAKE_BIN, "qemu-img"),
+            "bwrap": None, "virtiofsd": None, "xorriso": None, "kvm": True})
+        self.tools.start()
+        self.app = App(0)
+        self.app.secrets.set_pasted("agent:claude:CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat-coding")
+        self.app.secrets.set_pasted("research:CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat-research")
+        self.coder, self.events = self.agent("coder"), self.agent("omni-events")
+
+    def tearDown(self):
+        self.app.manager.shutdown_all()
+        self.tools.stop()
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def wait(self, cond, what, timeout=10):
+        end = time.time() + timeout
+        while time.time() < end:
+            if cond():
+                return
+            time.sleep(0.05)
+        self.fail(f"timed out waiting for {what}")
+
+    def agent(self, name, profile="coding"):
+        a = self.app.manager.get(self.app.api_create_agent({"name": name, "profile": profile, "mode": "persistent"})["id"])
+        self.wait(lambda: a.meta["state"] == "ready", f"{name} ready")
+        return a
+
+    def log(self, a):
+        return self.app.manager.read_log(a.id, "agent", 0)["text"]
+
+    def status(self, a):
+        return [e["text"] for e in self.app.manager.read_chat(a.id)["events"] if e["k"] == "status"]
+
+    def run_task(self, a, text):
+        tid = self.app.api_agent_message(a.id, {"instructions": text})["task"]
+        self.wait(lambda: next(t for t in a.meta["tasks"] if t["id"] == tid)["state"] == "done", "the task")
+        time.sleep(0.3)  # after_task reads the outbox once the task is done
+        return tid
+
+    def handoffs(self):
+        return [i for i in self.app.api_inbox({})["items"] if i["kind"] == "handoff"]
+
+    def write(self, a, name, content):
+        self.run_task(a, f"write outbox {name}\n{content}")
+
+    def ask(self, a, name="send.json", **kw):
+        req = {"to": "omni-events", "why": "It owns the event parser.", "files": ["report.md", "notes/todo.txt"],
+               "message": "Check the parser against this report.", "reply": True, **kw}
+        self.write(a, f"handoff/{name}", json.dumps(req))
+
+    def test_a_handoff_waits_for_you_then_goes_read_only_with_who_and_why(self):
+        app, coder, events = self.app, self.coder, self.events
+        self.assertIn("~/outbox/handoff/<name>.json", app.policy_for(coder)["claude_md"])
+        self.assertIn("Research agents can't send or receive handoffs", app.policy_for(coder)["claude_md"])
+        self.ask(coder)
+        self.wait(lambda: self.handoffs(), "the inbox item")
+        it = self.handoffs()[0]
+        self.assertEqual((it["agent"], it["to"], it["why"], it["reply"]), (coder.id, events.id, "It owns the event parser.", True))
+        self.assertEqual([f["path"] for f in it["files"]], ["report.md", "notes/todo.txt"])
+        self.assertEqual(it["files"][1]["size"], len("1. ship it\n"))
+        self.assertNotIn(f"inbox {it['id']}", self.log(events))  # nothing without you
+        got = app.api_handoff_get(coder.id, it["id"])
+        self.assertEqual(got["files"][1], {"path": "notes/todo.txt", "content": "1. ship it\n"})
+        app.api_handoff_action(coder.id, it["id"], "approve", {})
+        self.wait(lambda: f"inbox {it['id']} files=report.md,notes/todo.txt" in self.log(events), "the delivery")
+        t = events.meta["tasks"][-1]
+        self.assertEqual(t["from_agent"], coder.id)
+        self.assertTrue(t["instructions"].startswith(f"Handoff {it['id']}: coder sent you these files, read-only: "
+                                                     f"/inbox/{it['id']}/report.md, /inbox/{it['id']}/notes/todo.txt."))
+        self.assertIn("Why: It owns the event parser.", t["instructions"])
+        self.assertIn("Check the parser against this report.", t["instructions"])
+        self.assertIn(f"~/outbox/handoff/reply-{it['id']}.md", t["instructions"])
+        self.assertIn(f"Handoff to omni-events approved. The files are in its /inbox/{it['id']}/.", self.status(coder))
+        self.assertEqual(self.handoffs(), [])
+        from cilly.server import ApiError
+        with self.assertRaises(ApiError):
+            app.api_handoff_action(coder.id, it["id"], "approve", {})  # not twice
+        self.wait(lambda: t["state"] == "done", "the receiver's task")
+        # a file left as it was is read once
+        self.run_task(coder, "carry on")
+        self.assertEqual(len(coder.meta["handoffs"]), 1)
+
+        # the reply comes back the same way
+        self.write(events, f"handoff/reply-{it['id']}.md", "The parser is fine.")
+        self.wait(lambda: self.handoffs(), "the reply in the inbox")
+        rep = self.handoffs()[0]
+        self.assertEqual((rep["agent"], rep["to"], rep["reply_to"]), (events.id, coder.id, it["id"]))
+        app.api_handoff_action(events.id, rep["id"], "approve", {"to": events.id})  # a reply goes back, wherever you point it
+        self.wait(lambda: f"inbox {it['id']} files=reply.md" in self.log(coder), "the reply delivered")
+        back = coder.meta["tasks"][-1]
+        self.assertEqual(back["instructions"], f"Reply from omni-events to your handoff {it['id']}: see /inbox/{it['id']}/reply.md")
+        self.assertEqual(back["from_agent"], events.id)
+        self.assertEqual(app.api_handoff_get(events.id, rep["id"])["files"], [{"path": "reply.md", "content": "The parser is fine."}])
+        self.assertEqual(coder.meta["handoffs"][0]["state"], "replied")
+        self.assertIn("Reply to coder approved and sent.", self.status(events))
+        self.wait(lambda: back["state"] == "done", "the sender's task")
+        self.run_task(events, "carry on")  # replied: the file isn't read again
+        self.assertEqual(len(events.meta["handoffs"]), 1)
+
+    def test_you_can_send_it_to_another_agent_or_dismiss_it(self):
+        app, coder, events = self.app, self.coder, self.events
+        other = self.agent("other")
+        self.ask(coder, reply=False)
+        self.wait(lambda: self.handoffs(), "the inbox item")
+        hid = self.handoffs()[0]["id"]
+        app.api_handoff_action(coder.id, hid, "approve", {"to": other.id})
+        self.wait(lambda: f"inbox {hid} files=" in self.log(other), "the delivery")
+        self.assertNotIn(f"inbox {hid}", self.log(events))
+        self.assertNotIn("reply-", other.meta["tasks"][-1]["instructions"])
+        self.assertEqual(coder.meta["handoffs"][0]["to"], other.id)
+        self.ask(coder, name="again.json")
+        self.wait(lambda: self.handoffs(), "the second item")
+        hid2 = self.handoffs()[0]["id"]
+        app.api_handoff_action(coder.id, hid2, "dismiss", {})
+        self.assertIn("Handoff to omni-events dismissed. Nothing was sent.", self.status(coder))
+        self.assertEqual(self.handoffs(), [])
+        self.assertNotIn(f"inbox {hid2}", self.log(events))
+        from cilly.server import ApiError
+        with self.assertRaises(ApiError):
+            app.api_handoff_action(coder.id, hid2, "approve", {})
+
+    def test_a_stopped_receiver_starts_and_gets_the_files_first(self):
+        app, coder, events = self.app, self.coder, self.events
+        app.api_agent_action(events.id, "stop", {})
+        self.wait(lambda: events.meta["state"] == "stopped" and not events.running, "stopped")
+        self.ask(coder)
+        self.wait(lambda: self.handoffs(), "the inbox item")
+        hid = self.handoffs()[0]["id"]
+        app.api_handoff_action(coder.id, hid, "approve", {})
+        self.wait(lambda: f"inbox {hid} files=report.md,notes/todo.txt" in self.log(events), "the delivery")
+        self.wait(lambda: events.meta["tasks"][-1]["state"] == "done", "the receiver's task")
+        log = self.log(events)
+        self.assertLess(log.index(f"inbox {hid} files="), log.index(f"head='Handoff {hid}: coder sent you"))
+        self.assertEqual(events.meta["inbox_pending"], [])
+
+    def test_a_handoff_that_doesnt_fit_is_refused_with_the_reason(self):
+        coder = self.coder
+        self.agent("researcher", profile="research")
+        self.write(coder, "handoff/bad name!.json", "{}")
+        self.ask(coder, name="binary.json", files=["screenshot.png"])
+        self.ask(coder, name="many.json", files=[f"f{i}.md" for i in range(11)])
+        self.ask(coder, name="nobody.json", to="nobody")
+        self.ask(coder, name="web.json", to="researcher")
+        self.ask(coder, name="self.json", to="coder")
+        self.ask(coder, name="up.json", files=["../.ssh/id_rsa"])
+        self.ask(coder, name="gone.json", files=["missing.md"])
+        self.write(coder, "handoff/long.json", json.dumps({"to": "omni-events", "why": "x" * 501, "files": ["report.md"]}))
+        st = self.status(coder)
+        where = "Handoff in ~/outbox/handoff/"
+        for line in ["A handoff file was refused: its name must be letters, digits, dots, dashes or underscores, ending in .json.",
+                     f"{where}binary.json refused: screenshot.png isn't UTF-8 text.",
+                     f"{where}many.json refused: it lists more than 10 files.",
+                     f"{where}nobody.json refused: there's no agent with that name.",
+                     f"{where}web.json refused: research agents can't receive handoffs, because they have the open web.",
+                     f"{where}self.json refused: an agent can't hand off to itself.",
+                     f"{where}up.json refused: a file name has characters the panel doesn't take, or isn't under ~/outbox.",
+                     f"{where}gone.json refused: missing.md isn't a file in ~/outbox.",
+                     f"{where}long.json refused: \"why\" is longer than 500 characters."]:
+            self.assertIn(line, st)
+        self.assertEqual(self.handoffs(), [])
+        self.assertNotIn("handoffs", coder.meta)
+
+    def test_research_agents_never_send_handoffs(self):
+        ra = self.agent("researcher", profile="research")
+        self.write(ra, "handoff/send.json", json.dumps({"to": "coder", "why": "x", "files": ["report.md"]}))
+        self.assertEqual(self.handoffs(), [])
+        self.assertNotIn("handoffs", ra.meta)
+
+    def test_secrets_are_hidden_in_what_it_sends(self):
+        coder = self.coder
+        self.write(coder, "creds.md", "token sk-ant-oat-coding here")
+        self.ask(coder, why="Uses sk-ant-oat-coding for the login.", message="Log in with sk-ant-oat-coding.", files=["creds.md"])
+        self.wait(lambda: self.handoffs(), "the inbox item")
+        it = self.handoffs()[0]
+        self.assertNotIn("sk-ant-oat-coding", json.dumps(it))
+        self.assertIn("[hidden]", it["why"])
+        files = self.app.api_handoff_get(coder.id, it["id"])["files"]
+        self.assertEqual(files[0]["content"], "token [hidden] here")
+
+
+class NewAgentRequestTests(unittest.TestCase):
+    """A coding agent asks for a new permanent agent with a role, and you decide."""
+    wait, agent, log, status, run_task, write = (AgentHandoffTests.wait, AgentHandoffTests.agent, AgentHandoffTests.log,
+                                                 AgentHandoffTests.status, AgentHandoffTests.run_task, AgentHandoffTests.write)
+    tearDown = AgentHandoffTests.tearDown
+
+    def setUp(self):
+        AgentHandoffTests.setUp(self)
+        cfg = json.loads(json.dumps(self.app.cfg()))
+        cfg["tokens"] = {"bot": {"repos": ["me/repo"], "secret": {}}}
+        self.app.set_cfg(cfg)
+
+    def items(self):
+        return [i for i in self.app.api_inbox({})["items"] if i["kind"] == "new_agent"]
+
+    def ask(self, **kw):
+        req = {"name": "reviewer", "role": "Reviewer", "role_note": "Reviews every PR.", "why": "Nobody reviews the PRs.",
+               "repo": "me/repo", "project": None, "instructions": "Review only. Never push.", **kw}
+        self.write(self.coder, "new-agent.json", json.dumps(req))
+
+    def names(self):
+        return sorted(a.meta["name"] for a in self.app.manager.agents.values())
+
+    def test_a_request_waits_for_you_and_create_makes_the_agent(self):
+        app, coder = self.app, self.coder
+        self.assertIn("~/outbox/new-agent.json", app.policy_for(coder)["claude_md"])
+        pid = app.api_project_create({"name": "Lantern"})["id"]
+        app.api_project_update(pid, {"defaults": {"model": "opus", "effort": "high"}})
+        self.ask(project="Lantern")
+        self.wait(lambda: self.items(), "the inbox item")
+        it = self.items()[0]
+        self.assertEqual((it["agent"], it["name"], it["role"], it["role_note"], it["why"], it["repo"], it["for_project"], it["instructions"]),
+                         (coder.id, "reviewer", "Reviewer", "Reviews every PR.", "Nobody reviews the PRs.", "me/repo", pid, "Review only. Never push."))
+        self.assertEqual(self.names(), ["coder", "omni-events"])  # nothing without you
+        r = app.api_new_agent(coder.id, it["id"], "create", {"role_note": "Reviews every pull request."})
+        new = app.manager.get(r["agent"]["id"])
+        m = new.meta
+        self.assertEqual((m["name"], m["role"], m["role_note"], m["project"], m["mode"], m["repo"], m["auto_stop"], m["model"]),
+                         ("reviewer", "Reviewer", "Reviews every pull request.", pid, "persistent", "me/repo", False, "opus"))
+        md = app.policy_for(new)["claude_md"]
+        self.assertIn("- Your role: Reviewer. Reviews every pull request.", md)
+        self.assertIn("Review only. Never push.", md)
+        self.assertIn("New agent reviewer created. It's among your other coding agents now.", self.status(coder))
+        self.assertIn("  - reviewer (Reviewer): Reviews every pull request.", app.policy_for(coder)["claude_md"])
+        self.assertEqual(self.items(), [])
+        from cilly.server import ApiError
+        with self.assertRaises(ApiError):
+            app.api_new_agent(coder.id, it["id"], "create", {"name": "reviewer two"})  # not twice
+        self.run_task(coder, "carry on")  # a file left as it was is read once
+        self.assertEqual(self.items(), [])
+        self.wait(lambda: m["state"] == "ready", "the new agent ready")
+
+    def test_you_can_dismiss_it(self):
+        self.ask()
+        self.wait(lambda: self.items(), "the inbox item")
+        self.app.api_new_agent(self.coder.id, self.items()[0]["id"], "dismiss", {})
+        self.assertIn("New agent reviewer dismissed. Nothing was created.", self.status(self.coder))
+        self.assertEqual((self.items(), self.names()), ([], ["coder", "omni-events"]))
+
+    def test_your_edits_are_checked_too(self):
+        self.ask()
+        self.wait(lambda: self.items(), "the inbox item")
+        from cilly.server import ApiError
+        for body in ({"name": "bad/name"}, {"repo": "other/repo"}, {"role": "x" * 41}, {"project": "0123abcd"}, {"name": "coder"}):
+            with self.assertRaises(ApiError, msg=body):
+                self.app.api_new_agent(self.coder.id, self.items()[0]["id"], "create", body)
+        self.assertEqual(self.names(), ["coder", "omni-events"])
+        self.assertEqual(len(self.items()), 1)  # still yours to decide
+
+    def test_a_request_that_doesnt_fit_is_refused_with_the_reason(self):
+        self.write(self.coder, "new-agent.json", "not json")
+        self.ask(name="bad/name")
+        self.ask(name="coder")
+        self.ask(repo="other/repo")
+        self.ask(repo="../etc")
+        self.ask(project="Nowhere")
+        self.ask(profile="research")
+        self.ask(role="x" * 41)
+        self.ask(why="")
+        self.ask(instructions="x" * 4001)
+        where = "New agent in ~/outbox/new-agent.json refused: "
+        st = self.status(self.coder)
+        for line in ["it isn't JSON.", "a name can use letters, digits, spaces and . _ - (up to 48).",
+                     "there's already an agent named coder.", "other/repo isn't one of the repositories the bot's token covers.",
+                     "\"repo\" isn't a repository name like owner/name.", "there's no project with that name.",
+                     "only coding agents can be asked for, since a research agent has the open web.",
+                     "\"role\" is longer than 40 characters.", "\"why\" is missing.", "\"instructions\" is longer than 4,000 characters."]:
+            self.assertIn(where + line, st)
+        self.assertEqual(self.items(), [])
+
+    def test_research_agents_never_ask_for_agents(self):
+        ra = self.agent("researcher", profile="research")
+        self.write(ra, "new-agent.json", json.dumps({"name": "x", "why": "y"}))
+        self.assertEqual(self.items(), [])
+        self.assertNotIn("new-agent.json", self.app.policy_for(ra)["claude_md"])
+
+class HandoffWithoutReviewTests(unittest.TestCase):
+    """A project may let its coding agents hand work to each other without you, so many rounds in a row."""
+    A = AgentHandoffTests
+    tearDown, wait, agent, log, status, handoffs, write, ask = A.tearDown, A.wait, A.agent, A.log, A.status, A.handoffs, A.write, A.ask
+
+    def run_task(self, a, text):
+        """What the agent does on its own: a message from you would start the count again."""
+        tid = self.app.api_agent_message(a.id, {"instructions": text}, auto=True)["task"]
+        self.wait(lambda: next(t for t in a.meta["tasks"] if t["id"] == tid)["state"] == "done", "the task")
+        time.sleep(0.3)
+        return tid
+
+    def setUp(self):
+        self.A.setUp(self)
+        self.pid = self.app.projects.create("Lantern")["id"]
+        for a in (self.coder, self.events):
+            self.app.api_agent_organize(a.id, {"project": self.pid})
+
+    def switch(self, on, pid=None):
+        return self.app.api_project_update(pid or self.pid, {"handoff_auto": on})
+
+    def project(self):
+        return self.app.projects.get(self.pid)
+
+    def limit(self, n):
+        cfg = json.loads(json.dumps(self.app.cfg()))
+        cfg["research"]["yolo_rounds"] = n
+        self.app.set_cfg(cfg)
+
+    def waiting(self):
+        return [i for i in self.handoffs() if not i.get("done")]
+
+    def sent_without_review(self, a, name):
+        """Asks for a handoff, and waits until it went on its own."""
+        self.ask(a, name=name, reply=False)
+        rec = next(h for h in a.meta["handoffs"] if h["name"] == name)
+        self.wait(lambda: rec["state"] == "sent", "the handoff sent without review")
+        self.wait(lambda: self.events.meta["tasks"][-1]["state"] == "done", "the receiver's task")
+        return rec
+
+    def test_it_is_off_by_default_and_only_takes_true_or_false(self):
+        from cilly.server import ApiError
+        self.assertFalse(self.project()["handoff_auto"])
+        with self.assertRaises(ApiError):
+            self.switch("yes")
+        self.assertNotIn("without the user's review", self.app.policy_for(self.coder)["claude_md"])
+        self.assertTrue(self.switch(True)["handoff_auto"])
+        self.assertIn("Your project lets its coding agents hand work to each other without the user's review",
+                      self.app.policy_for(self.coder)["claude_md"])
+        self.assertIn("After 3 in a row, replies included, the next one waits for the user", self.app.policy_for(self.coder)["claude_md"])
+
+    def test_a_handoff_and_its_reply_go_at_once_in_a_project_that_allows_it(self):
+        app, coder, events = self.app, self.coder, self.events
+        self.switch(True)
+        self.ask(coder)
+        rec = coder.meta["handoffs"][0]
+        hid = rec["id"]
+        self.wait(lambda: f"inbox {hid} files=report.md,notes/todo.txt" in self.log(events), "the delivery")
+        self.wait(lambda: rec["state"] == "sent", "sent")
+        self.assertTrue(rec["auto"])
+        self.assertIn(f"Handoff {hid} to omni-events was sent without review (round 1 of 3).", self.status(coder))
+        t = events.meta["tasks"][-1]
+        self.assertEqual(t["from_agent"], coder.id)
+        self.assertIn(f"Reply by writing ~/outbox/handoff/reply-{hid}.md before your turn ends. "
+                      "Your project may send it to coder without the user's review.", t["instructions"])
+        # a record in the inbox, marked done, that doesn't count as waiting on you
+        inbox = app.api_inbox({})
+        self.assertEqual([(i["id"], i.get("done")) for i in inbox["items"] if i["kind"] == "handoff"], [(hid, True)])
+        self.assertEqual(inbox["count"], len([i for i in inbox["items"] if not i.get("done")]))
+        self.assertFalse(app._inbox_items(coder.id))  # nothing that keeps it running
+        self.wait(lambda: t["state"] == "done", "the receiver's task")
+        # the reply goes back the same way
+        self.write(events, f"handoff/reply-{hid}.md", "The parser is fine.")
+        self.wait(lambda: f"inbox {hid} files=reply.md" in self.log(coder), "the reply delivered")
+        self.wait(lambda: events.meta["handoffs"][0]["state"] == "sent", "the reply sent")
+        self.assertIn("Reply to coder was sent without review (round 2 of 3).", self.status(events))
+        self.assertEqual(rec["state"], "replied")
+        self.assertEqual(self.project()["handoff_rounds"], 2)
+        self.assertFalse(self.waiting())
+        self.wait(lambda: coder.meta["tasks"][-1]["state"] == "done", "the sender's task")
+        # dismissing the record takes it out of the inbox, and isn't you approving anything
+        app.api_handoff_action(coder.id, hid, "dismiss", {})
+        self.assertEqual([i["id"] for i in self.handoffs()], [events.meta["handoffs"][0]["id"]])
+        self.assertEqual(rec["state"], "replied")
+        self.assertEqual(self.project()["handoff_rounds"], 2)
+
+    def test_not_across_projects_or_without_the_switch(self):
+        coder, events = self.coder, self.events
+        self.ask(coder, name="off.json")  # the switch is off
+        self.wait(lambda: self.waiting(), "the handoff waiting")
+        self.switch(True)
+        self.app.api_agent_organize(events.id, {"project": None})  # out of the project
+        self.ask(coder, name="out.json")
+        other = self.app.projects.create("Other")["id"]
+        self.switch(True, other)
+        self.app.api_agent_organize(events.id, {"project": other})  # in a project of its own that allows it too
+        self.ask(coder, name="other.json")
+        self.assertEqual(sorted(h["name"] for h in coder.meta["handoffs"] if h["state"] == "waiting"), ["off.json", "other.json", "out.json"])
+        self.assertFalse([h for h in coder.meta["handoffs"] if h.get("auto")])
+        self.assertEqual(self.project()["handoff_rounds"], 0)
+        self.assertNotIn("inbox ", self.log(events))
+
+    def test_never_to_or_from_research_agents(self):
+        coder = self.coder
+        ra = self.agent("researcher", profile="research")
+        self.app.api_agent_organize(ra.id, {"project": self.pid})
+        self.switch(True)
+        self.assertIsNone(self.app._handoff_auto_project(coder, ra))
+        self.assertIsNone(self.app._handoff_auto_project(ra, coder))
+        self.assertIsNotNone(self.app._handoff_auto_project(coder, self.events))
+        self.assertNotIn("without the user's review", self.app.policy_for(ra)["claude_md"])
+        self.ask(coder, name="web.json", to="researcher")
+        self.assertIn("Handoff in ~/outbox/handoff/web.json refused: research agents can't receive handoffs, "
+                      "because they have the open web.", self.status(coder))
+        self.write(ra, "handoff/send.json", json.dumps({"to": "coder", "why": "x", "files": ["report.md"]}))
+        self.assertNotIn("handoffs", ra.meta)
+        self.assertEqual(self.project()["handoff_rounds"], 0)
+
+    def test_the_round_limit_pauses_and_you_start_it_again(self):
+        app, coder, events = self.app, self.coder, self.events
+        self.switch(True)
+        self.limit(1)
+        first = self.sent_without_review(coder, "one.json")
+        self.assertIn(f"Handoff {first['id']} to omni-events was sent without review (round 1 of 1).", self.status(coder))
+        self.ask(coder, name="two.json")  # the auto handoff's message to omni-events didn't start the count again
+        self.wait(lambda: self.waiting(), "the handoff waiting")
+        self.assertEqual((self.project()["handoff_rounds"], self.project()["handoff_paused"]), (1, True))
+        self.assertTrue(app.api_projects({})["projects"][0]["handoff_paused"])
+        # a message from you to any agent in the project starts the count again
+        app.api_agent_message(events.id, {"instructions": "Carry on"})
+        self.assertEqual((self.project()["handoff_rounds"], self.project()["handoff_paused"]), (0, False))
+        self.wait(lambda: events.meta["tasks"][-1]["state"] == "done", "the receiver's task")
+        self.sent_without_review(coder, "three.json")
+        self.ask(coder, name="four.json")
+        self.assertTrue(self.project()["handoff_paused"])
+        # so does a handoff you approve or dismiss yourself
+        two = next(h for h in coder.meta["handoffs"] if h["name"] == "two.json")
+        app.api_handoff_action(coder.id, two["id"], "approve", {})
+        self.assertEqual((self.project()["handoff_rounds"], self.project()["handoff_paused"]), (0, False))
+        self.wait(lambda: events.meta["tasks"][-1]["state"] == "done", "the receiver's task")
+        self.sent_without_review(coder, "five.json")
+        self.ask(coder, name="six.json")
+        self.assertTrue(self.project()["handoff_paused"])
+        four = next(h for h in coder.meta["handoffs"] if h["name"] == "four.json")
+        app.api_handoff_action(coder.id, four["id"], "dismiss", {})
+        self.assertEqual((self.project()["handoff_rounds"], self.project()["handoff_paused"]), (0, False))
+        # no limit: never pauses
+        self.limit(None)
+        for n in range(3):
+            self.sent_without_review(coder, f"free{n}.json")
+        self.assertIn(f"Handoff {coder.meta['handoffs'][-1]['id']} to omni-events was sent without review (round 3).", self.status(coder))
+        self.assertFalse(self.project()["handoff_paused"])
+        # turning it off: handoffs wait for you again
+        self.switch(False)
+        self.ask(coder, name="after.json")
+        self.assertEqual(next(h for h in coder.meta["handoffs"] if h["name"] == "after.json")["state"], "waiting")
 
 
 class NameTests(unittest.TestCase):

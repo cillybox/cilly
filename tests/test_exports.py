@@ -5,7 +5,7 @@ import tarfile
 import tempfile
 import unittest
 
-from cilly.exports import ExportError, check_destination, safe_extract_tar
+from cilly.exports import ExportError, check_destination, check_subpath, safe_extract_tar
 
 # a tree from a VM with git repositories in it: none of them may land on the host
 D = "dir"
@@ -51,7 +51,7 @@ class ExtractTests(unittest.TestCase):
     def extract(self, entries, **kw):
         make_tar(self.tar, entries)
         return safe_extract_tar(self.tar, self.dest, "sub", max_bytes=kw.get("max_bytes", 10_000),
-                                max_files=kw.get("max_files", 100))
+                                max_files=kw.get("max_files", 100), only=kw.get("only", ()))
 
     def assert_rejected(self, entries, msg, **kw):
         with self.assertRaisesRegex(ExportError, msg):
@@ -138,6 +138,32 @@ class ExtractTests(unittest.TestCase):
             with self.assertRaises(ExportError):
                 safe_extract_tar(self.tar, self.dest, sub, max_bytes=100, max_files=10)
 
+
+    def test_one_folder_lands_under_its_own_name(self):
+        tree = [{"name": "a", "type": tarfile.DIRTYPE}, {"name": "a/b", "type": tarfile.DIRTYPE},
+                {"name": "a/b/x.sh", "data": b"echo", "mode": 0o755}, {"name": "a/b/c", "type": tarfile.DIRTYPE},
+                {"name": "a/b/c/y", "data": b"y"}]
+        res = self.extract(tree[1:], only=["a", "b"])
+        self.assertEqual(sorted(res["files"]), ["b/c/y", "b/x.sh"])
+        self.assertEqual(os.listdir(os.path.join(self.dest, "sub")), ["b"])
+        self.assertEqual(os.stat(os.path.join(self.dest, "sub", "b", "x.sh")).st_mode & 0o111, 0)
+        shutil.rmtree(os.path.join(self.dest, "sub"))
+        self.assertEqual(self.extract([tree[2]], only=["a", "b", "x.sh"])["files"], ["x.sh"])
+
+    def test_entries_outside_the_path_are_refused(self):
+        """What a runner that ignores the path sends: the whole source."""
+        for entries in ([{"name": "a/b/x", "data": b"x"}, {"name": "other", "data": b"o"}],
+                        [{"name": "a", "type": tarfile.DIRTYPE}, {"name": "a/b/x", "data": b"x"}],
+                        [{"name": "a/bb/x", "data": b"x"}]):
+            self.assert_rejected(entries, "too old", only=["a", "b"])
+        self.assert_rejected([{"name": "a/b/l", "type": tarfile.SYMTYPE, "link": "/etc"}], "not a regular file", only=["a", "b"])
+
+    def test_limits_apply_to_the_folder(self):
+        sub = [{"name": f"a/b/f{i}", "data": b"x" * 300} for i in range(4)]
+        self.assertEqual(len(self.extract(sub, only=["a", "b"], max_files=5)["files"]), 4)  # b and its 4 files
+        shutil.rmtree(os.path.join(self.dest, "sub"))
+        self.assert_rejected(sub, "limit", only=["a", "b"], max_files=4)
+        self.assert_rejected(sub, "limit", only=["a", "b"], max_bytes=1000)
 
     def test_control_characters_in_names_rejected(self):
         for name in ("\x1b]0;x\x07", "line\nbreak", "a/\x7f"):
@@ -333,3 +359,44 @@ class MemoryStateNameTests(unittest.TestCase):
             M.add_to_tar(t, agent)
         buf.seek(0)
         return buf
+
+
+class SubpathTests(unittest.TestCase):
+    def test_good_paths(self):
+        for path, parts in (("", []), ("renders", ["renders"]), ("a/b/c.png", ["a", "b", "c.png"]),
+                            ("./a//b/", ["a", "b"]), ("..a/b..", ["..a", "b.."])):
+            self.assertEqual(check_subpath(path), parts, path)
+
+    def test_bad_paths(self):
+        for path in ("..", "a/../b", "../etc", "/", "/etc/passwd", "a\x00b", "a\\..\\b", "x" * 1025,
+                     "/".join(["d"] * 33), "a/\x1b[2J", ".git", "a/.GIT/config", "a/.git./x", None, 3, ["a"]):
+            with self.assertRaisesRegex(ExportError, "bad path", msg=repr(path)):
+                check_subpath(path)
+
+    def test_the_runner_packs_only_the_path_and_skips_links(self):
+        from tests.test_runner import load_runner
+        r = load_runner()
+        with tempfile.TemporaryDirectory() as d:
+            root = os.path.join(d, "outbox")
+            os.makedirs(os.path.join(root, "renders", "deep"))
+            for p in ("renders/a.png", "renders/deep/b.png", "other.txt"):
+                with open(os.path.join(root, p), "w") as f:
+                    f.write("x")
+            os.symlink("/etc/passwd", os.path.join(root, "renders", "passwd"))
+            os.symlink("/etc", os.path.join(root, "renders", "etc"))
+            os.symlink(os.path.join(root, "renders"), os.path.join(root, "via-link"))
+            tar = os.path.join(d, "x.tar")
+            for rel, want, landed in (("renders", ["renders", "renders/a.png", "renders/deep", "renders/deep/b.png"],
+                                       ["renders/a.png", "renders/deep/b.png"]),
+                                      ("renders/a.png", ["renders/a.png"], ["a.png"])):
+                with open(tar, "wb") as out:
+                    r._h_pack_dir(out, root, True, rel)
+                with tarfile.open(tar) as tf:
+                    self.assertEqual(sorted(tf.getnames()), want)
+                dest = tempfile.mkdtemp(dir=d)
+                res = safe_extract_tar(tar, dest, "x", max_bytes=100, max_files=10, only=rel.split("/"))
+                self.assertEqual(sorted(res["files"]), landed)
+            for rel in ("via-link", "via-link/a.png", "renders/passwd", "renders/etc", "missing"):
+                with self.assertRaises(OSError, msg=rel):
+                    with open(tar, "wb") as out:
+                        r._h_pack_dir(out, root, True, rel)

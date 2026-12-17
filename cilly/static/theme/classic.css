@@ -9,11 +9,11 @@
   & #sb-new .plus::before, & .round.send::before, & .icon-btn[aria-label="More actions"]::before, & .icon-btn.m-back::before,
   & .icon-btn[aria-label="Close"]::before, & .round[aria-label="Attach files"]::before, & .round[aria-label="Refresh"]::before,
   & .composer .x::before, & .sb-add::before, & .sb-more::before, & .fold-mark::before, & .lb-nav::before, & .hint::before, & #sb-inbox::before, & #sb-prs::before,
-  & #sb-policy::before, & #sb-settings::before, & .tool-line .verb[data-verb]::before, & .head-ss::before, & .chev::before {
+  & #sb-policy::before, & #sb-settings::before, & .tool-line .verb[data-verb]::before, & .chev::before {
     content: ""; display: inline-block; flex: none; width: 16px; height: 16px; vertical-align: -3px; background: currentColor;
     -webkit-mask: var(--i) center / 16px 16px no-repeat; mask: var(--i) center / 16px 16px no-repeat;
   }
-  & #sb-inbox::before, & #sb-prs::before, & #sb-policy::before, & #sb-settings::before, & .head-ss::before,
+  & #sb-inbox::before, & #sb-prs::before, & #sb-policy::before, & #sb-settings::before,
   & .tool-line .verb[data-verb]::before, & .hint::before { margin-right: 8px; }
   & #sb-new .plus::before, & .sb-add::before { --i: url("phosphor/plus.svg"); }
   & #sb-inbox::before { --i: url("phosphor/tray.svg"); }
@@ -34,9 +34,21 @@
   & .sb-more::before { --i: url("phosphor/dots-three.svg"); }
   & .icon-btn.m-back::before { --i: url("phosphor/arrow-left.svg"); }
   & .icon-btn[aria-label="Close"]::before, & .composer .x::before { --i: url("phosphor/x.svg"); }
-  & .head-ss.start::before { --i: url("phosphor/play.svg"); }
-  & .head-ss.stop::before { --i: url("phosphor/stop.svg"); }
   & .chev::before, & .fold-mark::before { --i: url("phosphor/caret-right.svg"); }
+  /* the agent header and tabs */
+  & .ico { display: inline-block; flex: none; width: 16px; height: 16px; background: currentColor; -webkit-mask: var(--i) center / 16px 16px no-repeat; mask: var(--i) center / 16px 16px no-repeat; }
+  & .br-chip .ico { width: 13px; height: 13px; -webkit-mask-size: 13px; mask-size: 13px; }
+  & .ico[data-ico="chat"] { --i: url("phosphor/chat-circle.svg"); }
+  & .ico[data-ico="tasks"] { --i: url("phosphor/list-bullets.svg"); }
+  & .ico[data-ico="files"] { --i: url("phosphor/folder-simple.svg"); }
+  & .ico[data-ico="logs"] { --i: url("phosphor/terminal-window.svg"); }
+  & .ico[data-ico="sandbox"] { --i: url("phosphor/shield-check.svg"); }
+  & .ico[data-ico="research"] { --i: url("phosphor/globe.svg"); }
+  & .ico[data-ico="backlog"] { --i: url("phosphor/archive.svg"); }
+  & .ico[data-ico="more"] { --i: url("phosphor/dots-three.svg"); }
+  & .ico[data-ico="branch"] { --i: url("phosphor/git-branch.svg"); }
+  & .ico[data-ico="pr"] { --i: url("phosphor/git-pull-request.svg"); }
+  & .ico[data-ico="subagents"] { --i: url("phosphor/squares-four.svg"); }
   & .fold-mark.open::before { --i: url("phosphor/caret-down.svg"); }
   & .lb-nav[aria-label="Previous image"]::before { --i: url("phosphor/caret-left.svg"); }
   & .lb-nav[aria-label="Next image"]::before { --i: url("phosphor/caret-right.svg"); }

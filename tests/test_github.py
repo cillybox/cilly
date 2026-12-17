@@ -106,6 +106,35 @@ class ProvenanceTests(unittest.TestCase):
                 G.find_artifact("me/repo", None, pr=5)
 
 
+class PrChecksTests(unittest.TestCase):
+    SHA = "a" * 40
+
+    def checks(self, runs, sha=SHA):
+        asked = []
+
+        def api_get(path, token, **params):
+            asked.append(path)
+            if path == "/repos/me/repo/pulls/7":
+                return {"head": {"sha": sha}}
+            if path == f"/repos/me/repo/commits/{sha}/check-runs":
+                return {"check_runs": runs}
+            raise AssertionError(path)
+        with mock.patch.object(G, "api_get", api_get):
+            return G.pr_checks("me/repo", "tok", 7), asked
+
+    def test_the_checks_in_one_word(self):
+        run = lambda status, conclusion=None: {"status": status, "conclusion": conclusion}
+        self.assertEqual(self.checks([run("completed", "success"), run("completed", "skipped")])[0], "passed")
+        self.assertEqual(self.checks([run("completed", "success"), run("in_progress")])[0], "pending")
+        self.assertEqual(self.checks([run("completed", "failure"), run("queued")])[0], "failed")  # a failure shows before the rest finish
+        self.assertEqual(self.checks([run("completed", "timed_out")])[0], "failed")
+        self.assertEqual(self.checks([]), ("none", ["/repos/me/repo/pulls/7", f"/repos/me/repo/commits/{self.SHA}/check-runs"]))
+
+    def test_a_head_that_is_not_a_commit_is_refused(self):
+        with self.assertRaises(GitHubError):
+            self.checks([], sha="../../evil")
+
+
 if __name__ == "__main__":
     unittest.main()
 

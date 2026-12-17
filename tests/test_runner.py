@@ -437,6 +437,34 @@ else:
         self.assertEqual(ctl.recv(timeout=5)["id"], "t1")
         th.join()
 
+    def test_owner_message_writes_only_checked_keys(self):
+        path = os.path.join(self.d, "cilly-owner.json")
+        msgs = iter([{"type": "hello", "policy": {}},
+                     {"type": "owner", "panel": "pc", "typing": True, "tz": "Asia/Bangkok", "utc_offset": "+07:00",
+                      "local_time": "18:05", "extra": "x"}])
+
+        def recv():
+            try:
+                return next(msgs)
+            except StopIteration:
+                raise EOFError from None
+        noop = lambda *a, **kw: None  # noqa: E731
+        with mock.patch.multiple(self.r, read_boot=lambda: ({"agent_id": "a", "mode": "persistent"}, None),
+                                 Control=lambda port: mock.Mock(recv=recv), OWNER_FILE=path, apply_policy=noop, grow_root=noop,
+                                 install_ca=noop, write_gitconfig=noop, setup_inject=noop, check_memory_limit=noop,
+                                 selftest=lambda *a: {}, log=noop, LOG_PORT=os.path.join(self.d, "no-such-dir", "log")), \
+                mock.patch.object(self.r.os, "chown", noop), self.assertRaises(EOFError):
+            self.r.main()
+        with open(path) as f:
+            self.assertEqual(json.load(f), {"panel": "pc", "typing": True, "tz": "Asia/Bangkok", "utc_offset": "+07:00",
+                                            "local_time": "18:05"})
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o644)
+        with mock.patch.object(self.r, "OWNER_FILE", path), mock.patch.object(self.r.os, "chown", noop):
+            self.r.write_owner({"panel": "desk", "typing": "yes", "tz": "A" * 65, "utc_offset": "+7", "local_time": "18:05\n",
+                                "extra": 1})
+        with open(path) as f:
+            self.assertEqual(json.load(f), {})
+
     def test_apply_policy_writes_root_owned_files(self):
         pol_dir = os.path.join(self.d, "etc-claude-code")
         chowns = []
@@ -643,6 +671,34 @@ else:
         used(99)
         relay.close()  # the last one is never lost
         self.assertEqual([m["used"] for m in context()], [2, 50, 100])
+
+    def test_the_tasks_tokens_count_each_message_once_with_its_subagents(self):
+        sent = []
+
+        class Ctl:
+            def send(self, **m):
+                sent.append(m)
+        relay = self.r.ChatRelay(Ctl(), "t1")
+        relay.USAGE_EVERY = 0.4
+        usage = lambda: [{k: m[k] for k in ("in", "out")} for m in sent if m["type"] == "usage"]
+
+        def assistant(mid, usage, parent=None, model="claude-sonnet-4-5"):
+            relay.feed(json.dumps({"type": "assistant", "parent_tool_use_id": parent, "message": {
+                "id": mid, "model": model, "content": [{"type": "text", "text": "x"}], "usage": usage}}))
+        assistant("msg_1", {"input_tokens": 4, "cache_creation_input_tokens": 3000, "cache_read_input_tokens": 14000, "output_tokens": 10})
+        self.assertEqual(usage(), [{"in": 3004, "out": 10}])  # the first right away; cache reads don't count
+        assistant("msg_1", {"input_tokens": 4, "cache_creation_input_tokens": 3000, "cache_read_input_tokens": 14000, "output_tokens": 50})
+        assistant("msg_2", {"input_tokens": 9, "cache_creation_input_tokens": 1000, "output_tokens": 40}, parent="toolu_1")
+        assistant("msg_3", {"input_tokens": 0, "output_tokens": 0}, model="<synthetic>")
+        assistant("msg_4", {"input_tokens": -5, "output_tokens": 1})
+        assistant("msg_5", {"input_tokens": True, "output_tokens": 1})
+        self.assertEqual(len(usage()), 1)  # the newest waits its turn
+        time.sleep(1.2)
+        self.assertEqual(usage()[-1], {"in": 4013, "out": 90})  # msg_1 once, with its latest numbers, and the subagent's
+        assistant("msg_6", {"input_tokens": 7, "output_tokens": 3})
+        relay.close()  # the last one is never lost
+        self.assertEqual(usage()[-1], {"in": 4020, "out": 93})
+        self.assertTrue(all(m["task"] == "t1" for m in sent if m["type"] == "usage"))
 
     def test_chat_relay_subagents(self):
         sent = []
@@ -1290,12 +1346,61 @@ class AgentSideTests(unittest.TestCase):
         self.assertLess(took, 15)
         self.assertTrue(os.path.exists(os.path.join(self.d, "eof")))
 
+    def test_requests_go_out_once_the_turn_is_over_and_once_per_turn(self):
+        # the turn is over with a background command running: the agent's requests leave then, not when the
+        # run ends. Each turn sends one batch, so a message sent in gets its own.
+        home = lambda *p: os.path.join(self.d, *p)  # noqa: E731
+        os.makedirs(home("requests"))
+        os.makedirs(home("outbox"))
+        with open(home("requests", "q.md"), "w") as f:
+            f.write("# Question one\n")
+        batches = lambda sent: [[r["name"] for r in m["requests"]] for m in sent if m.get("type") == "research_requests"]  # noqa: E731
+
+        def during(sent, ctl):
+            self._wait(lambda: any(m.get("type") == "live" for m in sent), "the run to start")
+            with open(home("outbox", "shot.png"), "wb") as f:  # during the turn, like a screenshot the agent takes
+                f.write(b"\x89PNG not really")
+            self._wait(lambda: batches(sent), "the request to go out")
+            self.assertTrue(self._alive(self._bg()))  # the background command still runs
+            self.assertEqual([m["files"] for m in sent if m.get("type") == "outbox_images"], [["shot.png"]])  # images too
+            with open(home("requests", "q2.md"), "w") as f:
+                f.write("# Question two\n")
+            self.r.deliver_message({"type": "deliver", "task": "t1", "id": "abcd1234", "text": "Done"}, ctl)
+            self._wait(lambda: len(batches(sent)) == 2, "the second turn's request")
+        with mock.patch.object(self.r, "home_dir", home):
+            sent, rc, took = self._live(during, FAKE_CLAUDE_TURN="0.3", FAKE_CLAUDE_BG_SECS="4")
+        self.assertEqual(rc, 0)
+        self.assertEqual(batches(sent), [["q"], ["q2"]])
+        self.assertEqual(os.listdir(home("requests")), [])
+
+    def test_what_was_written_after_the_turns_batch_waits_for_the_next_turn(self):
+        # the panel takes one batch per turn: a second one would be dropped, so the file stays for the next turn
+        home = lambda *p: os.path.join(self.d, *p)  # noqa: E731
+        os.makedirs(home("requests"))
+        with open(home("requests", "late.md"), "w") as f:
+            f.write("# Written after the turn's batch\n")
+        sent = []
+        ctl = mock.Mock(send=lambda **m: sent.append(m))
+        with mock.patch.object(self.r, "home_dir", home):
+            self.r.TASK_RUN.update(id="t1", collected=True)
+            try:
+                self.r.collect_after_turn({"id": "t1"}, ctl, time.time())
+                self.assertEqual(sent, [])
+                self.assertEqual(os.listdir(home("requests")), ["late.md"])
+                self.r.collect_after_turn({"id": "t1"}, ctl, time.time())  # the next turn's end takes it
+            finally:
+                self.r.TASK_RUN.clear()
+        self.assertEqual([m["type"] for m in sent], ["research_requests"])
+        self.assertEqual(sent[0]["requests"][0]["name"], "late")
+
     def test_the_background_work_limit_ends_the_wait(self):
         with mock.patch.object(self.r.LiveInput, "QUIET", 1):
             sent, rc, took = self._live(FAKE_CLAUDE_TURN="0.3", FAKE_CLAUDE_BG_SECS="60", CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS="1500")
         self.assertEqual(rc, 0)
         self.assertLess(took, 10)  # not the background command's 60 seconds
         self.assertTrue(os.path.exists(os.path.join(self.d, "eof")))
+        self.assertEqual([m for m in sent if m.get("type") == "cut_off"],  # so the next task can start it again
+                         [{"type": "cut_off", "task": "t1", "jobs": ["sleep 120"]}])
         self.assertEqual((self.r.bg_ceiling({"CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "0"}), self.r.bg_ceiling({}),
                           self.r.bg_ceiling({"CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "x"})), (None, None, None))
 
@@ -1681,6 +1786,14 @@ class AgentSideTests(unittest.TestCase):
         os.mkdir(dest)
         res = safe_extract_tar(tar, dest, "x", max_bytes=10 << 20, max_files=100)
         self.assertEqual(sorted(res["files"]), ["art/a.png", "run.sh"])
+        sent.clear()
+        self.r.export_files({}, {"id": "e2", "what": "scratch", "path": "art"}, Ctl())  # only that folder
+        with open(tar, "wb") as f:
+            for m in sent:
+                if m["type"] == "export_chunk":
+                    f.write(base64.b64decode(m["data"]))
+        res = safe_extract_tar(tar, dest, "y", max_bytes=10 << 20, max_files=100, only=["art"])
+        self.assertEqual(res["files"], ["art/a.png"])
 
     def test_export_unknown_source_or_limit(self):
         sent = []

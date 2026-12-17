@@ -152,3 +152,15 @@ class BuildTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ToolchainFilesTests(unittest.TestCase):
+    def test_every_program_a_toolchain_puts_in_the_image_is_in_cilly_guest(self):
+        from cilly import base_image as BI
+        for name, tc in BI.RECIPES.items():
+            for dest, src in (tc.get("files") or {}).items():
+                path = os.path.join(BI.GUEST_DIR, src)
+                self.assertTrue(os.path.isfile(path), f"{name}: {src}")
+                self.assertTrue(dest.startswith(("/opt/", "/usr/local/bin/")), f"{name}: {dest}")
+                self.assertIn(BI._file_mode(src), ("0755", "0644"))  # a program gets its mode at build time
+        self.assertEqual(BI.RECIPES["browser"]["files"], {"/opt/contact-sheet/contact-sheet": "contact-sheet"})

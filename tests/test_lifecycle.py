@@ -130,6 +130,26 @@ class LifecycleTests(unittest.TestCase):
                 with open(os.path.join(root, f), "rb") as fh:
                     self.assertNotIn(b"route-pw-123", fh.read(), os.path.join(root, f))
 
+    def test_the_proxy_holds_blocked_requests_only_after_the_boot(self):
+        a = self.make("persistent")
+        a.denied.add("left.example:443")
+        with open(a.paths.denied_file, "w") as f:
+            f.write("left.example:443\n")  # from the start before
+        self.start(a)
+        self.wait(lambda: a.meta["state"] == "ready", "ready")
+        argv = a.procs["proxy"].args
+        self.assertEqual(argv[argv.index("--hold") + 1], "90")
+        self.assertEqual(argv[argv.index("--denied-file") + 1], a.paths.denied_file)
+        for seen in (a.paths.run_dir, a.paths.sandbox_dir):  # not where an escaped QEMU could change it
+            self.assertFalse(a.paths.denied_file.startswith(seen + os.sep), seen)
+        with open(a.paths.denied_file) as f:
+            self.assertEqual(f.read(), "")  # written at ready, for this start only
+        self.mgr.deny_host(a, "nope.example", 443)
+        with open(a.paths.denied_file) as f:
+            self.assertEqual(f.read(), "nope.example:443\n")
+        self.mgr.stop(a.id)
+        self.wait(lambda: a.meta["state"] == "stopped" and not a.running, "stopped")
+
     def test_tokens_stay_on_this_pc(self):
         """A start with token hosts gets its own CA, the VM gets only that CA's certificate, and the
         real tokens go to the proxy in a file outside QEMU's sandbox, gone after Stop."""
@@ -1013,6 +1033,39 @@ class LifecycleTests(unittest.TestCase):
         self.wait(lambda: next(t for t in a.meta["tasks"] if t["id"] == run["id"])["state"] == "done", "the run to end", timeout=20)
         self.assertNotIn("head='Done'", self.log(a))  # never a task of its own
 
+    def test_a_message_queued_after_the_turn_is_over_goes_in_too(self):
+        os.environ["FAKE_SERVER_SECS"] = "6"
+        self.addCleanup(os.environ.pop, "FAKE_SERVER_SECS", None)
+        a = self.make("persistent")
+        self.start(a)
+        self.wait(lambda: a.meta["state"] == "ready", "ready")
+        run = self.mgr.new_task(a.id, self.task("leave a server running", branch=a.meta["branch"]))
+        self.wait(lambda: a.meta["tasks"][-1].get("background") == 1, "the turn to end with background work")
+        self.assertEqual(a.queue, [])  # nothing was waiting when the turn ended
+        done = self.mgr.new_task(a.id, self.task("Done", branch=a.meta["branch"]), queue=True)
+        rec = lambda t: next(r for r in a.meta["tasks"] if r["id"] == t["id"])
+        self.wait(lambda: rec(done)["state"] == "delivered", "the message to go in")
+        self.assertEqual(rec(done)["into"], run["id"])
+        self.assertEqual(rec(run)["state"], "running")  # nothing stopped
+        self.assertNotIn("background", rec(run))  # a new turn began
+        self.assertNotIn("head='Done'", self.log(a))
+
+    def test_every_queued_message_goes_in_when_the_turn_is_over(self):
+        a = self.make("persistent")
+        self.start(a)
+        self.wait(lambda: a.meta["state"] == "ready", "ready")
+        run = self.mgr.new_task(a.id, self.task("leave a server running", branch=a.meta["branch"]))
+        self.wait(lambda: a.meta["tasks"][-1].get("live"), "the run to take messages")
+        first = self.mgr.new_task(a.id, self.task("First", branch=a.meta["branch"]), queue=True)
+        second = self.mgr.new_task(a.id, self.task("Second", branch=a.meta["branch"]), queue=True)
+        state = lambda t: next(r for r in a.meta["tasks"] if r["id"] == t["id"])["state"]
+        self.wait(lambda: state(first) == "delivered" and state(second) == "delivered", "both to go in")
+        self.assertEqual(state(run), "running")
+        log = self.log(a)
+        self.assertLess(log.index(f"delivered {first['id']}"), log.index(f"delivered {second['id']}"))  # in order
+        self.assertNotIn("head='First'", log)
+        self.assertNotIn("head='Second'", log)
+
     def test_a_refused_message_shows_in_the_chat(self):
         a = self.make("persistent")
         self.start(a)
@@ -1026,6 +1079,54 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(said()[0]["task"], run["id"])
         self.assertTrue(said()[0]["text"].startswith('Claude Code refused your message "please refuse this"'))
         self.assertEqual(next(t for t in a.meta["tasks"] if t["id"] == now["id"])["lost"], "refused")
+
+    def test_check_in_goes_into_the_running_task_without_an_interrupt(self):
+        a = self.make("persistent")
+        self.start(a)
+        self.wait(lambda: a.meta["state"] == "ready", "ready")
+        run = self.busy(a)
+        rec = lambda: next(t for t in a.meta["tasks"] if t["id"] == run["id"])
+        self.wait(lambda: rec().get("live") and rec().get("tokens"), "the run to take messages")
+        self.assertEqual(rec()["tokens"], {"in": 150000, "out": 30000})  # the hostile ones were refused
+        self.assertNotIn("not-a-task", str(a.meta["tasks"]))
+        make = lambda text: self.task(text, branch=a.meta["branch"])
+        now = time.time()
+        self.assertIsNone(self.mgr.check_in(a.id, 5, None, make, now=now))  # not due yet
+        self.assertEqual(self.mgr.check_in(a.id, 5, None, make, now=now + 6 * 60), "delivered")
+        self.assertIsNone(self.mgr.check_in(a.id, 5, None, make, now=now + 7 * 60))  # once per crossing
+        note = "A note from cilly. This task has run for 6 min and used 180k tokens. Check in with the user"
+        self.wait(lambda: f"Got it: {note}" in str(self.mgr.read_chat(a.id)["events"]), "the agent to get it")
+        evs = [e for e in self.mgr.read_chat(a.id)["events"] if e["task"] == run["id"]]
+        self.assertIn("Check-in asked at 6 min", [e["text"] for e in evs if e["k"] == "status"])
+        self.assertFalse([e for e in evs if e["k"] == "you"])  # cilly's note, not yours
+        self.assertEqual(rec()["checkins"], 1)
+        self.assertEqual(self.mgr.check_in(a.id, 5, None, make, now=now + 11 * 60), "delivered")  # another 5 min
+        self.assertEqual(self.mgr.check_in(a.id, None, 100, make, now=now + 11 * 60), "delivered")  # 100k tokens crossed
+        self.assertIsNone(self.mgr.check_in(a.id, None, 100, make, now=now + 12 * 60))
+        self.assertEqual(rec()["checkins"], 3)
+        self.assertEqual(rec()["state"], "running")  # nothing stopped
+        self.assertEqual(a.queue, [])
+        self.assertNotIn("interrupt asked", self.log(a))
+
+    def test_check_in_waits_in_the_queue_when_the_run_takes_no_messages(self):
+        os.environ["FAKE_NO_LIVE"] = "1"
+        os.environ["FAKE_SUB_DELAY"] = "3"
+        self.addCleanup(os.environ.pop, "FAKE_NO_LIVE", None)
+        self.addCleanup(os.environ.pop, "FAKE_SUB_DELAY", None)
+        a = self.make("persistent")
+        self.start(a)
+        self.wait(lambda: a.meta["state"] == "ready", "ready")
+        run = self.mgr.new_task(a.id, self.task("use subagents", branch=a.meta["branch"]))
+        self.wait(lambda: "Delegated" in str(self.mgr.read_chat(a.id)["events"]), "working")
+        make = lambda text: self.task(text, branch=a.meta["branch"])
+        now = time.time()
+        self.assertEqual(self.mgr.check_in(a.id, 5, None, make, now=now + 6 * 60), "queued")
+        self.assertIsNone(self.mgr.check_in(a.id, 5, None, make, now=now + 11 * 60))  # one waits already
+        self.assertEqual(len(a.queue), 1)
+        note = next(t for t in a.meta["tasks"] if t.get("checkin") == run["id"])
+        self.wait(lambda: note["state"] == "done", "the note to run after the task", timeout=20)
+        self.assertEqual(next(t for t in a.meta["tasks"] if t["id"] == run["id"])["state"], "done")  # it ran to the end
+        self.assertNotIn("interrupt asked", self.log(a))
 
     def test_send_now_with_files_stops_the_task_instead(self):
         a = self.make("persistent")
@@ -1175,6 +1276,59 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(len(os.listdir(dest)), 2)
         self.mgr.stop(a.id)
         self.wait(lambda: not a.running and a.meta["state"] == "stopped", "stop")
+
+    def test_export_one_folder_or_file(self):
+        dest = os.path.join(self.tmp.name, "out")
+        os.mkdir(dest)
+        a = self.make_scratch()
+        self.start(a)
+        self.wait(lambda: a.meta["state"] == "ready", "ready")
+        for path, files in (("art", ["sprite.png"]), ("README.md", None)):
+            rec = self.mgr.start_export(a.id, "scratch", dest, path)
+            self.assertEqual(rec["subpath"], path)
+            self.wait(lambda: a.meta["exports"][-1]["state"] != "running", "export " + path)
+            done = a.meta["exports"][-1]
+            self.assertEqual((done["state"], done["subpath"], done["files"]), ("done", path, 1), done)
+            self.assertEqual(os.listdir(done["path"]), [path.split("/")[0]])  # only it, under its own name
+            if files:
+                png = os.path.join(done["path"], "art", "sprite.png")
+                self.assertEqual(os.stat(png).st_mode & 0o111, 0)
+        self.mgr.start_export(a.id, "scratch", dest, "missing")
+        self.wait(lambda: a.meta["exports"][-1]["state"] != "running", "missing")
+        self.assertEqual(a.meta["exports"][-1]["state"], "failed")
+        for bad in ("../etc", "/etc", "art/../..", ".git", "a\x00b"):
+            with self.assertRaisesRegex(self.V.VMError, "bad path", msg=bad):
+                self.mgr.start_export(a.id, "scratch", dest, bad)
+        self.assertEqual(len(os.listdir(dest)), 2)
+        self.mgr.stop(a.id)
+        self.wait(lambda: not a.running and a.meta["state"] == "stopped", "stop")
+
+    def test_an_old_runner_cannot_export_one_folder(self):
+        """One that doesn't say it takes a path is asked for nothing; one that says so and sends the
+        whole source anyway is refused, and nothing lands."""
+        from cilly.exports import TOO_OLD
+        dest = os.path.join(self.tmp.name, "out")
+        os.mkdir(dest)
+        a = self.make_scratch()
+        for knob in ("old", "ignore"):
+            os.environ["FAKE_EXPORT_PATH"] = knob
+            self.start(a)
+            self.wait(lambda: a.meta["state"] == "ready", "ready")
+            if knob == "old":
+                with self.assertRaisesRegex(self.V.VMError, "too old"):
+                    self.mgr.start_export(a.id, "scratch", dest, "art")
+                self.assertEqual(a.meta.get("exports", []), [])
+                self.mgr.start_export(a.id, "scratch", dest)  # the whole source still works
+                self.wait(lambda: a.meta["exports"][-1]["state"] != "running", "whole")
+                self.assertEqual(a.meta["exports"][-1]["state"], "done")
+                shutil.rmtree(a.meta["exports"][-1]["path"])
+            else:
+                self.mgr.start_export(a.id, "scratch", dest, "art")
+                self.wait(lambda: a.meta["exports"][-1]["state"] != "running", "ignored path")
+                self.assertEqual((a.meta["exports"][-1]["state"], a.meta["exports"][-1]["error"]), ("failed", TOO_OLD))
+            self.assertEqual(os.listdir(dest), [])
+            self.mgr.stop(a.id)
+            self.wait(lambda: not a.running and a.meta["state"] == "stopped", "stop")
 
     def test_an_ephemeral_agent_keeps_its_outbox_when_it_stops(self):
         """Stop after each task: ~/outbox is copied into a new subfolder before the disk goes, then it stops."""

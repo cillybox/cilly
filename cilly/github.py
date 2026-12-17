@@ -97,6 +97,23 @@ def list_agent_prs(repo: str, token: str | None, mine) -> list[dict]:
     return out
 
 
+FAILED_CHECKS = {"failure", "timed_out", "cancelled", "action_required", "startup_failure"}
+
+
+def pr_checks(repo: str, token: str | None, number: int) -> str:
+    """A pull request's check runs on its head commit, in one word: passed, failed, pending or none."""
+    pr = api_get(f"/repos/{_q(repo)}/pulls/{int(number)}", token)
+    sha = str((pr.get("head") or {}).get("sha", ""))
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise GitHubError("no head commit")
+    runs = api_get(f"/repos/{_q(repo)}/commits/{sha}/check-runs", token, per_page=100).get("check_runs") or []
+    if not runs:
+        return "none"
+    if any(r.get("conclusion") in FAILED_CHECKS for r in runs):
+        return "failed"
+    return "pending" if any(r.get("status") != "completed" for r in runs) else "passed"
+
+
 def list_repos(token: str, pages: int = 3) -> list[dict]:
     """Repositories this token can reach (first-run setup's repo picker)."""
     out = []

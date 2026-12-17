@@ -7,6 +7,7 @@ into a *new* subfolder of a destination you chose.  The tar is untrusted:
 * size and entry-count limits (folders count too, also ones only implied by a path),
 * written with O_EXCL|O_NOFOLLOW relative to directory fds, never
   overwriting anything, with executable bits removed,
+* with a path (one file or folder of the source): every entry inside it, or the export is refused,
 * no git repositories: a .git (any case) or a folder git would take for a repository
   (one holding a valid HEAD) is left out, because git runs commands its config names
   (core.fsmonitor, core.pager) as soon as you, or your shell prompt, run git in that folder.
@@ -22,6 +23,7 @@ import unicodedata
 
 _O_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 MAX_PATH, MAX_DEPTH = 1024, 32  # one path from a VM, like memory's
+TOO_OLD = "This VM's image is too old to export a single folder. Export the whole outbox, or move the agent to a newer image."
 
 
 class ExportError(Exception):
@@ -103,6 +105,22 @@ def _parts(name: str) -> list[str]:
     return parts
 
 
+def check_subpath(path) -> list[str]:
+    """The parts of a file or folder to export from a source ([] for all of it): the same rules
+    as a path in the tar, and never a Git folder."""
+    if not isinstance(path, str):
+        raise ExportError("bad path")
+    if path.strip("/") == "" and not path.startswith("/"):
+        return []
+    try:
+        parts = _parts(path)
+    except ExportError:
+        raise ExportError("bad path") from None
+    if any(is_git_name(p) for p in parts):
+        raise ExportError("bad path")
+    return parts
+
+
 def add_prefixes(seen: set, parts) -> None:
     """Every folder on the way to parts, and parts itself, into seen (for the entry count)."""
     pre = ()
@@ -111,9 +129,11 @@ def add_prefixes(seen: set, parts) -> None:
         seen.add(pre)
 
 
-def safe_extract_tar(tar_path: str, dest_root: str, subdir: str, *, max_bytes: int, max_files: int) -> dict:
+def safe_extract_tar(tar_path: str, dest_root: str, subdir: str, *, max_bytes: int, max_files: int,
+                     only: list[str] = ()) -> dict:
     """Extract into dest_root/subdir, which must not exist yet.  On any error
-    the new subfolder is removed again, so nothing half-written stays."""
+    the new subfolder is removed again, so nothing half-written stays.  With only (the parts of one
+    file or folder), every entry must be in it, and it lands as subdir/<its last part>."""
     if not re.fullmatch(r"[A-Za-z0-9._-]{1,200}", subdir) or subdir in (".", ".."):
         raise ExportError("bad subfolder name")
     dfd = os.open(dest_root, _O_DIR)
@@ -123,7 +143,7 @@ def safe_extract_tar(tar_path: str, dest_root: str, subdir: str, *, max_bytes: i
     finally:
         os.close(dfd)
     try:
-        files, total, left = _extract(tar_path, out_fd, max_bytes, max_files)
+        files, total, left = _extract(tar_path, out_fd, max_bytes, max_files, tuple(only))
     except BaseException:
         # only our own, just-created subfolder
         shutil.rmtree(os.path.join(dest_root, subdir), ignore_errors=True)
@@ -150,7 +170,7 @@ def _open_dirs(out_fd: int, parts: list[str]) -> int:
     return fd
 
 
-def _extract(tar_path: str, out_fd: int, max_bytes: int, max_files: int) -> tuple[list[str], int, int]:
+def _extract(tar_path: str, out_fd: int, max_bytes: int, max_files: int, only: tuple) -> tuple[list[str], int, int]:
     """Returns (files written, bytes, how many git folders were left out)."""
     files, total = [], 0
     try:
@@ -162,6 +182,10 @@ def _extract(tar_path: str, out_fd: int, max_bytes: int, max_files: int) -> tupl
             members, seen = [], set()  # first the whole list: a repository is a folder's content
             for m in tf:
                 parts = _parts(m.name)
+                if only:
+                    if tuple(parts[:len(only)]) != only:
+                        raise ExportError(TOO_OLD)  # a runner that ignores the path sends the whole source
+                    parts = parts[len(only) - 1:]
                 add_prefixes(seen, parts)
                 if len(seen) > max_files:
                     raise ExportError("export exceeds the size or file-count limit")

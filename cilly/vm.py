@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import binascii
 import bisect
+import calendar
 import ctypes
 import hashlib
 import io
@@ -31,6 +32,7 @@ import traceback
 import unicodedata
 from dataclasses import dataclass, field
 
+from . import backlog as BL
 from . import config as C
 from . import host as H
 from . import tlsca
@@ -251,6 +253,8 @@ class VMPaths:
     def allow_file(self): return os.path.join(self.vm_dir, "allow.txt")
     @property
     def never_file(self): return os.path.join(self.vm_dir, "never-reach.txt")
+    @property
+    def denied_file(self): return os.path.join(self.vm_dir, "denied.txt")  # this start's denied hosts, for the proxy's held connections
     @property
     def route_file(self):
         """In memory, as it can hold a proxy login, but next to `run_dir`, not in it: an escaped QEMU
@@ -550,6 +554,9 @@ SUMMARY_MAX = 80  # characters of the agent's own summary line (from ~/status.tx
 SUMMARY_GAP = 5   # seconds between stored summaries; a newer one waits its turn, so a VM can't flood them
 CONTEXT_MAX = 10_000_000  # tokens: no model's context window comes near
 CONTEXT_SAVE_GAP = 5      # seconds between saves of the context size (it's kept in memory in between)
+USAGE_MAX = 10 ** 10      # tokens one task may say it used
+CHECKIN_NOTE = ("A note from cilly. This task has run for {min} min{tokens}. Check in with the user: say in one short "
+                "message where you are, what is left, and whether to go on. Then continue if they don't answer.")
 
 
 def _tokens(n) -> bool:
@@ -641,7 +648,9 @@ class Agent:
         self.fileops: dict = {}       # list/read request id -> waiting state (viewing files in the panel)
         self.interrupts: dict = {}    # task id -> waiting for the runner to answer an interrupt
         self.delivers: dict = {}      # queued task id -> waiting for the runner to answer a delivery
+        self.delivering = threading.Lock()  # queued messages go into a running session one at a time, in order
         self.can_deliver = False      # this VM's runner takes messages into a running session (it said so when ready)
+        self.can_export_path = False  # this VM's runner exports one file or folder when asked (it said so when ready)
         self.chat_lock = threading.Lock()
         self.chat_recent: list | None = None  # newest chat events (loaded from chat.jsonl on first use)
         self.chat_seq = 0
@@ -656,6 +665,7 @@ class Agent:
         self.context_saved = 0.0  # when the context size was last saved (monotonic)
         self.mem_read = (0.0, None)  # (when, MiB): the memory use, read at most every MEM_EVERY seconds
         self.backstops: dict = {}  # task id -> the timer for its time limit
+        self.denied: set = set()  # "host:port" you denied since this start
         self.limit_stop = False  # the time limit is stopping the VM: the messages it drops say so
         self.boot_marks: list = []  # (step, monotonic time) of this start, for where the boot time goes
         self.tls: dict | None = None  # this start's CA and host certificates, when tokens stay on this PC
@@ -703,6 +713,7 @@ class Agent:
             last = next((t for t in reversed(d.get("tasks", [])) if t.get("model")), {})
             d["context"] = dict(ctx, window=context_window(last.get("model") or d.get("model")))
         d["tasks"] = d.get("tasks", [])[-50:]
+        d.pop("backlog_seen", None)
         return d
 
     def live_run(self) -> dict | None:
@@ -977,6 +988,8 @@ class Manager:
                 if e.get("state") == "running":
                     e.update(state="failed", error="the panel stopped during the export")
             shutil.rmtree(os.path.join(agents_dir(), aid, "uploads"), ignore_errors=True)  # never sent
+            if meta.get("profile") != "research":
+                BL.clean(meta)
             self.agents[aid] = Agent(aid, meta)
 
     def list(self) -> list[dict]:
@@ -1031,6 +1044,17 @@ class Manager:
         never = self.cfg()["egress"]["never_reach"]
         _atomic_write(a.paths.never_file, "".join(f"{n}\n" for n in never).encode())
         a.set(egress_allow=allow)
+
+    def write_denied(self, a: Agent) -> None:
+        """What the proxy reads while it holds a connection.  Written from the end of the boot on, so the
+        boot self-test's refusals are never held."""
+        _atomic_write(a.paths.denied_file, "".join(f"{k}\n" for k in sorted(a.denied)).encode())
+
+    def deny_host(self, a: Agent, host: str, port) -> None:
+        with a.lock:
+            a.denied.add(f"{host}:{port}")
+            if a.ready.is_set():
+                self.write_denied(a)
 
     def write_route(self, a: Agent) -> None:
         """How the agent's checked connections leave, for its proxy to re-read (live, like the
@@ -1147,6 +1171,8 @@ class Manager:
                           "Set XDG_RUNTIME_DIR to a short path such as /run/user/<uid>.")
         shutil.rmtree(p.run_dir, ignore_errors=True)
         os.mkdir(p.run_dir, 0o700)
+        _rm(p.denied_file)
+        a.denied = set()
 
         a.meta["boot_phase"] = "disk"
         self._boot_mark(a, "disk")
@@ -1275,7 +1301,8 @@ class Manager:
             proxy_argv = [sys.executable, "-I", os.path.join(PKG_DIR, "egress_proxy.py"),
                           "--socket", p.proxy_sock, "--log", p.egress_log, "--allow-file", p.allow_file,
                           "--never-reach-file", p.never_file, "--route-file", p.route_file, "--isolate", a.id,
-                          "--tokens-file", p.tokens_file, "--branches-file", p.branches_file]
+                          "--tokens-file", p.tokens_file, "--branches-file", p.branches_file,
+                          "--hold", str(cfg["egress"]["hold_seconds"]), "--denied-file", p.denied_file]
             for port in cfg["egress"]["ports"]:
                 proxy_argv += ["--port", str(port)]
             self._spawn(a, "proxy", proxy_argv, os.path.join(p.vm_dir, "proxy.stderr"), cwd="/")
@@ -1335,6 +1362,7 @@ class Manager:
                 a.ctl = None
             a.ready.clear()
             a.can_deliver = False
+            a.can_export_path = False
             for rt in readers:
                 rt.join(5)
             try:
@@ -1539,8 +1567,10 @@ class Manager:
             return
         if typ == "ready":
             a.can_deliver = msg.get("deliver") is True and a.meta.get("profile") != "research"
+            a.can_export_path = msg.get("export_path") is True
             a.ready.set()
             with a.lock:
+                self.write_denied(a)
                 if a.meta["state"] == "booting":
                     a.meta["state"] = "ready"
                 a.meta["boot_phase"] = None
@@ -1612,10 +1642,17 @@ class Manager:
                 self.dispatch_next(a)
                 # not on this thread: the hook may read files from the VM, whose answers arrive here
                 threading.Thread(target=self._after_task, args=(a, tid), daemon=True).start()
+        elif typ == "cut_off":  # the run ended with background jobs still going: its next message says which
+            jobs = msg.get("jobs")
+            if isinstance(jobs, list):
+                clean = [self.redact_obj(a, _INVISIBLE.sub("", j).strip()[:200]) for j in jobs[:20] if isinstance(j, str)]
+                a.set(cut_off=[j for j in clean if j])
         elif typ == "summary":
             self._on_summary(a, msg.get("text"))
         elif typ == "context":
             self._on_context(a, msg)
+        elif typ == "usage":
+            self._on_usage(a, msg)
         elif typ == "policy_applied":
             a.set(policy_applied_at=_now())
         elif typ == "outbox" and a.meta.get("profile") == "research":
@@ -1652,6 +1689,12 @@ class Manager:
                     a.save_meta()
         elif typ == "turn_over":  # the turn is over, but background work runs on and its session still takes messages
             if isinstance(msg.get("task"), str):
+                n = msg.get("background")
+                with a.lock:
+                    rec = next((t for t in a.meta.get("tasks", []) if t["id"] == msg["task"] and t.get("state") == "running"), None)
+                    if rec is not None and rec.get("live"):
+                        rec["background"] = n if isinstance(n, int) and 0 < n < 1000 else 1
+                        a.save_meta()
                 threading.Thread(target=self._deliver_queued, args=(a, msg["task"]), daemon=True).start()
         elif typ == "deliver_ack":
             mid = str(msg.get("id", ""))
@@ -1662,8 +1705,13 @@ class Manager:
                 w["result"] = msg["result"]
                 if w["result"] == "delivered":  # here, in channel order, so a report on it that follows finds it
                     a.update_task(mid, state="delivered", into=w["task"], started=_now())
+                    rec = next((t for t in a.meta.get("tasks", []) if t["id"] == w["task"]), None)
+                    if rec is not None and rec.pop("background", None):  # a new turn: the next turn_over says when it's over
+                        a.save_meta()
             if w["result"] == "delivered":
-                self._chat_append(a, w["task"], [{"k": "you", "msg": mid, "text": w["text"][:MESSAGE_KEPT]}])
+                note = next((t for t in a.meta.get("tasks", []) if t["id"] == mid and t.get("checkin")), None)
+                self._chat_append(a, w["task"], [{"k": "status", "text": f"Check-in asked at {note['checkin_min']} min"} if note
+                                                 else {"k": "you", "msg": mid, "text": w["text"][:MESSAGE_KEPT]}])
             w["event"].set()
         elif typ == "delivery":
             self._delivery_lost(a, msg)
@@ -1711,6 +1759,21 @@ class Manager:
             # a model server's own word on its window beats the program's guess for a model it doesn't know
             ctx = {"used": used, "window": rec.get("context_window") or window or (a.meta.get("context") or {}).get("window")}
             rec["context"] = a.meta["context"] = ctx
+            if time.monotonic() - a.context_saved >= CONTEXT_SAVE_GAP:
+                a.context_saved = time.monotonic()
+                a.save_meta()
+
+    @staticmethod
+    def _on_usage(a: Agent, msg: dict) -> None:
+        """The running task's tokens so far (newer runners): two numbers, checked, like the context size."""
+        n = [msg.get("in"), msg.get("out")]
+        if not all(type(x) is int and 0 <= x <= USAGE_MAX for x in n):
+            return
+        with a.lock:
+            rec = next((t for t in a.meta.get("tasks", []) if t["id"] == msg.get("task") and t.get("state") == "running"), None)
+            if rec is None:
+                return
+            rec["tokens"] = {"in": n[0], "out": n[1]}
             if time.monotonic() - a.context_saved >= CONTEXT_SAVE_GAP:
                 a.context_saved = time.monotonic()
                 a.save_meta()
@@ -1808,6 +1871,9 @@ class Manager:
                 _rm(self._message_path(a, old["id"]))
         if queue:
             self.dispatch_next(a)
+            live = a.live_run()
+            if live and live.get("background"):  # the turn is over with background work running: it goes in now
+                threading.Thread(target=self._deliver_queued, args=(a, live["id"]), daemon=True).start()
         else:
             try:
                 self._dispatch(a, task)
@@ -1865,16 +1931,55 @@ class Manager:
         return w["result"]
 
     def _deliver_queued(self, a: Agent, tid: str) -> None:
-        """After a turn that left a background command or agent running, the first queued message goes
-        into that session, as Send now would, when it can go there.  Nothing is ever stopped for it."""
-        live = a.live_run()
+        """After a turn that left a background command or agent running, the queued messages go into
+        that session in order, as Send now would, as long as they can go there.  Nothing is ever stopped
+        for it: the first that can't go in waits, and so does everything behind it."""
+        with a.delivering:
+            while True:
+                live = a.live_run()
+                with a.lock:
+                    nxt = a.queue[0]["id"] if live and live["id"] == tid and a.queue else None
+                if not nxt:
+                    return
+                try:
+                    if self.send_now(a.id, nxt, deliver_only=True) != "delivered":
+                        return
+                except VMError:
+                    return
+
+    def check_in(self, aid: str, minutes: int | None, ktokens: int | None, make_task, now: float | None = None) -> str | None:
+        """Check in after: a note into the running task each time it has run another `minutes` or used another
+        `ktokens` thousand tokens.  It goes in the way a queued message does, at Claude's next turn or tool
+        boundary, never an interrupt.  When the run can't take it, it waits in the queue like a message.
+        `make_task(text)` builds the task.  Returns "delivered", "queued" or None (nothing due)."""
+        a = self.get(aid)
+        now = time.time() if now is None else now
         with a.lock:
-            nxt = a.queue[0]["id"] if live and live["id"] == tid and a.queue else None
-        if nxt:
-            try:
-                self.send_now(a.id, nxt, deliver_only=True)
-            except VMError:
-                pass
+            rec = next((t for t in reversed(a.meta.get("tasks", [])) if t.get("state") == "running"), None)
+            if a.meta.get("state") != "busy" or rec is None or not rec.get("started"):
+                return None
+            secs = now - calendar.timegm(time.strptime(rec["started"], "%Y-%m-%dT%H:%M:%SZ"))
+            used = sum(rec["tokens"].values()) if rec.get("tokens") else None
+            steps = [int(secs // (minutes * 60)) if minutes else 0, used // (ktokens * 1000) if ktokens and used else 0]
+            last = rec.get("checkin_steps") or [0, 0]
+            if not any(n > old for n, old in zip(steps, last)):
+                return None
+            rec["checkin_steps"] = steps
+            a.save_meta()
+            if any(t.get("checkin") == rec["id"] and t.get("state") == "queued" for t in a.meta["tasks"]):
+                return None  # one waits already
+        mins = max(0, int(secs // 60))
+        task = make_task(CHECKIN_NOTE.format(min=mins, tokens=f" and used {round(used / 1000)}k tokens" if used else ""))
+        with a.lock:
+            rec["checkins"] = rec.get("checkins", 0) + 1
+        live = a.live_run()
+        t = self.new_task(aid, task, queue=True, record={"checkin": rec["id"], "checkin_min": mins})
+        if not (live and live["id"] == rec["id"] and deliverable(task, live)):
+            return "queued"  # after the task, in line like any message
+        try:
+            return "delivered" if self.send_now(aid, t["id"], deliver_only=True) == "delivered" else "queued"
+        except VMError:
+            return "queued"
 
     def send_now(self, aid: str, tid: str, deliver_only: bool = False) -> str:
         """A queued message goes first.  While a task runs, it goes into that run when the runner and
@@ -2316,11 +2421,16 @@ class Manager:
         return {"path": rel, **r}
 
     # -- exports (VM -> host, only when you press Export) -------------------------
-    def start_export(self, aid: str, what: str, dest: str) -> dict:
+    def start_export(self, aid: str, what: str, dest: str, path: str = "") -> dict:
+        """Export a source, or with path only that file or folder of it."""
         from . import exports as X
         a = self.get(aid)
         if what not in ("scratch", "outbox", "repo"):
             raise VMError("export source must be scratch, outbox or repo")
+        try:
+            only = X.check_subpath(path)
+        except X.ExportError as e:
+            raise VMError(str(e)) from None
         if what == "repo" and not a.meta.get("repo"):
             raise VMError("this agent has no repository")
         try:
@@ -2329,6 +2439,8 @@ class Manager:
             raise VMError(str(e)) from None
         if not a.running or not a.ready.is_set():
             raise VMError("Start the agent first. The files are inside its VM.")
+        if only and not a.can_export_path:
+            raise VMError(X.TOO_OLD)
         if a.exports:
             raise VMError("an export is already running for this agent")
         lim = self.cfg()["exports"]
@@ -2336,8 +2448,10 @@ class Manager:
         tmp = os.path.join(a.paths.vm_dir, f"export-{eid}.tar")
         fh = os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600), "wb")
         st = {"tmp": tmp, "fh": fh, "seq": 0, "bytes": 0, "sha": hashlib.sha256(), "what": what, "dest": dest,
-              "cap": lim["max_bytes"] + lim["max_files"] * 2048 + (1 << 20)}
+              "only": only, "cap": lim["max_bytes"] + lim["max_files"] * 2048 + (1 << 20)}
         rec = {"id": eid, "what": what, "dest": dest, "state": "running", "created": _now()}
+        if only:
+            rec["subpath"] = "/".join(only)
         with a.lock:
             a.exports[eid] = st
             a.meta.setdefault("exports", []).append(rec)
@@ -2345,7 +2459,8 @@ class Manager:
             a.meta["export_dest"] = dest
             a.save_meta()
         try:
-            a.send({"type": "export", "id": eid, "what": what, "max_bytes": st["cap"]})
+            a.send({"type": "export", "id": eid, "what": what, "max_bytes": st["cap"],
+                    **({"path": "/".join(only)} if only else {})})
         except (OSError, VMError) as e:
             self._export_fail(a, eid, f"could not ask the VM: {e}")
             raise VMError(f"could not ask the VM: {e}") from None
@@ -2407,13 +2522,13 @@ class Manager:
             dest = X.check_destination(st["dest"])
             try:
                 res = X.safe_extract_tar(st["tmp"], dest, sub, max_bytes=lim["max_bytes"],
-                                         max_files=lim["max_files"])
+                                         max_files=lim["max_files"], only=st["only"])
             except FileExistsError:
                 res = X.safe_extract_tar(st["tmp"], dest, f"{sub}-{eid}", max_bytes=lim["max_bytes"],
-                                         max_files=lim["max_files"])
+                                         max_files=lim["max_files"], only=st["only"])
         except (X.ExportError, OSError) as e:
             _rm(st["tmp"])
-            self._export_rec(a, eid, state="failed", error=f"rejected: {e}"[:500])
+            self._export_rec(a, eid, state="failed", error=(str(e) if str(e) == X.TOO_OLD else f"rejected: {e}")[:500])
             return
         _rm(st["tmp"])
         self._export_rec(a, eid, state="done", path=res["path"], files=len(res["files"]), bytes=res["bytes"],

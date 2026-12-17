@@ -16,7 +16,7 @@ Then it serves control messages until shutdown:
             commit leftovers, push the agent branch, open/keep a draft PR.
             The task's secrets live only in that run's process environment.
             With "attach", turn ~/scratch into a checkout of a repo first.
-  export    stream ~/scratch, ~/outbox or the repo's files to the panel
+  export    stream ~/scratch, ~/outbox or the repo's files (or one file or folder of them) to the panel
   list_files / read_file   one folder listing or one file, for viewing in the panel
             (only when you press Export; the panel picks where they land).
   policy    re-install the policy live (Claude Code reloads managed settings).
@@ -81,6 +81,7 @@ ATTACH_DIR = "/attachments"                   # files you attached to messages, 
 ATTACH_STAGING = "/var/lib/cilly/attach"    # root-only while a file arrives
 PLUGINS_FILE = "/var/lib/cilly/plugins.json" # root-only: the plugins cilly installed here, name -> plugin id
 PLUGIN_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+OWNER_FILE = "/run/cilly-owner.json"          # the user's presence, from the panel, readable by the agent
 SKILLS_FILE = "/var/lib/cilly/skills.json"   # root-only: the skills cilly unpacked here, name -> sha256 of its tar
 SKILL_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 ATTACH_MAX = 100 * 1024 * 1024
@@ -254,6 +255,19 @@ def _write_root_file(path: str, data: bytes) -> None:
         f.write(data)
     os.chown(tmp, 0, 0)
     os.replace(tmp, path)
+
+
+def write_owner(msg: dict) -> None:
+    """Only the known keys, each checked again, so the agent reads nothing else from here."""
+    out = {}
+    if msg.get("panel") in ("pc", "phone", "away"):
+        out["panel"] = msg["panel"]
+    if isinstance(msg.get("typing"), bool):
+        out["typing"] = msg["typing"]
+    for k, pat in (("tz", r"[A-Za-z0-9_+/-]{1,64}"), ("utc_offset", r"[+-][0-9]{2}:[0-9]{2}"), ("local_time", r"[0-9]{2}:[0-9]{2}")):
+        if isinstance(msg.get(k), str) and re.fullmatch(pat, msg[k]):
+            out[k] = msg[k]
+    _write_root_file(OWNER_FILE, json.dumps(out).encode() + b"\n")
 
 
 def apply_policy(policy: dict) -> None:
@@ -844,6 +858,7 @@ class ChatRelay:
     FLUSH_EVERY = 0.5
     CONTEXT_EVERY = 5  # seconds between context updates to the panel (the newest one waits, the last one is sent)
     USAGE_KEYS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens")
+    USAGE_EVERY = 15  # seconds between the task's token totals to the panel
 
     def __init__(self, ctl, task_id: str, live=None):
         self.ctl, self.task, self.live = ctl, task_id, live
@@ -854,6 +869,7 @@ class ChatRelay:
         self.progress_at = {}  # subagent id -> when we last sent its progress (they come often)
         self.model = None  # the main conversation's model, whose context window counts
         self.context, self.context_sent, self.context_at = {}, {}, 0.0  # {"used", "window"}: how full it is
+        self.spent, self.spent_sent, self.spent_at = {}, None, 0.0  # message id -> (in, out), subagents' too
         # the newest event goes out even when nothing follows it, like a tool line before a long build
         self.closed = threading.Event()
         threading.Thread(target=self._tick, daemon=True).start()
@@ -864,6 +880,25 @@ class ChatRelay:
                 if self.batch and time.time() - self.last >= self.FLUSH_EVERY:
                     self._flush()
                 self._send_context()
+                self._send_usage()
+
+    def _send_usage(self, now: bool = False) -> None:
+        """The task's tokens so far, numbers only.  An older panel ignores the message."""
+        total = [sum(x) for x in zip(*self.spent.values())] if self.spent else None
+        if total and total != self.spent_sent and (now or time.time() - self.spent_at >= self.USAGE_EVERY):
+            self.spent_sent, self.spent_at = total, time.time()
+            self.ctl.send(type="usage", task=self.task, **{"in": total[0], "out": total[1]})
+
+    def _spent(self, msg: dict, usage: dict) -> None:
+        """What the task's requests read new and wrote, subagents included.  Rereading the conversation
+        from the cache doesn't count.  Claude Code repeats a message's usage for each of its blocks."""
+        n = [usage.get(k, 0) for k in ("input_tokens", "cache_creation_input_tokens", "output_tokens")]
+        if not all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in n):
+            return
+        mid = msg["message"].get("id")
+        with self.lock:
+            self.spent[mid if isinstance(mid, str) and mid else len(self.spent)] = (n[0] + n[1], n[2])
+            self._send_usage()
 
     def _send_context(self, now: bool = False) -> None:
         """The conversation's size, numbers only.  An older panel ignores the message."""
@@ -873,11 +908,14 @@ class ChatRelay:
 
     def _usage(self, msg: dict) -> None:
         """What the main conversation fills of its context window: everything its latest request sent and
-        got back.  A subagent's messages have their own context, so they don't count."""
+        got back.  A subagent's messages have their own context, so they count for the task's tokens only."""
         m = msg.get("message")
         usage = m.get("usage") if isinstance(m, dict) else None
-        if not isinstance(usage, dict) or msg.get("parent_tool_use_id") or m.get("model") == "<synthetic>":
+        if not isinstance(usage, dict) or m.get("model") == "<synthetic>":
             return  # a synthetic message (an API error, say) carries no real usage
+        self._spent(msg, usage)
+        if msg.get("parent_tool_use_id"):
+            return
         n = [usage.get(k, 0) for k in self.USAGE_KEYS]
         if not all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in n) or not sum(n):
             return
@@ -914,6 +952,7 @@ class ChatRelay:
         self.closed.set()
         with self.lock:
             self._send_context(now=True)
+            self._send_usage(now=True)
         with self.lock:
             self._flush()
 
@@ -1078,6 +1117,7 @@ class ChatRelay:
             self._window(msg)
             with self.lock:
                 self._send_context(now=True)
+                self._send_usage(now=True)
             ev = {"k": "done", "ok": not msg.get("is_error") and msg.get("subtype") == "success"}
             for k, src in (("turns", "num_turns"), ("ms", "duration_ms")):
                 if isinstance(msg.get(src), int):
@@ -1119,8 +1159,11 @@ class LiveInput:
     SETTLED = ("completed", "cancelled", "discarded", "refused")
     QUIET = 300
 
-    def __init__(self, ctl, task_id: str, prompt: str, bg_ceiling: float | None = None):
+    def __init__(self, ctl, task_id: str, prompt: str, bg_ceiling: float | None = None, on_turn_over=None):
         self.ctl, self.task = ctl, task_id
+        self.on_turn_over = on_turn_over  # runs once a turn is over with background work: the agent's requests and questions go out then
+        self.collected = False            # the current turn's requests and questions went out (so the task's end doesn't send them again)
+        self.bg_desc: dict = {}           # background task id -> its description, for the note when the run ends with it still running
         self.bg: set = set()   # background commands and agents still running: started, and not yet reported done
         self.bg_ceiling = bg_ceiling
         self.over_at = 0.0     # when the last turn was over
@@ -1212,8 +1255,11 @@ class LiveInput:
                     return
                 if sub == "task_started":
                     self.bg.add(tid[:64])
+                    if isinstance(msg.get("description"), str):
+                        self.bg_desc[tid[:64]] = msg["description"][:200]
                     return
                 self.bg.discard(tid[:64])
+                self.bg_desc.pop(tid[:64], None)
             elif typ == "system" and sub == "session_state_changed" and msg.get("state") == "idle":
                 if not self.ran:
                     return  # it may say idle before its first turn, which is no turn's end
@@ -1236,6 +1282,14 @@ class LiveInput:
                 self.ctl.send(type="turn_over", task=self.task, background=n)
                 self.ctl.send(type="chat", task=self.task, events=[{"k": "status", "text": (
                     f"{n} background {'job' if n == 1 else 'jobs'} still running. A message you send goes into this conversation.")}])
+                if self.on_turn_over:
+                    self.collected = True
+                    threading.Thread(target=self.on_turn_over, daemon=True).start()
+
+    def cut_off(self) -> list:
+        """The background jobs still running when the run ended: their descriptions, for the agent's next task."""
+        with self.lock:
+            return [self.bg_desc.get(t) or t for t in sorted(self.bg)][:20]
 
     def deliver(self, text: str, mid: str) -> str:
         """Your message into the running session, and Claude Code's send-now request for it."""
@@ -1248,6 +1302,7 @@ class LiveInput:
             self.open.add(uid)
             self.over = False
             self.told = False
+            self.collected = False
             self.unsent.add(uid)
             self.ids[uid] = mid
             self.lines.put(user_line(text, uid))
@@ -1886,9 +1941,7 @@ def run_task(boot, task, ctl: Control) -> None:
     log(f"agent exited with {agent_rc}")
 
     kill_agent_processes()
-    report_outbox_images(task, ctl, started)
-    send_research_requests(task, ctl)
-    send_questions(task, ctl)
+    collect_after_turn(task, ctl, started)
     sanitize_repo_config(repo_dir, repo_url)
     branch = renamed_branch(task, branch, base, env, repo_dir)
     if git_out(["status", "--porcelain"], env, repo_dir, check=False):
@@ -2125,6 +2178,7 @@ def run_claude(task, ctl, env, cwd):
     """Claude Code for one task, in the conversation it asked for.  When you stopped the last run here
     and continuing fails before Claude does anything, the conversation was left broken: start a new
     one and say so in the chat."""
+    started = time.time()
     try:
         ensure_plugins(task, ctl, env, cwd)
     except Exception as e:  # noqa: BLE001 - a plugin never keeps the task from running
@@ -2143,7 +2197,7 @@ def run_claude(task, ctl, env, cwd):
         env = dict(env, CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS="1")  # without it, no session_state_changed
 
     def run(args):
-        live = LiveInput(ctl, task["id"], prompt, bg_ceiling(env)) if stream else None
+        live = LiveInput(ctl, task["id"], prompt, bg_ceiling(env), lambda: collect_after_turn(task, ctl, started)) if stream else None
         with TASK_RUN_LOCK:
             if TASK_RUN.get("id") == task["id"]:
                 TASK_RUN["live"] = live
@@ -2154,6 +2208,10 @@ def run_claude(task, ctl, env, cwd):
         finally:
             with TASK_RUN_LOCK:
                 TASK_RUN.pop("live", None)
+                if TASK_RUN:
+                    TASK_RUN["collected"] = bool(live and live.collected)
+            if live and live.bg:  # ended with background work running: its next task is told what was cut off
+                ctl.send(type="cut_off", task=task["id"], jobs=live.cut_off())
 
     rc, relay = run(argv[:1] + conv + argv[1:])
     if rc and conv and state.get("interrupted", {}).get(cwd) and not relay.spoke and not interrupted() and not STOPPING.is_set():
@@ -2342,13 +2400,25 @@ def run_scratch_task(boot, task, ctl) -> None:
     started = time.time()
     agent_rc = run_claude(task, ctl, env, work)
     kill_agent_processes()
-    report_outbox_images(task, ctl, started)
-    send_research_requests(task, ctl)  # agents without a repository can ask for research too
-    send_questions(task, ctl)
+    collect_after_turn(task, ctl, started)  # agents without a repository can ask for research too
     state = ended(agent_rc == 0)
     ctl.send(type="status", task=tid, state=state, agent_rc=agent_rc,
              **({} if state != "failed" else {"error": "stopped before Claude Code started" if agent_rc is None
                                               else f"claude exited with {agent_rc} (see the agent log)"}))
+
+
+def collect_after_turn(task, ctl, since: float) -> None:
+    """The agent's outbox images, requests and questions, once its turn is over.  Usually that's when
+    its Claude Code exits.  When the turn ended earlier with background work still running, they went
+    out then, and what was written since waits for the next turn (the panel takes one batch per turn).
+    Images are reported either way: the panel keeps the latest list."""
+    report_outbox_images(task, ctl, since)
+    with TASK_RUN_LOCK:
+        done = TASK_RUN.get("id") == task["id"] and TASK_RUN.pop("collected", False)
+    if done:
+        return
+    send_research_requests(task, ctl)
+    send_questions(task, ctl)
 
 
 def send_research_requests(task, ctl) -> None:
@@ -2515,32 +2585,56 @@ def write_inbox(msg) -> None:
     log(f"inbox: research results delivered to {root}")
 
 
-def _h_pack_dir(out, root: str, skip_git: bool) -> None:
+def _h_pack_dir(out, root: str, skip_git: bool, rel: str = "") -> None:
     """(as the agent) Tar regular files and directories under root to `out`;
-    links, devices and FIFOs are skipped, and so is .git (the panel leaves it out too)."""
-    with tarfile.open(fileobj=out, mode="w|", format=tarfile.PAX_FORMAT) as tar:
-        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-            if skip_git:
-                filenames = [n for n in filenames if n.lower() != ".git"]
-                dirnames[:] = [d for d in dirnames if d.lower() != ".git"]
-            dirnames[:] = sorted(d for d in dirnames if not os.path.islink(os.path.join(dirpath, d)))
-            rel = os.path.relpath(dirpath, root)
-            if rel != ".":
-                ti = tarfile.TarInfo(rel)
+    links, devices and FIFOs are skipped, and so is .git (the panel leaves it out too).
+    With rel, only that file or folder, named by its path from root, and no link on the way is followed."""
+    name = "/".join(p for p in rel.split("/") if p not in ("", "."))
+    if skip_git and any(p.lower() == ".git" for p in name.split("/")):
+        raise ValueError("bad path")
+    fd = _open_under(root, name, False) if name else None
+    try:
+        with tarfile.open(fileobj=out, mode="w|", format=tarfile.PAX_FORMAT) as tar:
+            top = root
+            if fd is not None:
+                st = os.fstat(fd)
+                if st.st_mode & 0o170000 == 0o100000:
+                    ti = tarfile.TarInfo(name)
+                    ti.size, ti.mode, ti.mtime = st.st_size, 0o644, int(st.st_mtime)
+                    with os.fdopen(fd, "rb", closefd=False) as f:
+                        tar.addfile(ti, f)
+                    return
+                if st.st_mode & 0o170000 != 0o040000:
+                    raise ValueError("not a regular file or folder")
+                top = f"/proc/self/fd/{fd}"  # the folder _open_under reached, not whatever the path names now
+                ti = tarfile.TarInfo(name)
                 ti.type, ti.mode = tarfile.DIRTYPE, 0o755
                 tar.addfile(ti)
-            for n in sorted(filenames):
-                try:
-                    f = os.fdopen(os.open(os.path.join(dirpath, n), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
-                except OSError:
-                    continue
-                with f:
-                    st = os.fstat(f.fileno())
-                    if st.st_mode & 0o170000 != 0o100000:
+            for dirpath, dirnames, filenames in os.walk(top, followlinks=False):
+                if skip_git:
+                    filenames = [n for n in filenames if n.lower() != ".git"]
+                    dirnames[:] = [d for d in dirnames if d.lower() != ".git"]
+                dirnames[:] = sorted(d for d in dirnames if not os.path.islink(os.path.join(dirpath, d)))
+                rel_ = "/".join(p for p in (name, os.path.relpath(dirpath, top)) if p not in ("", "."))
+                if rel_ != name:
+                    ti = tarfile.TarInfo(rel_)
+                    ti.type, ti.mode = tarfile.DIRTYPE, 0o755
+                    tar.addfile(ti)
+                for n in sorted(filenames):
+                    try:
+                        f = os.fdopen(os.open(os.path.join(dirpath, n), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
+                    except OSError:
                         continue
-                    ti = tarfile.TarInfo(n if rel == "." else rel + "/" + n)
-                    ti.size, ti.mode, ti.mtime = st.st_size, 0o644, int(st.st_mtime)
-                    tar.addfile(ti, f)
+                    with f:
+                        st = os.fstat(f.fileno())
+                        if st.st_mode & 0o170000 != 0o100000:
+                            continue
+                        ti = tarfile.TarInfo(rel_ + "/" + n if rel_ else n)
+                        ti.size, ti.mode, ti.mtime = st.st_size, 0o644, int(st.st_mtime)
+                        tar.addfile(ti, f)
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 FILE_LIST_MAX = 1000
@@ -2762,7 +2856,11 @@ def export_files(boot, msg, ctl) -> None:
         ctl.send(type="export_failed", id=eid, error=f"{src} does not exist in the VM")
         return
     limit = int(msg.get("max_bytes") or 0)
-    p = agent_popen("pack_dir", src, True)
+    rel = msg.get("path") or ""
+    if not isinstance(rel, str) or len(rel) > 4096:
+        ctl.send(type="export_failed", id=eid, error="bad path")
+        return
+    p = agent_popen("pack_dir", src, True, rel)
     h, total, seq = hashlib.sha256(), 0, 0
     try:
         while True:
@@ -3051,7 +3149,8 @@ def main() -> int:
     threading.Thread(target=check_memory_limit, daemon=True).start()  # alongside the self-test
     ctl.send(type="phase", phase="selftest")
     results = selftest(boot.get("profile", "coding"), boot.get("selftest_host_ports") or [])
-    ctl.send(type="ready", selftest=results, deliver=True)  # takes "deliver" (an older panel ignores this)
+    # takes "deliver" and an export's "path" (an older panel ignores these)
+    ctl.send(type="ready", selftest=results, deliver=True, export_path=True)
 
     attachments = Attachments()
     current = {"thread": None}
@@ -3065,6 +3164,11 @@ def main() -> int:
         if typ == "policy":
             apply_policy(msg.get("policy") or {})
             ctl.send(type="policy_applied")
+        elif typ == "owner":
+            try:
+                write_owner(msg)
+            except OSError as e:
+                log(f"owner: couldn't write {OWNER_FILE}: {e}")
         elif typ in ("outbox_ok", "outbox_refused"):
             outbox_answer(msg)
         elif typ == "inbox":

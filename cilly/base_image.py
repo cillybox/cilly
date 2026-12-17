@@ -109,8 +109,10 @@ echo "PATH=/opt/rust/cargo/bin" >> {ENV_FILE}
     "browser": {
         "size_mb": 700,  # about this much more on disk, for Settings → VM images
         "label": "Browser",
-        "about": f"Headless Chromium with Playwright {PLAYWRIGHT}, so agents can open pages and take screenshots.",
+        "about": f"Headless Chromium with Playwright {PLAYWRIGHT}, so agents can open pages and take screenshots, "
+                 "and contact-sheet to put many images on one sheet.",
         "apt": [],
+        "files": {"/opt/contact-sheet/contact-sheet": "contact-sheet"},
         # Playwright installs the Chromium build it was tested with, and the system libraries it needs (apt).
         "script": f"""export PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
 npm install -g --no-audit --no-fund playwright@{PLAYWRIGHT}
@@ -118,6 +120,7 @@ playwright install --with-deps --only-shell chromium
 chmod -R a+rX /opt/ms-playwright
 echo "PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright" >> {ENV_FILE}
 echo "NODE_PATH=$(npm root -g)" >> {ENV_FILE}
+ln -sf /opt/contact-sheet/contact-sheet /usr/local/bin/contact-sheet
 printf '<p>cilly</p>' > /tmp/pw-check.html
 """,
         "check": ["PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright playwright screenshot file:///tmp/pw-check.html /tmp/pw-check.png",

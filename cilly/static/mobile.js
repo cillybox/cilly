@@ -3,8 +3,8 @@
 // inbox as a page instead of a popover. Everything else is the same views, restyled.
 "use strict";
 
-const NAV_VIEWS = new Set(["agents", "inbox", "prs", "more", "policy", "settings", "project"]);
-const NAV_TAB = { agents: "agents", inbox: "inbox", prs: "prs", more: "more", policy: "more", settings: "more", project: "agents" };
+const NAV_VIEWS = new Set(["agents", "inbox", "prs", "more", "policy", "settings", "project", "team"]);
+const NAV_TAB = { agents: "agents", inbox: "inbox", prs: "prs", more: "more", policy: "more", settings: "more", project: "agents", team: "agents" };
 
 // The bottom bar's line icons, built as SVG elements (no markup strings).
 function navIcon(kind) {
@@ -42,7 +42,6 @@ function hostStatus() {
   const [dot, text] = hostSummary();
   return [el("div", { class: "row nowrap" }, el("span", { class: "dot " + dot }), el("span", {}, text)), buildLine()];
 }
-const mRow = (a) => sidebarRow(a);
 
 // ---- Agents: the sidebar's groups as a page ----
 VIEWS.agents = {
@@ -62,38 +61,43 @@ VIEWS.agents = {
     if (!P || !STATE) return;
     const q = UI.mSearch || "";
     const all = STATE.agents_list.filter((a) => !q || a.name.toLowerCase().includes(q) || projectName(a.project).toLowerCase().includes(q));
-    const projects = STATE.projects || [];
     if (!editingIn(P.list) && changed("mAgents", [all.map((a) => [a.id, a.name, statusText(a), statusShort(a), agentLine(a), a.pinned, a.project, a.archived]),
-      projects.map((p) => [p.id, p.name, p.pending.length]), q, UI.showArchived, [...UI.closedGroups], isOwner()])) {  // not while you rename one
-      // the sidebar's groups: pinned, each project (its row opens it), the rest, then archived when you ask
-      const live = all.filter((a) => !a.archived), archived = all.filter((a) => a.archived);
-      const pinned = live.filter((a) => a.pinned), rest = live.filter((a) => !a.pinned && !projectById(a.project));
-      const shown = projects.filter((p) => !q || p.name.toLowerCase().includes(q) || live.some((a) => a.project === p.id));
-      const parts = [];
-      if (!STATE.agents_list.length) parts.push(el("div", { class: "sb-empty" }, "No agents yet. Tap New agent to make one."));
-      else if (!all.length) parts.push(el("div", { class: "sb-empty" }, "No agent matches."));
-      if (pinned.length) parts.push(el("div", { class: "sb-caption" }, "Pinned"), ...pinned.map(mRow));
-      if (shown.length || isOwner()) parts.push(el("div", { class: "sb-caption row nowrap" }, el("span", { class: "grow" }, "Projects"),
-        isOwner() ? el("button", { class: "icon-btn sb-add", title: "New project", "aria-label": "New project", onclick: () => newProject() }, "+") : ""));
-      for (const p of shown) {
-        const members = live.filter((a) => !a.pinned && a.project === p.id);
-        const count = STATE.agents_list.filter((a) => a.project === p.id && !a.archived).length;
-        const row = el("button", { class: "m-project", onclick: () => go("project", { projectId: p.id }) },
-          el("span", { class: "grow stack0" }, el("span", { class: "ellipsis" }, p.name),
-            p.pending.length ? el("span", { class: "m-proj-note" }, `${plural(p.pending.length, "suggested note")}`) : ""),
-          count ? el("span", { class: "muted" }, plural(count, "agent")) : "");
-        const key = "p:" + p.id, closed = UI.closedGroups.has(key);
-        const fold = el("button", { class: "icon-btn sb-fold", "aria-expanded": String(!closed), "aria-label": `${closed ? "Show" : "Hide"} the agents in ${p.name}`, onclick: () => {
-          closed ? UI.closedGroups.delete(key) : UI.closedGroups.add(key); saveSidebarPrefs(); VIEWS.agents.update();
-        } }, foldMark(!closed));
-        parts.push(el("div", { class: "m-project-line" }, row, members.length ? fold : newHere(p)),  // an empty project is one line, with a +
-          ...(closed ? [] : members.map((a) => { const r = sidebarRow(a, true); r.className += " member"; return r; })));
-      }
-      if (rest.length) parts.push(el("div", { class: "sb-caption" }, pinned.length || shown.length ? "Other agents" : "Agents"), ...rest.map(mRow));
-      if (archived.length) {
+      (STATE.projects || []).map((p) => [p.id, p.name, p.pending.length]), q, UI.showArchived, [...UI.openGroups], isOwner()])) {  // not while you rename one
+      const parts = [], row = (a) => sidebarRow(a, { tag: true });
+      const archivedFold = (archived) => {
+        if (!archived.length) return;
         parts.push(el("button", { class: "sb-caption sb-group", "aria-expanded": String(!!UI.showArchived), onclick: () => { UI.showArchived = !UI.showArchived; saveSidebarPrefs(); VIEWS.agents.update(); } },
           el("span", { class: "grow" }, `Archived (${archived.length})`), el("span", { class: "dim" }, foldMark(UI.showArchived))));
-        if (UI.showArchived) parts.push(...archived.map(mRow));
+        if (UI.showArchived) parts.push(...archived.map(row));
+      };
+      if (!STATE.agents_list.length) parts.push(el("div", { class: "sb-empty" }, "No agents yet. Tap New agent to make one."));
+      else if (!all.length) parts.push(el("div", { class: "sb-empty" }, "No agent matches."));
+      if (q) {  // what matches, in one list
+        parts.push(...all.filter((a) => !a.archived).map(row));
+        archivedFold(all.filter((a) => a.archived));
+      } else {
+        // the sidebar's groups, with each project's row opening it and its arrow unfolding its agents
+        const G = agentGroups(all);
+        const group = (title, agents) => { if (agents.length) parts.push(sbDivider(title, agents.length), ...agents.map(row)); };
+        group("Needs you", G.needs);
+        group("Working", G.working);
+        group("Pinned", G.pinned);
+        if (G.projects.length || isOwner()) parts.push(sbDivider("Projects", G.projects.length,
+          isOwner() ? el("button", { class: "icon-btn sb-add", title: "New project", "aria-label": "New project", onclick: () => newProject() }, "+") : ""));
+        for (const { p, agents, waiting } of G.projects) {
+          const open = UI.openGroups.has("p:" + p.id);
+          const name = el("button", { class: "m-project", onclick: () => go("project", { projectId: p.id }) },
+            el("span", { class: "grow stack0" }, el("span", { class: "ellipsis" }, p.name),
+              p.pending.length ? el("span", { class: "m-proj-note" }, `${plural(p.pending.length, "suggested note")}`) : ""),
+            attnBadge(waiting), agents.length ? el("span", { class: "muted" }, plural(agents.length, "agent")) : "");
+          const fold = el("button", { class: "icon-btn sb-fold", "aria-expanded": String(open), "aria-label": `${open ? "Hide" : "Show"} the agents in ${p.name}`, onclick: () => {
+            toggleProject(p); VIEWS.agents.update();
+          } }, foldMark(open));
+          parts.push(el("div", { class: "m-project-line" }, name, agents.length ? fold : newHere(p)),  // an empty project is one line, with a +
+            ...(open ? agents.map((a) => sidebarRow(a, { member: true })) : []));
+        }
+        group(G.needs.length || G.working.length || G.pinned.length || G.projects.length ? "Other agents" : "Agents", G.other);
+        archivedFold(G.archived);
       }
       P.list.replaceChildren(...parts);
     }
@@ -121,28 +125,32 @@ VIEWS.inbox = {
 // ---- More ----
 VIEWS.more = {
   mount(main) {
-    const host = el("div", { class: "sb-host m-host" });
+    const host = el("div", { class: "sb-host m-host" }), card = el("div");
     const row = (label, sub, fn) => el("button", { class: "m-set-row", onclick: fn }, el("span", { class: "grow" }, label), sub ? el("span", { class: "muted" }, sub) : "", el("span", { class: "chev", "aria-hidden": "true" }, "›"));
     const page = el("div", { class: "m-page" }, el("div", { class: "m-title-block" }, el("h1", { class: "m-h1" }, isOwner() ? "More" : "This device")));
     if (isOwner()) page.append(el("div", { class: "m-set-list" }, row("New project", "", () => newProject()),
       row("Claude policy", "", () => go("policy")), row("Settings", "", () => go("settings"))));
-    else page.append(el("div", { class: "m-device stack" },
-      el("div", { class: "card stack tight" }, el("span", { class: "title" }, STATE.device?.name ? `Paired as ${STATE.device.name}` : "Paired"),
-        el("span", { class: "muted pretty" }, PAIRED_SHORT), pairedLists(),
-        el("div", {}, el("button", { class: "btn", onclick: signOutDevice }, "Sign out this device"))),
-      el("div", { class: "section-title" }, "Notifications"), deviceSection()));
+    else page.append(el("div", { class: "m-device stack" }, card, el("div", { class: "section-title" }, "Notifications"), deviceSection()));
+    page.append(el("div", { class: "m-set-list" }, row("Schedules", "", (e) => schedulesSheet(e.currentTarget))));  // to read: they change on the PC
+    if (!isOwner()) page.append(el("div", { class: "m-device" }, el("button", { class: "btn err-out wide", onclick: signOutDevice }, "Forget this device")));
     page.append(host);
     main.append(page);
-    VIEWS.more.p = { host };
+    VIEWS.more.p = { host, card };
   },
   update() {
     const P = VIEWS.more.p;
     if (P && STATE && changed("mHost", [hostProblems(), STATE.tools.bwrap, STATE.tools.bwrap_problem, STATE.tools.use_bwrap, STATE.build?.state])) P.host.replaceChildren(...hostStatus());
+    if (P && STATE && !isOwner()) {
+      const d = STATE.device || {}, seen = Math.max(d.last_seen || 0, CONN.at / 1000);
+      if (changed("mDevice", [d.name, agoSecs(d.created), agoSecs(seen), CONN.ok])) P.card.replaceChildren(deviceCard(d.name || "This device", "Paired device", CONN.ok,
+        [["Paired", capital(agoSecs(d.created))], ["Last seen", capital(agoSecs(seen))]],
+        el("div", { class: "stack tight grow" }, el("span", { class: "muted small pretty" }, PAIRED_SHORT), pairedLists())));
+    }
   },
 };
 
 async function signOutDevice() {
-  if (!(await confirmModal("Sign out this device?", "It forgets its access and has to be paired again on your PC.", "Sign out", true))) return;
+  if (!(await confirmModal("Forget this device?", "It forgets its access and has to be paired again on your PC.", "Forget", true))) return;
   try { await api("POST", "/api/devices/me/forget", {}); } catch { /* signed out below either way */ }
   try { localStorage.removeItem(DEVICE_KEY); } catch { /* fine */ }
   sessionStorage.removeItem("cilly-token");
@@ -159,6 +167,7 @@ function upTarget() {
   const v = UI.view;
   if (v === "project" && UI.sec) return () => go("project", { projectId: UI.projectId });
   if (v === "settings" && UI.sec) return () => VIEWS.settings.open(null);
+  if (v === "agent" && SUBS_OPEN.has(UI.agentId)) return () => toggleSubs(UI.agentId, false);
   if (["agent", "project", "new"].includes(v)) return () => go("agents");
   if (v === "review") return () => go("inbox");
   if (["settings", "policy"].includes(v)) return () => go("more");

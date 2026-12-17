@@ -20,6 +20,10 @@ socket that only QEMU's guestfwd relay connects to.  For every connection:
 * we connect to the IP we checked (no second lookup → no DNS rebinding),
 * every decision is logged as a JSON line.
 
+A connection refused only because its host isn't on the allowlist may be held open (``--hold``) while
+the owner decides.  It goes on only once the allowlist lets it through, and then every check above
+runs again.  Any other refusal is immediate.
+
 A route (``--route-file``) sends the checked connection on through a SOCKS5 or HTTP proxy, or
 Tor, instead of straight out, so sites see that proxy's address rather than yours.  Every check
 above still runs first, here.  With Tor the name is looked up at the exit, never on this PC.
@@ -54,6 +58,7 @@ import ipaddress
 import json
 import os
 import re
+import select
 import selectors
 import socket
 import socketserver
@@ -68,6 +73,8 @@ HEAD_MAX = 8192
 HEAD_TIMEOUT = 30
 IDLE_TIMEOUT = 600
 MAX_CONNS = 64
+HOLD_MAX = 20  # held connections at once; more are refused at once
+HOLD_TICK = 0.5
 LOG_CAP = 32 * 1024 * 1024
 LIST_MAX = 4 * 1024 * 1024  # the allowlist or Never Reach file
 
@@ -1116,8 +1123,15 @@ class Proxy:
                  resolver=socket.getaddrinfo, connector=None, allow_file: str | None = None,
                  proc_net: dict = PROC_NET, never_reach: list = (), never_file: str | None = None,
                  route: dict | None = None, route_file: str | None = None, isolate: str = "",
-                 tokens_file: str | None = None, upstream_ca: str | None = None, branches_file: str | None = None):
+                 tokens_file: str | None = None, upstream_ca: str | None = None, branches_file: str | None = None,
+                 hold: float = 0, denied_file: str | None = None):
         self.allow = normalize_allowlist(allow, allow_open=True)
+        self.hold = hold
+        # host:port lines the owner denied this session.  Nothing is held until the panel has written
+        # it, at the end of the boot, so the boot self-test's refusals come at once.
+        self.denied_file = denied_file
+        self._held = 0
+        self._held_lock = threading.Lock()
         self.allow_file = allow_file
         # with a file, nothing is let through until it has been read once
         self.never = None if never_file else parse_never_reach(list(never_reach))
@@ -1383,17 +1397,18 @@ class Proxy:
         try:
             host, port, (family, sa), route = self.decide(head)
         except (ValueError, PermissionError, OSError) as e:
-            target = head.split(b"\r\n", 1)[0][:200].decode("ascii", "replace")
+            key = self._hold_slot(e, head)
+            if key is None:
+                self._refuse(client, head, e)
+                return
             try:
-                dh, dp = parse_connect(head)
-            except ValueError:
-                dh = dp = None
-            self.log(action="deny", request=target, reason=str(e), host=dh, port=dp, code=getattr(e, "code", None))
-            if isinstance(e, RouteDown):  # the route failed looking the name up: not our policy, so not 403
-                client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-            else:
-                client.sendall(b"HTTP/1.1 403 Forbidden by cilly egress policy\r\nContent-Length: 0\r\n\r\n")
-            return
+                held = self._hold(client, head, e, key)
+            finally:
+                with self._held_lock:
+                    self._held -= 1
+            if held is None:
+                return
+            host, port, (family, sa), route = held
         try:
             upstream = self.connect_via(route, family, sa)
         except OSError as e:
@@ -1418,6 +1433,87 @@ class Proxy:
             upstream.close()
             self.log(action="close", host=host, port=port, bytes_out=sent, bytes_in=recv)
 
+
+    def _log_refusal(self, head: bytes, e: Exception, **extra) -> None:
+        target = head.split(b"\r\n", 1)[0][:200].decode("ascii", "replace")
+        try:
+            dh, dp = parse_connect(head)
+        except ValueError:
+            dh = dp = None
+        self.log(action="deny", request=target, reason=str(e), host=dh, port=dp, code=getattr(e, "code", None), **extra)
+
+    def _refuse(self, client: socket.socket, head: bytes, e: Exception) -> None:
+        self._log_refusal(head, e)
+        if isinstance(e, RouteDown):  # the route failed looking the name up: not our policy, so not 403
+            client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+        else:
+            client.sendall(b"HTTP/1.1 403 Forbidden by cilly egress policy\r\nContent-Length: 0\r\n\r\n")
+
+    def _denied(self) -> set | None:
+        if not self.denied_file:
+            return None
+        try:
+            with open(self.denied_file, "rb") as f:
+                data = f.read(LIST_MAX + 1)
+        except OSError:
+            return None
+        return set(data.decode("utf-8", "replace").split())
+
+    def _hold_slot(self, e: Exception, head: bytes) -> str | None:
+        """host:port, if this refusal may wait for the owner, with one of the HOLD_MAX places taken.
+        Only "host not in allowlist", and never for a host the owner denied this session."""
+        if not self.hold or not isinstance(e, Refused) or e.code != "host":
+            return None
+        denied = self._denied()
+        host, port = parse_connect(head)
+        if denied is None or f"{host}:{port}" in denied:
+            return None
+        with self._held_lock:
+            if self._held >= HOLD_MAX:
+                return None
+            self._held += 1
+        return f"{host}:{port}"
+
+    @staticmethod
+    def _gone(client: socket.socket) -> bool:
+        try:
+            if not select.select([client], [], [], 0)[0]:
+                return False
+            return client.recv(1, socket.MSG_PEEK) == b""  # early data from the VM is left for later
+        except OSError:
+            return True
+
+    def _hold(self, client: socket.socket, head: bytes, e: Refused, key: str):
+        """Keep the connection while the owner decides.  What decide() returns once the allowlist lets it
+        through, or None after refusing it: denied, out of time, the VM gave up, or another refusal."""
+        self._log_refusal(head, e, hold=self.hold)  # the panel shows it as it does any refusal
+        host, port = parse_connect(head)
+        end, outcome, refusal = time.monotonic() + self.hold, "timeout", None
+        try:
+            while time.monotonic() < end:
+                time.sleep(HOLD_TICK)
+                if self._gone(client):
+                    outcome = "closed"
+                    break
+                if key in (self._denied() or ()):
+                    outcome = "denied"
+                    break
+                try:
+                    got = self.decide(head)
+                except (ValueError, PermissionError, OSError) as err:
+                    if isinstance(err, Refused) and err.code == "host":
+                        continue
+                    outcome, refusal = "refused", err
+                    break
+                outcome = "allowed"
+                return got
+        finally:
+            self.log(action="hold_end", host=host, port=port, outcome=outcome)
+        if refusal:
+            self._refuse(client, head, refusal)
+        elif outcome != "closed":
+            client.sendall(b"HTTP/1.1 403 Forbidden by cilly egress policy\r\nContent-Length: 0\r\n\r\n")
+        return None
 
     # -- keeping tokens on this PC --------------------------------------------------------
     def _server_ctx(self, host: str, files: dict) -> ssl.SSLContext:
@@ -2017,6 +2113,8 @@ def main(argv=None) -> int:
     ap.add_argument("--isolate", default="", help="a name that keeps this agent on its own Tor circuits")
     ap.add_argument("--tokens-file", help="stand-ins and the real tokens for them, as JSON, re-read when it changes")
     ap.add_argument("--branches-file", help="the branches this agent created, one JSON line each, kept for its next start")
+    ap.add_argument("--hold", type=int, default=0, help="seconds a connection to a host that isn't allowed waits for the owner")
+    ap.add_argument("--denied-file", help="host:port lines the owner denied, re-read while a connection waits")
     a = ap.parse_args(argv)
     if a.pipe:
         return pipe(a.pipe, a.route_file, a.isolate)
@@ -2024,7 +2122,7 @@ def main(argv=None) -> int:
         ap.error("--socket is needed")
     proxy = Proxy(a.allow, set(a.port or [443]), a.log, allow_file=a.allow_file,
                   never_reach=a.never_reach, never_file=a.never_reach_file, route_file=a.route_file, isolate=a.isolate,
-                  tokens_file=a.tokens_file, branches_file=a.branches_file)
+                  tokens_file=a.tokens_file, branches_file=a.branches_file, hold=a.hold, denied_file=a.denied_file)
     proxy.maybe_reload()
     serve(a.socket, proxy)
     return 0

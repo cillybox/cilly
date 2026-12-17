@@ -1,12 +1,15 @@
 // cilly UI: the inbox (everything waiting on you, across agents) and its review page.
 // One-click actions in the popover are deliberately limited: "Allow" there means this
-// agent only, findings always go through the review page (they are untrusted web text),
+// agent only, findings and handoffs always go through the review page (they are untrusted text),
 // and a research question is approved from the list only when you can see all of it.
 "use strict";
 
 const INBOX = { items: [], count: 0, loaded: false, filter: "" };
-const KIND = { questions: ["Questions", "accent"], research: ["Research request", "accent"], network: ["Network", "err"], findings: ["Findings", "warn"],
-  note: ["Project note", "ok"], device: ["Device", "lavender"] };
+// A handoff the project let through: a record, nothing to decide
+const DONE_TAG = ["Sent without review", "ok"];
+const KIND = { questions: ["Questions", "accent"], review: ["Review", "accent"], research: ["Research request", "accent"], network: ["Network", "err"], findings: ["Findings", "warn"],
+  note: ["Project note", "ok"], backlog: ["Backlog", "ok"], device: ["Device", "lavender"], schedule: ["Follow-up", "accent"],
+  handoff: ["Handoff", "accent"], new_agent: ["New agent", "lavender"] };
 // Who an item is from, for the line above its title
 function itemFrom(it) {
   if (it.kind === "device") return "A new device";
@@ -34,6 +37,7 @@ async function pollInbox() {
     const r = await api("GET", "/api/inbox");
     const items = isOwner() ? r.items : r.items.filter((it) => it.kind !== "device");  // a paired device can't approve devices
     Object.assign(INBOX, { items, count: r.count - (r.items.length - items.length), loaded: true });
+    noteHolds(items.filter((it) => it.kind === "network"));
   } catch (e) { return; }
   renderInboxBadge();
   checkInboxNotify();
@@ -53,11 +57,19 @@ function renderInboxBadge() {
 }
 function itemTitle(it) {
   if (it.kind === "questions") return it.questions.length === 1 ? it.questions[0].question : `${it.questions.length} questions for you`;
+  if (it.kind === "review") return `${agentName(it.agent)} asks you to review: ${it.review.title}`;
   if (it.kind === "device") return `Pair ${it.name}?`;
   if (it.kind === "note") return `Add a note to ${it.project_name}?`;
+  if (it.kind === "backlog") return it.check ? `${agentName(it.agent)} says it did this` : "Add to its backlog?";
+  if (it.kind === "schedule") return `${agentName(it.agent)} wants to wake ${it.when_text}`;
   if (it.kind === "network" && (it.fixable === false || !canAllow(it))) return `Blocked ${it.host}:${it.port}`;  // a phone can't allow that port
   if (it.kind === "network") return `Allow ${it.host}${it.port === 443 ? "" : ":" + it.port}?`;
   if (it.kind === "findings") return it.for_agent ? `Forward findings to ${agentName(it.for_agent)}?` : `Findings from ${agentName(it.agent)}`;
+  if (it.kind === "new_agent") return `${agentName(it.agent)} asks for a new agent: ${it.role || it.name}`;
+  if (it.kind === "handoff" && it.done) return it.reply_to ? `${agentName(it.agent)} replied to ${agentName(it.to)}`
+    : `${agentName(it.agent)} sent ${plural(it.files.length, "file")} to ${agentName(it.to)}`;
+  if (it.kind === "handoff") return it.reply_to ? `${agentName(it.agent)} replies to ${agentName(it.to)}`
+    : `${agentName(it.agent)} wants to send ${plural(it.files.length, "file")} to ${agentName(it.to)}`;
   return it.text.split("\n").find((l) => l.trim())?.slice(0, 140) || it.name;
 }
 // In the lists: a question short enough to read is shown in full, so its title doesn't repeat it
@@ -67,11 +79,18 @@ function listTitle(it) {
 }
 function itemSummary(it) {
   if (it.kind === "questions") return it.questions.map((q) => q.header).join(", ");
+  if (it.kind === "review") return it.review.note.slice(0, 300) || [it.review.images.length ? plural(it.review.images.length, "image") : "",
+    it.review.files.length ? plural(it.review.files.length, "file") : ""].filter(Boolean).join(" and ");
   if (it.kind === "device") return `Check that it shows the code ${pairCode(it.code)}`;
   if (it.kind === "note") return `${it.agent ? agentName(it.agent) : "An agent"} suggests it for every agent in ${it.project_name}.`;
+  if (it.kind === "backlog") return it.check ? "Confirm it to mark it done, or open it again." : `${agentName(it.agent)} suggests it for its backlog.`;
+  if (it.kind === "schedule") return "Nothing is scheduled until you approve it. Times are this PC's local time.";
   if (it.kind === "network") return `Blocked ${it.count} time${it.count > 1 ? "s" : ""}${it.reason ? ` (${it.reason})` : ""}`;
   if (it.kind === "findings") return `${plural(it.files.length, "file")} answering “${it.name || it.question.slice(0, 80)}”. Untrusted text from the open web.`
     + (it.left_out ? ` ${leftOut(it.left_out)}` : "");
+  if (it.kind === "handoff" && it.done) return it.reply_to ? `Its answer to handoff ${it.reply_to}.` : it.why;
+  if (it.kind === "handoff") return it.reply_to ? `Its answer to handoff ${it.reply_to}. Text from an agent, so check what it says.` : it.why;
+  if (it.kind === "new_agent") return it.why;
   const ra = it.research_agent ? agentName(it.research_agent) : null;
   return `${agentName(it.agent)} wants to ask ${ra || "a research agent"} a web question${it.error ? `. The last try failed with ${it.error}` : ""}`;
 }
@@ -105,25 +124,32 @@ function renderInboxList(list) {
 // question is approved here only when it's short enough to read in full, and findings are
 // never forwarded from here (both buttons open the review page).
 function inboxCard(it) {
-  const [label, cls] = KIND[it.kind];
+  const [label, cls] = it.done ? DONE_TAG : KIND[it.kind];
   const btn = (text, fn, primary) => el("button", { class: "btn" + (primary ? " primary" : ""), onclick: (e) => { e.stopPropagation(); fn(); } }, text);
-  const open = () => it.kind === "questions" ? answerAsk(it) : review(it.key);
+  const open = () => it.kind === "questions" ? answerAsk(it) : it.kind === "review" ? openReview(it) : review(it.key);
   let acts;
   if (it.kind === "questions") acts = [btn("Answer", open, true)];
+  else if (it.kind === "review") acts = [btn("Review", open, true)];
   else if (it.kind === "network") acts = it.fixable === false ? [btn("Dismiss", () => dismissDenial(it))]
     : canAllow(it) ? [btn("Deny", () => dismissDenial(it)), btn(allowLabel(it), () => allowHost(it, siteFor(it), "agent"), true)]
     : [btn("Dismiss", () => dismissDenial(it))];
   else if (it.kind === "research") acts = [btn("Deny", () => dismissRequest(it)),
     it.research_agent && it.text.length <= SHORT_Q ? btn("Approve", () => approveRequest(it), true) : btn("Review", open, true)];
   else if (it.kind === "note") acts = isOwner() ? [btn("Deny", () => decideNote(it, false)), btn("Add note", () => decideNote(it, true), true)] : [btn("Review", open)];
+  else if (it.kind === "backlog") acts = !isOwner() ? [btn("Review", open)] : it.check ? [btn("Reopen", () => decideBacklog(it, false)), btn("Confirm", () => decideBacklog(it, true), true)]
+    : [btn("Dismiss", () => decideBacklog(it, false)), btn("Add", () => decideBacklog(it, true), true)];
+  else if (it.kind === "schedule") acts = isOwner() ? [btn("Dismiss", () => decideSchedule(it, false)), btn("Approve", () => decideSchedule(it, true), true)] : [btn("Review", open)];
   else if (it.kind === "device") acts = [btn("Deny", () => decideDevice(it, false)), btn("Review", open, true)];  // pair where the whole code shows
+  else if (it.kind === "handoff" && it.done) acts = [btn("Dismiss", () => decideHandoff(it, false)), btn("View", open)];
+  else if (it.kind === "handoff") acts = [btn("Dismiss", () => decideHandoff(it, false)), btn("Review", open, true)];  // sent from the review page
+  else if (it.kind === "new_agent") acts = isOwner() ? [btn("Dismiss", () => decideNewAgent(it, false)), btn("Review", open, true)] : [btn("Review", open)];  // created from the review page
   else acts = [btn("Dismiss", () => dismissFindings(it)), btn("Review", open, true)];  // forwarding is on the review page
   const card = el("div", { class: isPhone() ? "m-card" : "inbox-item", role: "button", tabindex: 0, onclick: open },
     el("div", { class: "row nowrap small" }, el("span", { class: "tag " + cls }, label), el("span", { class: "muted ellipsis grow" }, itemFrom(it)),
-      el("span", { class: "dim" }, ago(it.created))),
+      it.kind === "network" ? holdTag(it.agent, it) : "", el("span", { class: "dim" }, ago(it.created))),
     el("div", { class: "title" }, listTitle(it)),
     // a question you can approve from here is shown whole, like on the desktop
-    shownInFull(it) || it.kind === "note" ? el("div", { class: "q-full" }, it.text) : el("div", { class: "muted clamp2" }, itemSummary(it)),
+    shownInFull(it) || ["note", "backlog", "schedule"].includes(it.kind) ? el("div", { class: "q-full" }, it.text) : el("div", { class: "muted clamp2" }, itemSummary(it)),
     allowNote(it),
     it.kind === "research" && it.text.length > SHORT_Q ? el("div", { class: "warn" }, "This question is long, so approve it from the review page, where you can read all of it.") : "",
     it.kind === "research" && !it.research_agent ? el("div", { class: "warn" }, "No research agent is linked yet. Pick one on the review page.") : "",
@@ -145,9 +171,19 @@ const dismissDenial = (it) => act(() => api("POST", `/api/agents/${it.agent}/den
   it.fixable === false ? `Dismissed ${it.host}` : `Denied ${it.host}`);
 const decideNote = (it, add, text) => act(() => api("POST", `/api/projects/${it.project}/notes/${it.id}/${add ? "approve" : "dismiss"}`, text ? { text } : {}),
   add ? `Added to the ${it.project_name} notes` : "Note dismissed");
+// a suggested item is added or dismissed; one an agent says it did is confirmed (done) or opened again
+const decideBacklog = (it, yes, text) => act(() => api("POST", `/api/agents/${it.agent}/backlog/${it.id}/${it.check ? (yes ? "done" : "reopen") : (yes ? "approve" : "dismiss")}`, text ? { text } : {}),
+  it.check ? (yes ? "Marked done" : "Open again") : yes ? "Added to the backlog" : "Dismissed");
 // only the owner gets device items (the server leaves them out for a paired device, and refuses its approve)
 const decideDevice = (it, ok) => act(() => api("POST", `/api/devices/pending/${it.id}/${ok ? "approve" : "deny"}`, {}), ok ? `Paired ${it.name}` : "Pairing denied")
   .then((r) => { refreshPaired(); return r; });
+const decideSchedule = (it, yes, prompt) => act(() => api("POST", `/api/agents/${it.agent}/schedule-proposals/${it.id}/${yes ? "approve" : "dismiss"}`, prompt ? { prompt } : {}),
+  yes ? `Scheduled for ${agentName(it.agent)}` : "Follow-up dismissed");
+const decideHandoff = (it, yes, to) => act(() => api("POST", `/api/agents/${it.agent}/handoffs/${it.id}/${yes ? "approve" : "dismiss"}`, to ? { to } : {}),
+  yes ? `Sent to ${agentName(to || it.to)}` : it.done ? "Removed from the inbox" : it.reply_to ? "Reply dismissed" : "Handoff dismissed");
+// only the owner may create or dismiss it (a paired device only reads it)
+const decideNewAgent = (it, yes, body) => act(() => api("POST", `/api/agents/${it.agent}/new-agents/${it.id}/${yes ? "create" : "dismiss"}`, body || {}),
+  yes ? `Created ${body?.name || it.name}` : "New agent dismissed");
 const dismissFindings = (it) => act(() => api("POST", `/api/agents/${it.agent}/deliveries/${it.id}/dismiss`, {}), "Findings dismissed");
 async function allowHost(it, host, scope) {
   if (scope === "global" && !(await confirmModal(`Allow ${host} for all coding agents?`, "It's added to the global egress allowlist.", "Allow everywhere"))) return false;
@@ -177,7 +213,7 @@ VIEWS.review = {
       return;
     }
     P.key = UI.reviewKey; P.handled = false;
-    const [label, cls] = KIND[it.kind];
+    const [label, cls] = it.done ? DONE_TAG : KIND[it.kind];
     const parts = [back,
       el("div", { class: "row" }, el("span", { class: "tag " + cls }, label), el("span", { class: "muted" }, `from ${it.kind === "device" ? "a new device" : itemFrom(it)}, ${ago(it.created)}`)),
       el("h1", { class: "review-title" }, itemTitle(it)), el("div", { class: "muted pretty" }, itemSummary(it))];
@@ -185,7 +221,11 @@ VIEWS.review = {
     if (it.kind === "research") actions = reviewResearch(it, parts);
     else if (it.kind === "network") actions = reviewNetwork(it, parts);
     else if (it.kind === "note") actions = reviewNote(it, parts);
+    else if (it.kind === "backlog") actions = reviewBacklog(it, parts);
     else if (it.kind === "device") actions = reviewDevice(it, parts);
+    else if (it.kind === "schedule") actions = reviewSchedule(it, parts);
+    else if (it.kind === "handoff") actions = reviewHandoff(it, parts);
+    else if (it.kind === "new_agent") actions = reviewNewAgent(it, parts);
     else actions = reviewFindings(it, parts);
     const ctxAgent = it.kind === "findings" ? it.for_agent : it.agent;
     if (ctxAgent && agentById(ctxAgent)) parts.push(contextCard(ctxAgent));
@@ -198,7 +238,7 @@ function done(ok) { if (ok !== false) { VIEWS.review.p.handled = true; VIEWS.rev
 function reviewResearch(it, parts) {
   const ca = agentById(it.agent), researchers = (STATE.agents_list || []).filter((x) => x.profile === "research");
   const q = el("textarea", { class: "editor", rows: Math.min(14, Math.max(4, it.text.split("\n").length + 1)), spellcheck: true, value: it.text, "aria-label": "Question" });
-  const sel = el("select", { class: "select" }, researchers.length ? researchers.map((r) => el("option", { value: r.id }, r.name)) : el("option", { value: "" }, "(no research agents)"));
+  const sel = el("select", { class: "select" }, researchers.length ? researchers.map((r) => el("option", { value: r.id }, r.name)) : el("option", { value: "" }, "No research agents yet"));
   if (it.research_agent) sel.value = it.research_agent;
   parts.push(
     el("div", { class: "card flush" }, el("div", { class: "card-head" }, el("span", { class: "title grow" }, "Question that will leave the sandbox"),
@@ -206,7 +246,7 @@ function reviewResearch(it, parts) {
       el("div", { class: "card-body stack tight" }, q, el("div", { class: "muted" }, "This goes to an open-web agent. Remove anything that shouldn't leave the sandbox."))),
     el("div", { class: "kv-grid review-kv" }, el("span", { class: "muted" }, "Answered by"), sel,
       el("span", { class: "muted" }, "Answer delivered"), el("span", {}, `Read-only to /inbox/ on ${ca ? ca.name : "the agent"}. Findings come back here for review first, unless YOLO is on.`),
-      el("span", { class: "muted" }, "Request name"), el("code", {}, it.name || "(none)")));
+      el("span", { class: "muted" }, "Request name"), el("code", {}, it.name || "None")));
   const approve = el("button", { class: "btn accent", disabled: !researchers.length, onclick: async () => {
     approve.disabled = true;
     if (sel.value && sel.value !== ca?.research_agent) {
@@ -241,6 +281,28 @@ function reviewNote(it, parts) {
   return [el("button", { class: "btn", onclick: async () => done(await decideNote(it, false)) }, "Deny"),
     el("button", { class: "btn accent", onclick: async () => done(await decideNote(it, true, t.value.trim() !== it.text.trim() ? t.value : null)) }, "Add note")];
 }
+function reviewBacklog(it, parts) {
+  const t = el("textarea", { class: "editor", rows: 3, value: it.text, "aria-label": "Backlog item", maxlength: 500, readOnly: it.check });
+  parts.push(el("div", { class: "card flush" }, el("div", { class: "card-head" }, el("span", { class: "title grow" }, it.check ? "The item" : "The suggested item"),
+    it.check ? "" : el("span", { class: "muted" }, "edit it before adding")), el("div", { class: "card-body stack tight" }, t,
+    el("div", { class: "muted pretty" }, it.check ? "Check the agent's work in its chat before you confirm it."
+      : `Items wait in the backlog of ${agentName(it.agent)} until you send one to it. Text from an agent, so check what it says.`))));
+  if (!isOwner()) return [el("span", { class: "muted" }, "Decide it from your PC.")];
+  if (it.check) return [el("button", { class: "btn", onclick: async () => done(await decideBacklog(it, false)) }, "Reopen"),
+    el("button", { class: "btn accent", onclick: async () => done(await decideBacklog(it, true)) }, "Confirm")];
+  return [el("button", { class: "btn", onclick: async () => done(await decideBacklog(it, false)) }, "Dismiss"),
+    el("button", { class: "btn accent", onclick: async () => done(await decideBacklog(it, true, t.value.trim() !== it.text.trim() ? t.value : null)) }, "Add to backlog")];
+}
+function reviewSchedule(it, parts) {
+  const t = el("textarea", { class: "editor", rows: Math.min(12, Math.max(3, it.text.split("\n").length + 1)), value: it.text, "aria-label": "Message", maxlength: 4000 });
+  parts.push(el("div", { class: "card flush" }, el("div", { class: "card-head" }, el("span", { class: "title grow" }, "The message it will get"),
+    el("span", { class: "muted" }, "edit it before approving")), el("div", { class: "card-body stack tight" }, t,
+    el("div", { class: "muted pretty" }, `Approved, it goes to ${agentName(it.agent)} ${it.when_text} as a normal message, after any turn that's running. `
+      + "It's listed in Settings, under Schedules. Text from an agent, so check what it says."))));
+  if (!isOwner()) return [el("span", { class: "muted" }, "Decide it from your PC.")];
+  return [el("button", { class: "btn", onclick: async () => done(await decideSchedule(it, false)) }, "Dismiss"),
+    el("button", { class: "btn accent", onclick: async () => done(await decideSchedule(it, true, t.value.trim() !== it.text.trim() ? t.value : null)) }, "Approve")];
+}
 const ROUTE_CODES = new Set(["route", "route_down"]);  // the route failed, not the allowlist
 function reviewNetwork(it, parts) {
   if (it.fixable === false) {
@@ -249,7 +311,7 @@ function reviewNetwork(it, parts) {
       el("div", { class: "pretty" }, ROUTE_CODES.has(it.code)
         ? "The agent's route couldn't reach it, so nothing went out. With Tor, the next try goes through another exit and usually works. If it keeps failing, check the route in Settings → Network."
         : "Allowing the host wouldn't help. The address is on your own network or in Never reach, or the open web doesn't reach that port."),
-      el("pre", { class: "block" }, (it.lines || []).join("\n") || "(none)")),
+      el("pre", { class: "block" }, (it.lines || []).join("\n") || "None")),
       el("div", { class: "muted pretty" }, "The agent's Logs tab shows what it was doing at the time."));
     return [el("button", { class: "btn", onclick: async () => done(await dismissDenial(it)) }, "Dismiss")];
   }
@@ -263,19 +325,20 @@ function reviewNetwork(it, parts) {
   parts.push(
     el("div", { class: "card stack" },
       el("div", { class: "field" }, el("span", { class: "label" }, "Site (edit to a wildcard like *.example.com)"), host),
-      el("div", { class: "row" }, el("span", { class: "muted" }, `Port ${it.port}, ${it.count} attempt${it.count > 1 ? "s" : ""}, last at ${fmtTime(it.created)}`)),
+      el("div", { class: "row" }, el("span", { class: "muted" }, `Port ${it.port}, ${it.count} attempt${it.count > 1 ? "s" : ""}, last at ${fmtTime(it.created)}`),
+        holdTag(it.agent, it)),
       portNote,
       isOwner() ? el("div", { class: "field" }, el("span", { class: "label" }, "Allow for"),
         seg([["agent", `Only ${agentName(it.agent)}`], ["global", "All agents (allowlist)"]], scope, (v) => { scope = v; }))
         : el("div", { class: "muted" }, `Allow is for ${agentName(it.agent)} only (all agents is on your PC).`)),
-    el("div", { class: "field" }, el("span", { class: "label" }, "Denied requests (egress proxy log)"), el("pre", { class: "block" }, (it.lines || []).join("\n") || "(none)")),
+    el("div", { class: "field" }, el("span", { class: "label" }, "Denied requests (egress proxy log)"), el("pre", { class: "block" }, (it.lines || []).join("\n") || "None")),
     el("div", { class: "muted pretty" }, "The agent's Logs tab shows what it was doing at the time."));
   return [el("button", { class: "btn", onclick: async () => done(await dismissDenial(it)) }, "Deny"),
     allow];
 }
 function reviewFindings(it, parts) {
   const coders = (STATE.agents_list || []).filter((x) => x.profile !== "research");
-  const to = el("select", { class: "select" }, coders.length ? coders.map((c) => el("option", { value: c.id }, c.name)) : el("option", { value: "" }, "(no coding agents)"));
+  const to = el("select", { class: "select" }, coders.length ? coders.map((c) => el("option", { value: c.id }, c.name)) : el("option", { value: "" }, "No coding agents yet"));
   if (it.for_agent) to.value = it.for_agent;
   let notify = true;
   const body = el("div", {}, el("div", { class: "card-body muted" }, "loading…"));
@@ -292,6 +355,71 @@ function reviewFindings(it, parts) {
     el("button", { class: "btn accent", disabled: !coders.length, onclick: async () => {
       done(await act(() => api("POST", `/api/agents/${it.agent}/deliveries/${it.id}/forward`, { to: to.value, notify }), `Forwarded to ${agentName(to.value)}`));
     } }, "Forward")];
+}
+// The files go read-only to the receiver's /inbox/, with a message saying who sent them and why
+function reviewHandoff(it, parts) {
+  const coders = (STATE.agents_list || []).filter((x) => x.profile !== "research" && x.id !== it.agent);
+  const to = el("select", { class: "select", "aria-label": "Send to" }, coders.length ? coders.map((c) => el("option", { value: c.id }, c.name)) : el("option", { value: "" }, "No other coding agents"));
+  if (coders.some((c) => c.id === it.to)) to.value = it.to;
+  const body = el("div", {}, el("div", { class: "card-body muted" }, "Loading..."));
+  api("GET", `/api/agents/${it.agent}/handoffs/${it.id}`).then((r) => {
+    body.replaceChildren(...r.files.map((f) => el("div", {}, el("div", { class: "card-head mono" }, f.path), fileBody(f))));
+  }).catch((e) => body.replaceChildren(el("div", { class: "card-body err" }, e.message)));
+  const box = it.reply_to || it.id;
+  if (it.done) parts.splice(3, 1, el("div", { class: "muted pretty" }, `Sent ${ago(it.sent || it.created)} without your review, because ${projectName(it.project) || "the project"} lets its agents hand work to each other.`));
+  else if (!it.reply_to) parts.splice(3, 1, el("div", { class: "muted pretty" }, "Nothing is sent until you approve it, and you can send it to another agent."));
+  parts.push(
+    it.reply_to ? "" : el("div", { class: "card stack tight" }, el("span", { class: "muted" }, "Why"), el("div", { class: "q-full" }, it.why),
+      it.message ? el("span", { class: "muted" }, "Message") : "", it.message ? el("div", { class: "q-full" }, it.message) : ""),
+    el("div", { class: "kv-grid review-kv" },
+      el("span", { class: "muted" }, "From"), el("span", {}, agentName(it.agent)),
+      el("span", { class: "muted" }, "To"), it.reply_to || it.done ? el("span", {}, agentName(it.to)) : to,
+      el("span", { class: "muted" }, "Files"), el("span", {}, it.files.map((f) => `${f.path} (${fmtBytes(f.size)})`).join(", ")),
+      el("span", { class: "muted" }, "Delivered"), el("span", {}, `Read-only to /inbox/${box}/, with a message that says who sent it and why.`),
+      ...(it.reply_to ? [] : [el("span", { class: "muted" }, "Reply"),
+        el("span", {}, !it.reply ? "Not asked for" : it.done ? "Asked for" : "Asked for. It comes back here for you to review first.")])),
+    el("div", { class: "card flush" }, el("div", { class: "card-head" }, el("span", { class: "grow" }, it.done ? "Text from an agent." : "Text from an agent, so check what it says before you send it.")), body));
+  if (it.done) return [el("button", { class: "btn", onclick: async () => done(await decideHandoff(it, false)) }, "Dismiss")];
+  const approve = el("button", { class: "btn accent", disabled: !it.reply_to && !coders.length, onclick: async () => {
+    approve.disabled = true;
+    const ok = await decideHandoff(it, true, it.reply_to ? null : to.value);
+    if (ok === false) approve.disabled = false;
+    done(ok);
+  } }, isPhone() ? "Approve and send" : "Approve");
+  return [el("button", { class: "btn", onclick: async () => done(await decideHandoff(it, false)) }, "Dismiss"), approve];
+}
+// Every field as the agent asked, for you to change before Create. It's persistent, with the project's defaults.
+function reviewNewAgent(it, parts) {
+  const owner = isOwner(), field = (label, node) => el("label", { class: "field" }, el("span", { class: "label" }, label), node);
+  const input = (value, max, label) => el("input", { class: "input", value: value || "", maxlength: max, disabled: !owner, "aria-label": label });
+  const name = input(it.name, 48, "Name"), role = input(it.role, 40, "Role"), note = input(it.role_note, 200, "What it does");
+  const repo = el("select", { class: "select", disabled: !owner, "aria-label": "Repository" }, el("option", { value: "" }, "No repository (scratch folder)"),
+    ...(STATE.repos || []).map((r) => el("option", { value: r }, r)));
+  repo.value = (STATE.repos || []).includes(it.repo) ? it.repo : "";
+  const project = el("select", { class: "select", disabled: !owner, "aria-label": "Project" }, el("option", { value: "" }, "No project"),
+    ...(STATE.projects || []).map((p) => el("option", { value: p.id }, p.name)));
+  project.value = projectById(it.for_project) ? it.for_project : "";
+  const instr = el("textarea", { class: "editor prose", rows: Math.min(14, Math.max(4, (it.instructions || "").split("\n").length + 1)), value: it.instructions || "",
+    disabled: !owner, spellcheck: true, "aria-label": "Instructions" });
+  parts.splice(3, 1, el("div", { class: "muted pretty" }, "Nothing is made until you create it, and you can change any of it first."));
+  parts.push(
+    el("div", { class: "card stack tight" }, el("span", { class: "muted" }, "Why"), el("div", { class: "q-full" }, it.why)),
+    el("div", { class: "card stack" },
+      el("div", { class: "row nowrap opt-pair" }, el("div", { class: "grow" }, field("Name", name)), el("div", { class: "grow" }, field("Role", role))),
+      field("What it does", note),
+      el("div", { class: "row nowrap opt-pair" }, el("div", { class: "grow" }, field("Repository", repo)), el("div", { class: "grow" }, field("Project", project))),
+      field("Instructions (its own CLAUDE.md)", instr),
+      el("div", { class: "muted small pretty" }, "It's a persistent coding agent with the project's defaults for its image, model and MCP servers, and it starts right away. "
+        + "Text from an agent, so check what it says.")));
+  if (!owner) return [el("span", { class: "muted" }, "Decide it from your PC.")];
+  const create = el("button", { class: "btn accent", onclick: async () => {
+    create.disabled = true;
+    const ok = await decideNewAgent(it, true, { name: name.value.trim(), role: role.value.trim(), role_note: note.value.trim(), repo: repo.value || null,
+      project: project.value || null, instructions: instr.value });
+    if (ok === false) create.disabled = false;
+    done(ok);
+  } }, "Create");
+  return [el("button", { class: "btn", onclick: async () => done(await decideNewAgent(it, false)) }, "Dismiss"), create];
 }
 function contextCard(aid) {
   const a = agentById(aid), box = el("div", { class: "stack tight context-body" }, el("span", { class: "muted" }, "loading…"));

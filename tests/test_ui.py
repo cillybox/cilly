@@ -11,7 +11,7 @@ import unittest
 PHONE_MQ = "(max-width: 767px), (max-height: 500px) and (pointer: coarse)"  # keep in step with static/style.css and PHONE_QUERY in app.js
 
 STATIC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cilly", "static")
-FILES = ["app.js", "agent.js", "ask.js", "inbox.js", "viewer.js", "projects.js", "mobile.js", "setup.js", "voice.js", "pages.js"]
+FILES = ["app.js", "agent.js", "ask.js", "inbox.js", "viewer.js", "projects.js", "mobile.js", "setup.js", "voice.js", "pages.js", "schedules.js"]
 
 FAKE_DOM = r"""
 class Node { constructor(tag, text) { this.tag = tag; this.text = text || ""; this.kids = []; this.attrs = {}; this.className = "";
@@ -24,6 +24,7 @@ class Node { constructor(tag, text) { this.tag = tag; this.text = text || ""; th
   contains(n) { return n === this || this.kids.some((k) => k instanceof Node && k.contains(n)); }
   get isConnected() { return true; }
   get children() { return this.kids.filter((k) => k instanceof Node && k.tag !== "#text"); } get firstElementChild() { return this.children[0] || null; }
+  get firstChild() { return this.kids[0] ?? null; }
   get dataset() { return Object.fromEntries(Object.entries(this.attrs).filter(([k]) => k.startsWith("data-")).map(([k, v]) => [k.slice(5), v])); } matches() { return false; }
   addEventListener(t, f) { (this.ls[t] ||= []).push(f); }
   fire(t, ev) { const e = Object.assign({ target: this, preventDefault() { e.prevented = true; }, stopPropagation() { e.stopped = true; } }, ev); for (const f of this.ls[t] || []) f(e); return e; }
@@ -80,18 +81,25 @@ class UiTests(unittest.TestCase):
         """)
         self.assertEqual(got, [1, True, False, True, True])  # only the owner's call asks for settings
 
-    def test_a_phone_header_leads_where_the_desktop_pill_does(self):
+    def test_a_phone_header_stacks_the_two_lines(self):
         got = self.run_js(r"""
-          const a = { id: "a1", name: "x", state: "ready", running: true, repo: "me/app", branch: "agent/1", pr: "https://github.com/me/app/pull/7",
-            context: { used: 95000, window: 100000 } };
+          const a = { id: "a1", name: "x", state: "ready", running: true, repo: "me/app", branch: "agent/1", pr: "https://github.com/me/app/pull/7", pr_ci: "passed",
+            context: { used: 95000, window: 100000 }, status: { key: "waiting" }, tasks: [], mode: "persistent" };
           STATE = { role: "owner", agents_list: [a] };
-          INBOX.items = [];
-          const [branch, pr, ctx] = phoneMeta(a, () => a, /\/pull\/(\d+)$/.exec(a.pr), "agent/1");
-          const calm = phoneMeta({ ...a, context: { used: 1, window: 100 }, pr: "" }, () => a, null, "");
-          console.log(JSON.stringify([branch.textContent, pr.textContent, ctx.className.includes("err"), ctx.textContent, calm.filter(Boolean).length,
-            phoneState(a, () => a).tag, find(phoneState(a, () => a), "m-state") !== undefined]));
+          INBOX.items = [{ kind: "questions", key: "q1", agent: "a1", questions: [{ question: "Which one?", header: "Pick" }] }];
+          window.matchMedia = () => ({ matches: true });
+          const popped = [];
+          openPop = (anchor, node) => popped.push(node.className);
+          AV = { id: "a1", head: new Node("div"), sub: new Node("div") };
+          renderHead(a);
+          const st = find(AV.head, "st-btn");
+          st.fire("click");
+          console.log(JSON.stringify([AV.head.kids.map((k) => k.className), AV.sub.kids.map((k) => [k.className, k.textContent]),
+            find(st, "short-words").textContent, popped]));
         """)
-        self.assertEqual(got, ["agent/1", "PR #7", True, "Context 95%", 0, "button", True])
+        self.assertEqual(got, [["icon-btn m-back", "name ellipsis", "st-btn", "grow", "sb-chip", "icon-btn"],
+                               [["br-chip", "agent/1"], ["meta-btn ctx-meter full", "95%"], ["pr-chip", "PR #7"]],  # the branch only, and no words for the checks
+                               "Needs you", ["menu status-pop"]])
 
     def test_a_phone_ask_strip_has_deny_and_approve_like_the_desktop(self):
         got = self.run_js("""
@@ -267,6 +275,143 @@ class UiTests(unittest.TestCase):
             ["Stopped: the time limit ended it", ["hi", "Stopped: the time limit ended it · Oct 14 05:12"]],
             ["hi", "Not sent: the time limit stopped the VM · Oct 14 05:12"]])
 
+    TASKS_PRELUDE = r"""
+      const all = (n) => [n, ...(n.kids || []).flatMap((k) => (k instanceof Node ? all(k) : []))];
+      const has = (n, cls) => (n.className || "").split(" ").includes(cls);
+      const text = (n, cls) => find(n, cls)?.textContent ?? null;
+      const cards = (n) => all(n).filter((x) => has(x, "tc"));
+      STATE = { role: "owner", agents_list: [{ id: "a2", name: "web-fixer" }] };
+      const t = (over) => Object.assign({ id: "t1", state: "done", created: "2026-12-16T07:48:00Z", instructions: "Do it." }, over);
+    """
+
+    def test_task_cards_show_a_title_and_a_tag_for_each_kind(self):
+        got = self.run_js(self.TASKS_PRELUDE + r"""
+          const a = { id: "a1", tasks: [], queue: [] };
+          const bl = "Backlog item c87c176f: Show the word count in the status bar. Keep it small.\n\nWhen it's done, write c87c176f as one line to ~/outbox/backlog-done.md.";
+          const kinds = [t({ instructions: "Check the sync API. Then the client types.\nAnd more." }), t({ instructions: "x".repeat(130) }),
+            t({ instructions: bl, backlog: "c87c176f" }), t({ instructions: bl }), t({ schedule: "Daily digest" }), t({ from_agent: "a2" }),
+            t({ state: "delivered", into: "t0" })];
+          console.log(JSON.stringify(kinds.map((k) => { const c = taskRow(a, k); return [text(c, "task-title"), all(c).filter((x) => has(x, "task-tag")).map((x) => x.textContent),
+            all(c).some((x) => x.textContent === "Show more")]; })));
+        """)
+        self.assertEqual(got, [
+            ["Check the sync API.", [], True],
+            ["x" * 119 + "…", [], True],
+            ["Show the word count in the status bar.", ["Backlog"], True],
+            ["Backlog item c87c176f: Show the word count in the status bar.", [], True],  # an older record: as it was sent
+            ["Do it.", ["Scheduled: Daily digest"], False],
+            ["Do it.", ["From web-fixer"], False],
+            ["Do it.", ["Sent into a task"], False]])
+
+    def test_a_backlog_card_opens_to_the_items_text_only(self):
+        got = self.run_js(self.TASKS_PRELUDE + r"""
+          const k = t({ instructions: "Backlog item b1: Count words.\nIn the editor.\n\nWhen it's done, write b1 as one line to ~/outbox/backlog-done.md.", backlog: "b1" });
+          const a = { id: "a1", tasks: [k], queue: [] };
+          AV = { pane: new Node("div") }; SIGS = {};
+          renderTasks(a);
+          find(AV.pane, "task-title").fire("click");
+          await new Promise((r) => setTimeout(r));
+          console.log(JSON.stringify(text(AV.pane, "task-text")));
+        """)
+        self.assertEqual(got, "Count words.\nIn the editor.")
+
+    def test_task_cards_status_chips(self):
+        got = self.run_js(self.TASKS_PRELUDE + r"""
+          const a = { id: "a1", tasks: [], queue: [] };
+          const chip = (over) => { const c = find(taskRow(a, t(over)), "task-chip"); return [c.textContent, c.className, all(c).some((x) => /\bst-running\b/.test(x.attrs.class || ""))]; };
+          console.log(JSON.stringify([chip({}), chip({ state: "failed", error: "pnpm test failed" }), chip({ agent_rc: 2 }),
+            chip({ state: "interrupted", agent_rc: -9 }), chip({ state: "interrupted", timed_out: true }), chip({ state: "interrupted", by_you: true }),
+            chip({ state: "running" }), chip({ state: "queued" }), chip({ state: "delivered", into: "t0" }), chip({ state: "delivered", into: "t0", lost: "refused" }),
+            chip({ state: "cancelled" })]));
+        """)
+        self.assertEqual(got, [["Done", "tag task-chip ok", False], ["Failed", "tag task-chip err", False], ["Failed", "tag task-chip err", False],
+                               ["Stopped", "tag task-chip warn", False], ["Stopped", "tag task-chip warn", False], ["Stopped", "tag task-chip ", False],
+                               ["Running", "tag task-chip accent", True], ["Queued", "tag task-chip ", False], ["Delivered", "tag task-chip ok", False],
+                               ["Delivered", "tag task-chip warn", False], ["Cancelled", "tag task-chip ", False]])
+
+    def test_task_cards_meta_line(self):
+        got = self.run_js(self.TASKS_PRELUDE + r"""
+          CHAT.a1 = { events: [{ k: "diff", task: "t1", add: 31, del: 4 }, { k: "diff", task: "t1", add: 1, del: 0 }, { k: "diff", task: "t9", add: 5, del: 5 },
+            { k: "done", task: "t2", ms: 125000 }] };
+          const a = { id: "a1", tasks: [], queue: [], pr: "https://github.com/me/app/pull/7", pr_ci: "passed" };
+          const nums = chatNumbers(a);
+          const meta = (over) => { const m = find(taskRow(a, t(over), false, nums), "tc-meta");
+            return m.kids.filter((k) => k instanceof Node && k.textContent).map((k) => k.textContent); };
+          const pr = (url) => { const p = find(taskRow(a, t({ pr: url }), false, nums), "pr-chip"); return [p.textContent, !!find(p, "st-dot"), p.attrs.href]; };
+          console.log(JSON.stringify([
+            meta({ started: "2026-12-16T07:48:00Z", finished: "2026-12-16T07:59:30Z", tokens: { in: 100000, out: 3000 }, attachments: ["a.png", "b.txt"] }),
+            meta({ id: "t2" }), meta({ started: "2026-12-16T06:00:00Z", finished: "2026-12-16T07:05:00Z" }), meta({ id: "t3" }),
+            pr("https://github.com/me/app/pull/7"), pr("https://github.com/me/app/pull/3"), find(taskRow(a, t({}), false, nums), "dstat").attrs.title]));
+        """)
+        self.assertEqual(got, [["07:48", "11 min", "103k tokens", "+32-4", "2 attached files", "Run again", "···"],
+                               ["07:48", "2 min", "Run again", "···"],  # an older record: the time from its done event
+                               ["07:48", "1 h 5 min", "+32-4", "Run again", "···"],
+                               ["07:48", "Run again", "···"],
+                               ["PR #7checks passed", True, "https://github.com/me/app/pull/7"],
+                               ["PR #3", False, "https://github.com/me/app/pull/3"],  # not the agent's PR: its checks aren't known
+                               "32 lines added, 4 removed"])
+
+    def test_task_filters_count_and_narrow_the_list(self):
+        got = self.run_js(self.TASKS_PRELUDE + r"""
+          const a = { id: "a1", repo: "me/app", branch: "feat/x", queue: [], tasks: [t({ id: "d1" }), t({ id: "f1", state: "failed", error: "boom" }),
+            t({ id: "k1", state: "interrupted", agent_rc: -9 }), t({ id: "s1", schedule: "Digest" }), t({ id: "y1", state: "interrupted", by_you: true })] };
+          STATE.agents_list.push(a);
+          AV = { pane: new Node("div") }; SIGS = {}; TASK_FILTER = "all";
+          renderTasks(a);
+          const chips = () => find(AV.pane, "task-filters").kids.filter((k) => has(k, "chip")).map((k) => [k.textContent, has(k, "on")]);
+          const out = [chips(), cards(AV.pane).length, text(AV.pane, "tip-box"), all(AV.pane).some((x) => has(x, "task-day"))];
+          find(AV.pane, "task-filters").kids[1].fire("click");
+          out.push(chips()[1], cards(AV.pane).map((c) => text(c, "task-title")));
+          find(AV.pane, "task-filters").kids[3].fire("click");
+          out.push(text(AV.pane, "dashed-empty"));
+          console.log(JSON.stringify(out));
+        """)
+        self.assertEqual(got, [[["All5", True], ["Failed2", False], ["Scheduled1", False], ["Delivered0", False]], 5,
+                               "Times are in UTC. Tasks run on feat/x unless the task says otherwise.", True,
+                               ["Failed2", True], ["Do it.", "Do it."], "No delivered tasks."])
+
+    def test_task_menu_actions(self):
+        got = self.run_js(self.TASKS_PRELUDE + r"""
+          globalThis.CSS = { escape: (s) => s };
+          const tabs = [], seen = [], calls = [];
+          switchTab = (tab) => tabs.push(tab);
+          api = async (m, u, b) => { calls.push([m, u]); return {}; };
+          loadState = async () => {}; pollAgent = () => {}; toast = () => {}; confirmModal = async () => true;
+          const a = { id: "a1", state: "ready", queue: ["q1", "q2"], tasks: [t({ id: "d1" }), t({ id: "f1", state: "failed", error: "boom" }), t({ id: "r1", state: "running" }),
+            t({ id: "q1", state: "queued" }), t({ id: "q2", state: "queued" }), t({ id: "v1", state: "delivered", into: "d1" })] };
+          AV = { chat: { querySelector: (sel) => ({ scrollIntoView: () => seen.push(sel) }) } };
+          const items = (id, first) => { const m = taskMenu(a, a.tasks.find((x) => x.id === id), first);
+            return m.kids.map((k) => k.textContent + (k.disabled ? " (off)" : "")); };
+          const out = ["d1", "f1", "r1"].map((id) => items(id)).concat([items("q1", true), items("q2", false), items("v1")]);
+          const click = (id, label) => taskMenu(a, a.tasks.find((x) => x.id === id), false).kids.find((k) => k.textContent === label).fire("click");
+          click("f1", "Show log"); click("v1", "Open in chat"); click("d1", "Open in chat"); click("q2", "Remove from queue"); click("q2", "Move up");
+          await new Promise((r) => setTimeout(r));
+          out.push(tabs, seen, calls);
+          console.log(JSON.stringify(out));
+        """)
+        self.assertEqual(got, [["Run again", "Open in chat"], ["Run again", "Open in chat", "Show log"], ["Open in chat"],
+                               ["Send now", "Move up (off)", "Remove from queue"], ["Send now", "Move up", "Remove from queue"], ["Run again", "Open in chat"],
+                               ["logs", "chat", "chat"], ['[data-ck="td1"]', '[data-ck="td1"]'],  # a delivered message sits in the task it went into
+                               [["POST", "/api/agents/a1/tasks/q2/cancel"], ["POST", "/api/agents/a1/tasks/q2/move-up"]]])
+
+    def test_a_failed_task_shows_its_reason_and_show_log(self):
+        got = self.run_js(self.TASKS_PRELUDE + r"""
+          const tabs = [];
+          switchTab = (tab) => tabs.push(tab);
+          const a = { id: "a1", tasks: [], queue: [] };
+          const f = t({ state: "failed", error: "pnpm test failed: 3 tests in export.test.ts" });
+          const desk = taskRow(a, f), done = taskRow(a, t({}));
+          const btn = (c, label) => all(c).find((x) => x.tag === "button" && x.textContent === label);
+          btn(desk, "Show log").fire("click");
+          window.matchMedia = () => ({ matches: true });
+          const phone = taskRow(a, f);
+          console.log(JSON.stringify([find(desk, "tc-why").className, text(desk, "tc-why"), !!btn(desk, "Run again"), !!btn(done, "Show log"), tabs,
+            !!btn(phone, "Show log"), !!btn(phone, "Run again"), !!find(find(phone, "tc-top"), "task-more")]));
+        """)
+        self.assertEqual(got, ["small pretty tc-why err clamp2", "pnpm test failed: 3 tests in export.test.ts", True, False, ["logs"],
+                               False, False, True])  # a phone has them in the ··· sheet, next to the title
+
+
     def test_task_status_words_and_groups(self):
         got = self.run_js("""
           const s = (t) => taskStatus(Object.assign({ state: "done" }, t));
@@ -372,6 +517,53 @@ class UiTests(unittest.TestCase):
         self.assertEqual(got[4][2:4], [30, True])  # a phone may change it too
         self.assertEqual(got[5][2:4] + got[5][5:], ["", False, "The saved value is out of range, so the default applies."])
 
+    def test_the_check_in_row(self):
+        got = self.run_js("""
+          const calls = [];
+          globalThis.api = async (m, u, b) => { calls.push([m, u, b]); return {}; };
+          toast = () => {}; loadState = async () => {};
+          let a = { id: "a1" };
+          agentById = () => a;
+          STATE = { role: "device", agents_list: [a] }; AV = { id: "a1" };
+          const look = (r) => { const c = AV.checkin; return [r.kids[0].kids[0].textContent, c.mins.value, c.ktok.value, c.mins.attrs.placeholder, c.save.hidden]; };
+          const out = [look(checkinRow(a))];
+          a = { id: "a1", checkin_minutes: 30, checkin_ktokens: 200 };
+          out.push(look(checkinRow(a)));  // saved elsewhere: the fields follow
+          AV.checkin.mins.value = "45"; AV.checkin.mins.fire("input");
+          out.push(look(checkinRow(a)));  // changed: kept through a redraw, and Save shows
+          AV.checkin.ktok.value = "0"; AV.checkin.ktok.fire("input");
+          AV.checkin.save.fire("click");
+          await new Promise((r) => setTimeout(r));
+          a = { id: "a1", checkin_minutes: 45, checkin_ktokens: null, limits_ignored: [] };
+          out.push(look(checkinRow(a)));
+          const ignored = checkinRow({ id: "a1", limits_ignored: ["checkin_minutes"] }).textContent.includes("out of range, so it's off");
+          console.log(JSON.stringify([out, calls, ignored]));
+        """)
+        rows, calls, ignored = got
+        self.assertEqual(rows[0], ["Check in after", "", "", "Off", True])
+        self.assertEqual(rows[1], ["Check in after", "30", "200", "Off", True])
+        self.assertEqual(rows[2][1:3] + rows[2][4:], ["45", "200", False])
+        self.assertEqual(calls, [["POST", "/api/agents/a1/limits", {"checkin_minutes": 45, "checkin_ktokens": 0}]])  # a phone may too
+        self.assertEqual(rows[3][1:3] + rows[3][4:], ["45", "", True])
+        self.assertTrue(ignored)
+
+    def test_tokens_so_far_and_check_ins_in_the_working_line_and_tasks(self):
+        got = self.run_js("""
+          STATE = { role: "owner", agents_list: [] };
+          const started = new Date(Date.now() - (32 * 60 + 5) * 1000).toISOString();
+          const t = { id: "t1", state: "running", created: started, started, instructions: "Build it.", tokens: { in: 150000, out: 30000 }, checkins: 2 };
+          const a = { id: "a1", tasks: [t], queue: [] };
+          const older = { ...t, tokens: undefined, checkins: undefined };  // an older runner: no tokens
+          console.log(JSON.stringify([workingText(t, []), workingText(older, []), taskRow(a, t).textContent, taskRow(a, { ...t, checkins: 1 }).textContent,
+            taskRow(a, older).textContent]));
+        """)
+        self.assertEqual(got[0], "Working for 32 min 5 s · 180k tokens")
+        self.assertEqual(got[1], "Working for 32 min 5 s")
+        self.assertIn("180k tokens2 check-ins", got[2])
+        self.assertIn("1 check-in", got[3])
+        self.assertNotIn("tokens", got[4])
+        self.assertNotIn("check-in", got[4])
+
     def test_the_background_work_limit_row(self):
         got = self.run_js("""
           const row = (a) => { STATE = { role: "owner", vm_defaults: { task_timeout_minutes: 120 } }; AV = { id: "a1", lim: { aid: "a1" } };
@@ -418,35 +610,181 @@ class UiTests(unittest.TestCase):
                                ["st-icon st-stopping", "12", "circle dashed"], ["st-icon st-stopped", "12", "rect"],
                                ["st-icon st-failed", "12", "circle path"]])
 
-    def test_the_header_pill_says_what_it_waits_on_and_where_it_leads(self):
+    def test_the_header_status_says_what_it_waits_on_and_lists_it(self):
         got = self.run_js("""
           const ag = (key, extra) => Object.assign({ id: "a1", name: "coder", status: { key } }, extra);
           const did = [];
           review = (k) => did.push("review " + k); answerAsk = (it) => did.push("answer " + it.key);
           switchTab = (t) => did.push("tab " + t); openInbox = () => did.push("inbox");
-          const item = (kind, key, agent) => ({ kind, key, agent: agent || "a1" });
-          const pill = (a) => { const p = statePill(a, () => a); pillAction(a)[1](); return [p.className, p.attrs.title, p.textContent]; };
+          let pop = null;
+          openPop = (anchor, node) => { pop = node; };
+          const item = (kind, key, agent) => ({ kind, key, agent: agent || "a1", text: "How do tables render?", questions: [{ question: "Which port?", header: "Port" }] });
+          const status = (a) => { const b = statusButton(a, () => a); return [find(b, "st-dot").className, b.attrs.title, b.textContent]; };
+          const list = (a) => { statusButton(a, () => a).fire("click");
+            const rows = pop.kids.filter((k) => k.className === "menu-item");
+            const out = [pop.kids[0].textContent, rows.map((r) => r.textContent)];
+            rows.forEach((r) => r.fire("click"));
+            return out; };
           const out = [];
-          INBOX.items = [item("research", "r1"), item("network", "n1", "other")]; out.push(pill(ag("waiting")));
+          INBOX.items = [item("research", "r1"), item("network", "n1", "other")]; out.push(status(ag("waiting")), list(ag("waiting")));
           INBOX.items = [item("research", "r1"), item("research", "r2")]; out.push(waitingOn(ag("waiting"))[1]);
           INBOX.items = [item("network", "n1"), item("research", "r2"), item("findings", "f1")]; out.push(waitingOn(ag("waiting"))[1]);
           INBOX.items = [item("findings", "f1"), item("findings", "f2")]; out.push(waitingOn(ag("waiting"))[1]);
-          INBOX.items = [item("questions", "q1")]; out.push(pill(ag("waiting")));
-          INBOX.items = []; out.push(pill(ag("waiting")));  // the inbox hasn't caught up yet
-          out.push(pill(ag("failed")), pill(ag("running", { status: { key: "running", queued: 3 } })));
-          const pr = prLink("https://github.com/me/app/pull/7", "7");
-          out.push([pr.textContent, pr.kids[0].className], prLink("https://evil.example/pull/7", "7").textContent);
+          INBOX.items = [item("questions", "q1"), item("backlog", "b1")]; out.push(status(ag("waiting")), list(ag("waiting")));
+          INBOX.items = []; out.push(status(ag("waiting")), list(ag("waiting")));  // the inbox hasn't caught up yet
+          out.push(list(ag("failed")), status(ag("running", { status: { key: "running", queued: 3 } })));
+          out.push(...["idle", "starting", "stopped", "failed"].map((k) => find(statusButton(ag(k), () => null), "st-dot").className));
           console.log(JSON.stringify([out, did]));
         """)
         self.assertEqual(got, [[
-            ["pill state-pill st-waiting", "Waiting for you: a research request. Open it", "Waiting for you: a research requestNeeds you"],
+            ["st-dot warn", "Waiting for you: a research request", "Waiting for youNeeds you1"],
+            ["Waiting for you", ["A research requestHow do tables render?", "Open Tasks"]],
             "2 requests", "a blocked site and 2 more", "findings to review",
-            ["pill state-pill st-waiting", "Waiting for you: a question. Open it", "Waiting for you: a questionNeeds you"],
-            ["pill state-pill st-waiting", "Waiting for you. Open it", "Waiting for youNeeds you"],
-            ["pill state-pill st-failed", "Failed. Open the logs", "FailedFailed"],
-            ["pill state-pill st-running", "Running and 3 queued. Open Tasks", "Running and 3 queuedRunning +3"],
-            ["Open PR #7", "full-words"], "PR #7"],
-            ["review r1", "answer q1", "inbox", "tab logs", "tab tasks"]])
+            ["st-dot warn", "Waiting for you: a question and 1 more", "Waiting for youNeeds you2"],
+            ["Waiting for you", ["A questionWhich port?", "A backlog itemAdd to its backlog?", "Open Tasks"]],
+            ["st-dot warn", "Waiting for you", "Waiting for youNeeds you"], ["Waiting for you", ["Open the inbox"]],
+            ["Failed", ["Open the logs"]],
+            ["st-dot ok", "Running and 3 queued", "Running and 3 queuedRunning +3"],
+            "st-dot off", "st-dot run", "st-dot off", "st-dot err"],
+            ["review r1", "tab tasks", "answer q1", "review b1", "tab tasks", "inbox", "tab logs"]])
+
+    def test_the_header_has_two_lines_for_each_state(self):
+        got = self.run_js(r"""
+          const base = { id: "a1", name: "coder", state: "ready", running: true, repo: "me/app", branch: "agent/x", mode: "persistent", tasks: [] };
+          const ag = (extra) => Object.assign({}, base, extra);
+          STATE = { role: "owner", agents_list: [], egress_ports: [443] };
+          CHAT.a1 = { events: [{ k: "diff", task: "t1", add: 10, del: 1 }, { k: "diff", task: "t1", add: 2, del: 0 }, { k: "text", task: "t1" }] };
+          EXTRA.a1 = { deliveries: [], denials: [{ host: "x.com" }, { host: "y.com" }, { host: "z.com" }] };
+          const popped = [];
+          openPop = (anchor, node) => popped.push(node.textContent);
+          const head = (a) => { AV = { id: "a1", head: new Node("div"), sub: new Node("div") }; SIGS = {}; renderHead(a);
+            const shown = (n) => n.kids.filter((k) => k instanceof Node).map((k) => [k.className, k.textContent]);
+            return [shown(AV.head), shown(AV.sub)]; };
+          INBOX.items = [{ kind: "research", key: "r1", agent: "a1", text: "How?" }, { kind: "research", key: "r2", agent: "a1", text: "Why?" }];
+          const waiting = head(ag({ status: { key: "waiting" }, pr: "https://github.com/me/app/pull/7", pr_ci: "passed",
+            context: { used: 124000, window: 200000 }, tasks: [{ id: "t1", state: "done" }] }));
+          const chip = AV.head.kids[5].attrs.title;
+          INBOX.items = [];
+          const working = head(ag({ status: { key: "running" }, tasks: [{ id: "t1", state: "done" }, { id: "t2", state: "running" }] }));
+          EXTRA.a1 = { deliveries: [], denials: [] };
+          const idle = head(ag({ status: { key: "idle" }, tasks: [{ id: "t1", state: "done" }] }));
+          const stopped = head(ag({ state: "stopped", running: false, status: { key: "stopped" } }));
+          AV.head.kids[4].fire("click");
+          const stoppedPr = head(ag({ state: "stopped", running: false, status: { key: "stopped" }, pr: "https://github.com/me/app/pull/7" }));
+          console.log(JSON.stringify({ waiting, chip, working, idle, stopped, stoppedPr, popped, prLink: AV.head.kids[4].attrs.href }));
+        """)
+        self.assertEqual(got["waiting"], [
+            [["name", "coder"], ["br-chip", "me/app · agent/x"], ["st-btn", "Waiting for youNeeds you2"], ["grow", ""],
+             ["btn small primary pr-btn", "Open PR"], ["sb-chip", "3"], ["icon-btn", "···"]],
+            [["meta-btn ctx-meter ", "62%"], ["meta-sep", ""], ["dstat", "+12-1"], ["meta-sep", ""], ["pr-chip", "PR #7· checks passed"]]])
+        self.assertEqual(got["chip"], "Isolated, 3 blocked hosts")
+        # working: no pull request, so no main button; its task has no diff yet, so the second line is empty
+        self.assertEqual(got["working"], [[["name", "coder"], ["br-chip", "me/app · agent/x"], ["st-btn", "RunningRunning"], ["grow", ""],
+                                           ["sb-chip", "3"], ["icon-btn", "···"]], []])
+        self.assertEqual(got["idle"], [[["name", "coder"], ["br-chip", "me/app · agent/x"], ["st-btn", "IdleIdle"], ["grow", ""],
+                                        ["sb-chip", ""], ["icon-btn", "···"]], [["dstat", "+12-1"]]])
+        self.assertEqual(got["stopped"][0][4], ["btn small primary", "Start"])
+        self.assertTrue(got["popped"][0].startswith("Start coder"))  # today's Start popover
+        self.assertEqual(got["stoppedPr"][0][4], ["btn small primary pr-btn", "Open PR"])  # the PR wins; Start VM is in ···
+        self.assertEqual(got["prLink"], "https://github.com/me/app/pull/7")
+
+    def test_diff_stats_are_summed_for_the_running_or_last_task(self):
+        got = self.run_js(r"""
+          CHAT.a1 = { events: [{ k: "diff", task: "t1", add: 5, del: 5 }, { k: "diff", task: "t2", add: 3, del: 1 }, { k: "tool", task: "t2" },
+            { k: "diff", task: "t2", add: 4, del: 0 }] };
+          const ag = (tasks) => ({ id: "a1", tasks });
+          const d = diffStats(ag([{ id: "t1", state: "done" }, { id: "t2", state: "running" }]));
+          console.log(JSON.stringify([d, diffLine(d).attrs.title,
+            diffStats(ag([{ id: "t1", state: "done" }, { id: "t2", state: "done" }, { id: "t3", state: "queued" }])),  // the queued one is the last
+            diffStats(ag([{ id: "t1", state: "done" }])), diffLine(diffStats(ag([{ id: "t1", state: "done" }]))).attrs.title,
+            diffStats(ag([])), diffStats({ id: "nochat", tasks: [{ id: "t1", state: "done" }] })]));
+        """)
+        self.assertEqual(got, [{"add": 7, "del": 1, "now": True}, "7 lines added, 1 removed, in this task", None,
+                               {"add": 5, "del": 5, "now": False}, "5 lines added, 5 removed, in the last task", None, None])
+
+    def test_the_pull_request_chip_shows_its_checks(self):
+        got = self.run_js(r"""
+          const chip = (ci, phone) => { const c = prChip({ pr: "https://github.com/me/app/pull/7", pr_ci: ci }, "7", phone);
+            return [find(c, "st-dot").className, c.textContent, c.attrs.href]; };
+          console.log(JSON.stringify([chip("passed"), chip("failed"), chip("pending"), chip("none"), chip(undefined), chip("bogus"), chip("failed", true),
+            prChip({ pr: "https://evil.example/me/app/pull/7", pr_ci: "passed" }, "7", false)]));
+        """)
+        url = "https://github.com/me/app/pull/7"
+        self.assertEqual(got, [["st-dot ok", "PR #7· checks passed", url], ["st-dot err", "PR #7· checks failed", url],
+                               ["st-dot warn", "PR #7· checks running", url], ["st-dot off", "PR #7· no checks", url],
+                               ["st-dot off", "PR #7", url], ["st-dot off", "PR #7", url], ["st-dot err", "PR #7", url], ""])
+
+    def test_stop_vm_is_a_red_item_in_the_menu_and_asks_first(self):
+        got = self.run_js(r"""
+          const ag = (extra) => Object.assign({ id: "a1", name: "coder", state: "ready", running: true, mode: "persistent", tasks: [], status: { key: "idle" } }, extra);
+          STATE = { role: "owner", agents_list: [] };
+          const asked = [], calls = [];
+          let ok = false;
+          confirmModal = async (title, body, action) => { asked.push([title, body, action]); return ok; };
+          api = async (m, u) => { calls.push([m, u]); return {}; };
+          loadState = async () => {};
+          const items = (a) => agentMenu(a).kids.map((k) => [k.className, k.textContent]);
+          const running = items(ag());
+          const stop = agentMenu(ag()).kids.find((k) => k.textContent.startsWith("Stop VM"));
+          stop.fire("click"); await new Promise((r) => setTimeout(r));
+          ok = true; stop.fire("click"); await new Promise((r) => setTimeout(r));
+          const stopped = items(ag({ state: "stopped", running: false, status: { key: "stopped" } }));
+          const stopping = agentMenu(ag({ state: "stopping" })).kids.find((k) => k.textContent.startsWith("Stop VM")).disabled;
+          STATE.role = "device";
+          const device = items(ag()).slice(-2);
+          console.log(JSON.stringify({ running: running.slice(-3), asked, calls, stopped: [stopped[0], stopped.some(([, t]) => t.startsWith("Stop VM"))], stopping, device }));
+        """)
+        self.assertEqual(got["running"], [["sep", ""], ["menu-item danger", "Stop VMIts disk is kept."], ["menu-item danger", "Delete"]])
+        self.assertEqual(got["asked"], [["Stop coder?", "Its disk is kept.", "Stop"], ["Stop coder?", "Its disk is kept.", "Stop"]])
+        self.assertEqual(got["calls"], [["POST", "/api/agents/a1/stop"]])  # only after you say yes
+        self.assertEqual(got["stopped"], [["menu-item ", "Start VM…"], False])
+        self.assertTrue(got["stopping"])
+        self.assertEqual(got["device"], [["sep", ""], ["menu-item danger", "Stop VMIts disk is kept."]])  # a paired device stops it too, but can't delete it
+
+    def test_the_tab_row_has_icons_dots_and_more(self):
+        got = self.run_js(r"""
+          const tabBar = () => Object.assign(new Node("div"), { querySelector: () => null });
+          const a = { id: "a1", name: "coder", tasks: [1, 2, 3, 4, 5].map((n) => ({ id: "t" + n, state: "done" })), requests: [{ state: "pending" }], backlog: [{ id: "b1", text: "x", state: "open" }] };
+          STATE = { role: "owner", agents_list: [a] };
+          EXTRA.a1 = { deliveries: [], denials: [{ host: "x.com" }] };
+          INBOX.items = [{ kind: "backlog", key: "backlog:a1:s1", agent: "a1" }];
+          const went = [];
+          switchTab = (t) => went.push(t);
+          let pop = null;
+          openPop = (anchor, node) => { pop = node; };
+          const row = () => { AV = { id: "a1", tabs: tabBar() }; SIGS = {}; renderTabs(a);
+            return AV.tabs.kids.map((t) => [t.className, t.attrs.title, t.kids.map((k) => k.attrs?.["data-ico"] || k.className || k.tag)]); };
+          UI.tab = "chat";
+          const chat = row();
+          AV.tabs.kids.at(-1).fire("click");
+          const menu = pop.kids.map((k) => [k.className, k.textContent]);
+          pop.kids[1].fire("click");
+          UI.tab = "logs";
+          const logs = row().at(-1);
+          const label = find(AV.tabs.kids.at(-1), "label").textContent;
+          const research = (AV = { id: "r1", tabs: tabBar() }, SIGS = {}, renderTabs({ id: "r1", profile: "research", tasks: [] }), AV.tabs.kids.at(-1).fire("click"), pop.kids.map((k) => k.textContent));
+          console.log(JSON.stringify({ chat, menu, went, logs, label, research }));
+        """)
+        self.assertEqual(got["chat"], [
+            ["tab on", "Chat", ["chat", "label"]], ["tab", "Tasks", ["tasks", "label", "plain-n"]], ["tab", "Files", ["files", "label"]],
+            ["tab", "Sandbox", ["sandbox", "label", "att-dot err"]], ["tab", "Research", ["research", "label", "att-dot"]],
+            ["tab more-tab", "More tabs", ["more", "label", "att-dot", "svg"]]])
+        self.assertEqual(got["menu"], [["menu-item", "LogsThe VM's console and the runner"], ["menu-item", "Backlog1 item open"],
+                                       ["menu-item", "SubagentsNone in this task"]])
+        self.assertEqual(got["went"], ["backlog"])
+        self.assertEqual(got["logs"], ["tab more-tab on", "Logs", ["logs", "label", "att-dot", "svg"]])  # More takes the name of the tab that's open
+        self.assertEqual(got["label"], "Logs")
+        self.assertEqual(got["research"], ["LogsThe VM's console and the runner", "SubagentsNone in this task"])
+
+    def test_tabs_show_only_their_icons_on_a_narrow_screen(self):
+        css = read(os.path.join(STATIC, "style.css"))
+        narrow = re.search(r"@media \(max-width: 719px\) \{(.*?)\n\}", css, re.S).group(1)
+        self.assertIn(".tab .label, .tab .plain-n, .more-tab svg { display: none; }", narrow)
+        self.assertIn('.tabs .more-tab .ico[data-ico="more"] { display: inline-block; }', narrow)
+        for theme in ("classic.css", "terminal.css"):  # every tab has an icon in both styles
+            t = read(os.path.join(STATIC, "theme", theme))
+            for k in ("chat", "tasks", "files", "logs", "sandbox", "research", "backlog", "more"):
+                self.assertIn(f'.ico[data-ico="{k}"] {{ --i:', t, (theme, k))
 
     def test_the_question_picker(self):
         got = self.run_js(r"""
@@ -483,6 +821,61 @@ class UiTests(unittest.TestCase):
             "Questions~/ask/a.jsonrefusedNot shown: it needs 1 to 4 questions.Your next message told the agent why.",
             ["2 questions for you", "Database, Features"]])
 
+    def test_the_review_card(self):
+        self.maxDiff = None
+        got = self.run_js(r"""
+          const calls = [];
+          globalThis.api = async (m, u, b) => { calls.push([u, b]); return {}; };
+          toast = () => {}; loadState = async () => {}; pollAgent = async () => {};
+          const rec = { id: "r1", task: "t1", name: "sprites.json", state: "open", review: { title: "Sprites, second draft", note: "Idle and **walk**.",
+            images: ["idle.png", "renders/walk.png", "run.png"], files: ["sheet.json", "notes/plan.md"] } };
+          const a = { id: "a1", name: "coder", state: "ready", running: false, tasks: [], asks: [rec] };
+          STATE = { agents_list: [a] };
+          const all = (n) => [n, ...(n.kids || []).flatMap(all)];
+          const byText = (n, t) => all(n).find((k) => k.tag === "button" && k.textContent === t);
+          const out = [], card = reviewCard(a, rec);
+          out.push(card.textContent, card.attrs["data-review"]);
+          const thumbs = all(card).filter((k) => k.tag === "button" && k.className.startsWith("chat-thumb"));
+          out.push(thumbs.map((b) => [b.className, b.attrs["data-path"]]));
+          out.push(all(card).filter((k) => k.className === "file-chip").map((b) => b.attrs.title));
+          out.push(openAsk(a));                                      // not a question set: no picker above the message box
+          out.push(reviewCard(a, rec) === card);                     // the same node across redraws
+          byText(card, "Redo").fire("click");
+          out.push(card.textContent);
+          const ta = all(card).find((k) => k.tag === "textarea"), send = () => byText(card, "Send");
+          out.push(send().disabled);                                 // a redo says what should change
+          byText(card, "2").fire("click");
+          const ta2 = all(card).find((k) => k.tag === "textarea");
+          ta2.value = "Longer steps."; ta2.fire("input");
+          out.push(send().disabled);
+          await submitReview(a, rec);
+          const answer = () => calls.filter((c) => c[0].endsWith("/answer")).at(-1);
+          out.push(answer(), REVIEWS.a1 === undefined, calls.some((c) => c[0] === "/api/agents/a1/start"));  // a stopped agent starts first
+          const again = reviewCard(a, Object.assign({}, rec, { id: "r2" }));
+          byText(again, "Approve").fire("click");
+          out.push(again.textContent.includes("About"));             // no image to pick for an approval
+          await submitReview(a, Object.assign({}, rec, { id: "r2" }));
+          out.push(answer());
+          out.push(reviewCard(a, Object.assign({}, rec, { state: "answered", verdict: "redo" })).textContent);
+          out.push(reviewCard(a, Object.assign({}, rec, { state: "answered", verdict: "approve" })).textContent.includes("Approve"));
+          const files = reviewCard(a, { id: "r3", name: "plan.json", state: "open", review: { title: "The plan", note: "", images: [], files: ["plan.md"] } });
+          out.push(files.textContent, all(files).some((k) => k.className?.startsWith("chat-thumb")));
+          const it = { kind: "review", agent: "a1", review: rec.review };
+          out.push([itemTitle(it), itemSummary(it), itemSummary({ kind: "review", agent: "a1", review: { note: "", images: ["a.png"], files: ["b.md", "c.md"] } })]);
+          console.log(JSON.stringify(out));
+        """, prelude=read(os.path.join(STATIC, "md.js")).replace('"use strict";', ""))
+        self.assertEqual(got, [
+            "Review~/ask/sprites.jsonwaiting for youSprites, second draftIdle and walk.idle.pngwalk.pngrun.pngjsonsheet.jsonmdnotes/plan.mdRedoApprove", "r1",
+            [["chat-thumb big", "idle.png"], ["chat-thumb", "renders/walk.png"], ["chat-thumb", "run.png"]],
+            ["Open sheet.json", "Open notes/plan.md"], None, True,
+            "Review~/ask/sprites.jsonwaiting for youSprites, second draftIdle and walk.idle.pngwalk.pngrun.pngjsonsheet.jsonmdnotes/plan.mdAboutAll123CancelSend",
+            True, False,
+            ["/api/agents/a1/asks/r1/answer", {"verdict": "redo", "image": 2, "note": "Longer steps."}], True, True,
+            False, ["/api/agents/a1/asks/r2/answer", {"verdict": "approve", "image": None, "note": ""}],
+            "Review~/ask/sprites.jsonredo askedSprites, second draftIdle and walk.idle.pngwalk.pngrun.pngjsonsheet.jsonmdnotes/plan.md", False,
+            "Review~/ask/plan.jsonwaiting for youThe planmdplan.mdRedoApprove", False,
+            ["coder asks you to review: Sprites, second draft", "Idle and **walk**.", "1 image and 2 files"]])
+
     def test_the_picker_takes_the_keyboard_unless_you_are_writing(self):
         got = self.run_js(r"""
           const rec = { id: "q1", state: "open", name: "a.json", questions: [
@@ -505,6 +898,7 @@ class UiTests(unittest.TestCase):
             summary: "Fixing the build", status: { key: "running", queued: 0 } };
           STATE = { agents_list: [ag], projects: [], tools: { qemu: 1, "qemu-img": 1, kvm: 1, bwrap: 1 }, base_image: "b", build: {} };
           const box = $("sb-agents"), out = [];
+          UI.compact = false;
           const draw = () => { renderSidebar(); out.push(box.redraws); };
           draw(); draw();                                  // the 4 s poll with nothing new
           ag.status = { key: "running", queued: 1 }; draw();
@@ -594,30 +988,32 @@ class UiTests(unittest.TestCase):
           VIEWS.agents.mount(new Node("main")); VIEWS.agents.update();
           console.log(JSON.stringify([side, rows(VIEWS.agents.p.list.kids), plus.attrs["aria-label"], went]));
         """)
-        self.assertEqual(got, [["sb-caption:Projects+", "sb-project:Empty+", "sb-project:Busy▾", "sb-row:coderme/app⋮"],
-                               ["sb-caption:Projects+", "m-project-line:Empty+", "m-project-line:Busy1 agent▾", "sb-row:coderme/app⋮"],
+        self.assertEqual(got, [["sb-div:Projects2+", "sb-project:Empty+", "sb-project:Busy1 ▸"],
+                               ["sb-div:Projects2+", "m-project-line:Empty+", "m-project-line:Busy1 agent▸"],
                                "New agent in Empty", ["new", "p1"]])
 
     def test_the_phone_list_has_the_sidebar_groups(self):
         got = self.run_js("""
           const ag = (id, name, extra) => Object.assign({ id, name, state: "stopped", tasks: [], repo: "me/app", status: { key: "stopped" } }, extra);
           STATE = { role: "owner", agents_list: [ag("a1", "pinned", { pinned: true, project: "p1" }), ag("a2", "member", { project: "p1", status: { key: "running", queued: 3 } }),
-              ag("a3", "loose"), ag("a4", "old", { archived: true, project: "p1" })],
+              ag("a3", "loose"), ag("a4", "old", { archived: true, project: "p1" }), ag("a5", "asker", { project: "p1", status: { key: "waiting", items: 1 } })],
             projects: [{ id: "p1", name: "Lantern", pending: [{}] }], tools: { qemu: 1, "qemu-img": 1, kvm: 1, bwrap: 1 }, base_image: "b", build: {} };
           const rows = (list) => list.map((k) => k.className + ":" + k.textContent);
           VIEWS.agents.mount(new Node("main")); VIEWS.agents.update();
           const out = [rows(VIEWS.agents.p.list.kids)];
-          const member = VIEWS.agents.p.list.kids[4];
-          out.push(find(member, "st").attrs.title);
+          const working = VIEWS.agents.p.list.kids[3];
+          out.push(find(working, "st").attrs.title, find(VIEWS.agents.p.list.kids[7], "attn").attrs["aria-label"]);
           UI.showArchived = true; VIEWS.agents.update();
           out.push(rows(VIEWS.agents.p.list.kids).slice(-2));
           console.log(JSON.stringify(out));
         """)
-        self.assertEqual(got[0], ["sb-caption:Pinned", "sb-row:pinnedme/app⋮", "sb-caption row nowrap:Projects+",
-                                  "m-project-line:Lantern1 suggested note2 agents▾", "sb-row member:member3 queuedme/app⋮", "sb-caption:Other agents",
+        self.assertEqual(got[0], ["sb-div:Needs you1", "sb-row:askerLanternme/app⋮", "sb-div:Working1", "sb-row:member3 queuedLanternme/app⋮",
+                                  "sb-div:Pinned1", "sb-row:pinnedLanternme/app⋮", "sb-div:Projects1+",
+                                  "m-project-line:Lantern1 suggested note13 agents▸", "sb-div:Other agents1",
                                   "sb-row:looseme/app⋮", "sb-caption sb-group:Archived (1)▸"])
         self.assertEqual(got[1], "Running and 3 queued")  # the full phrase is in the title
-        self.assertEqual(got[2], ["sb-caption sb-group:Archived (1)▾", "sb-row archived:oldme/app⋮"])
+        self.assertEqual(got[2], "1 waiting for you")
+        self.assertEqual(got[3], ["sb-caption sb-group:Archived (1)▾", "sb-row archived:oldLanternme/app⋮"])
 
     def test_a_phone_can_fold_a_projects_agents_and_remembers_it(self):
         got = self.run_js("""
@@ -629,11 +1025,95 @@ class UiTests(unittest.TestCase):
           const before = rows();
           const fold = VIEWS.agents.p.list.kids[1].kids[1];
           fold.fire("click");
-          console.log(JSON.stringify([before, rows(), [...UI.closedGroups], fold.attrs["aria-expanded"]]));
+          const opened = VIEWS.agents.p.list.kids[1].kids[1];
+          console.log(JSON.stringify([before, rows(), [...UI.openGroups], opened.attrs["aria-expanded"]]));
         """)
-        self.assertEqual(got[0], ["sb-caption row nowrap", "m-project-line", "sb-row member"])
-        self.assertEqual(got[1], ["sb-caption row nowrap", "m-project-line"])
+        self.assertEqual(got[0], ["sb-div", "m-project-line"])  # folded until you open it
+        self.assertEqual(got[1], ["sb-div", "m-project-line", "sb-row member"])
         self.assertEqual(got[2], ["p:p1"])
+        self.assertEqual(got[3], "true")
+
+    SIDEBAR_STATE = """
+          const ag = (id, name, key, extra) => Object.assign({ id, name, state: "ready", running: true, tasks: [], repo: "me/app", status: { key } }, extra);
+          STATE = { role: "owner", agents_list: [ag("a1", "asker", "waiting", { project: "p1" }), ag("a2", "builder", "running", { project: "p2" }),
+              ag("a3", "booter", "starting", { state: "booting" }), ag("a4", "pin", "idle", { pinned: true, project: "p1" }),
+              ag("a5", "pinwait", "waiting", { pinned: true, project: "p2" }), ag("a6", "idler", "idle", { project: "p1" }),
+              ag("a7", "loose", "stopped"), ag("a8", "loosewait", "waiting"), ag("a9", "old", "stopped", { archived: true, project: "p1" })],
+            projects: [{ id: "p1", name: "Lantern", pending: [] }, { id: "p2", name: "Web", pending: [] }],
+            tools: { qemu: 1, "qemu-img": 1, kvm: 1, bwrap: 1 }, base_image: "b", build: {} };
+          const saved = [];
+          localStorage.setItem = (k, v) => saved.push(JSON.parse(v));
+          const box = $("sb-agents");
+          const show = (k) => {
+            const cls = k.className.split(" ");
+            if (cls.includes("sb-row")) {
+              const tag = find(k, "sb-ptag");
+              return "row:" + find(k, "name").textContent + (tag ? "@" + tag.textContent : "") + (cls.includes("member") ? " member" : "");
+            }
+            return cls[0] + ":" + k.textContent;
+          };
+          const rows = () => box.kids.map(show);
+    """
+
+    def test_the_sidebar_shows_what_needs_you_first(self):
+        got = self.run_js(self.SIDEBAR_STATE + """
+          const went = [];
+          go = (view, opts) => went.push([view, opts?.agentId]);
+          renderSidebar();
+          const out = { first: rows() };
+          box.kids[1].kids[0].fire("click");                              // a row in Needs you opens its agent
+          out.went = went;
+          const lantern = box.kids.find((k) => k.textContent.startsWith("Lantern"));
+          out.badge = find(lantern, "attn").attrs["aria-label"];
+          find(lantern, "sb-fold").fire("click");
+          out.opened = rows().slice(10, 14);
+          out.saved = saved.at(-1).open;
+          Object.assign(UI, { view: "agent", agentId: "a2" }); renderSidebar();   // viewing builder opens Web
+          out.viewing = [...UI.openGroups];
+          find(box.kids.find((k) => k.textContent.startsWith("Web")), "sb-fold").fire("click");
+          renderSidebar();                                                  // folded again by hand: it stays folded
+          out.folded = [...UI.openGroups];
+          console.log(JSON.stringify(out));
+        """)
+        self.assertEqual(got["first"], ["sb-div:Needs you3", "row:asker@Lantern", "row:pinwait@Web", "row:loosewait",
+                                        "sb-div:Working2", "row:builder@Web", "row:booter",
+                                        "sb-div:Pinned1", "row:pin@Lantern",
+                                        "sb-div:Projects2+", "sb-project:Lantern13 ▸", "sb-project:Web12 ▸",
+                                        "sb-div:Other agents1", "row:loose", "sb-caption:Archived (1)▸"])
+        self.assertEqual(got["went"], [["agent", "a1"]])
+        self.assertEqual(got["badge"], "1 waiting for you")
+        # an open project lists all its agents, also the ones shown above
+        self.assertEqual(got["opened"], ["sb-project:Lantern13 ▾", "row:asker member", "row:pin member", "row:idler member"])
+        self.assertEqual(got["saved"], ["p:p1"])
+        self.assertEqual(got["viewing"], ["p:p1", "p:p2"])
+        self.assertEqual(got["folded"], ["p:p1"])
+
+    def test_compact_rows_are_one_line_and_the_choice_is_saved(self):
+        got = self.run_js(self.SIDEBAR_STATE + """
+          const classes = {};
+          box.classList.toggle = (c, on) => { classes[c] = on; };
+          Node.prototype.appendChild = function (k) { this.append(k); return k; };
+          mountShell();
+          renderSidebar();
+          const one = (r) => [r.className, r.kids[0].kids.length, !!find(r, "sum"), !!find(r, "l2")];
+          const out = [classes.compact, one(box.kids[1]), find(box.kids[1], "sum").textContent];
+          const toggle = find($("app").kids[0], "sb-density");
+          find(toggle, "switch").fire("click");
+          out.push(classes.compact, one(box.kids[1]), saved.at(-1).compact, toggle.textContent);
+          console.log(JSON.stringify(out));
+        """)
+        self.assertEqual(got, [True, ["sb-row compact", 1, True, False], "me/app",
+                               False, ["sb-row", 2, False, True], False, "Compact rows"])
+
+    def test_a_search_lists_the_matches_without_groups(self):
+        got = self.run_js(self.SIDEBAR_STATE + """
+          UI.search = "lantern"; renderSidebar();
+          const desk = rows();
+          UI.mSearch = "lantern"; VIEWS.agents.mount(new Node("main")); VIEWS.agents.update();
+          console.log(JSON.stringify([desk, VIEWS.agents.p.list.kids.map(show)]));
+        """)
+        flat = ["row:asker@Lantern", "row:pin@Lantern", "row:idler@Lantern", "sb-caption:Archived (1)▸"]
+        self.assertEqual(got, [flat, flat])
 
     def test_the_phone_agents_page_opens_the_switcher(self):
         got = self.run_js("""
@@ -727,6 +1207,32 @@ class UiTests(unittest.TestCase):
         """)
         self.assertEqual(got, [["link:true", "approve:undefined"]] * 2)  # a phone may keep YOLO on, like the PC
 
+    def test_a_held_request_counts_down_on_every_blocked_card(self):
+        got = self.run_js("""
+          let now = 1_000_000; Date.now = () => now;
+          const a = { id: "a1", name: "coder", state: "ready", asks: [] };
+          STATE = { role: "owner", agents_list: [a], egress_ports: [443] };
+          const it = { kind: "network", key: "net:a1:x.example:443", agent: "a1", host: "x.example", port: 443, count: 1, fixable: true,
+            created: "2026-12-15T10:00:00Z", held: 85, lines: [] };
+          globalThis.api = async () => ({ items: [it], count: 1 });
+          UI.view = "none";
+          await pollInbox();
+          AV = { id: "a1", c: { asks: new Node("div") } };
+          renderAsks(a);
+          const texts = (n) => n.textContent;
+          const find = (n, cls) => n.className?.split(" ").includes(cls) ? n : (n.kids || []).map((k) => find(k, cls)).find(Boolean);
+          const tag = find(AV.c.asks, "hold-left");
+          const out = [tag.textContent, texts(inboxCard(it)).includes("Waiting 85 s"), texts(blockedRow(a, it)).includes("Waiting 85 s")];
+          now += 10_400;
+          out.push(holdText(holdLeft(tag.dataset.hold)));
+          now += 80_000;
+          out.push(holdText(holdLeft(tag.dataset.hold)), find(inboxCard(it), "hold-left").textContent);
+          noteHolds([{ ...it, held: 30 }]); out.push(find(blockedRow(a, it), "hold-left").textContent);
+          noteHolds([{ ...it, held: undefined }]); out.push(find(blockedRow(a, it), "hold-left").textContent);
+          console.log(JSON.stringify(out));
+        """)
+        self.assertEqual(got, ["Waiting 85 s", True, True, "Waiting 75 s", "", "", "Waiting 30 s", ""])
+
     def test_a_paired_inbox_never_lists_device_requests(self):
         got = self.run_js("""
           globalThis.api = async () => ({ items: [{ key: "d", kind: "device" }, { key: "n", kind: "network", agent: "a1" }], count: 2 });
@@ -813,28 +1319,29 @@ class UiTests(unittest.TestCase):
     def test_the_context_meter(self):
         got = self.run_js(r"""
           const a = (context, extra) => Object.assign({ id: "a1", name: "x", state: "ready", running: true, tasks: [], context }, extra);
-          const pill = (x) => { const p = contextPill(x, () => x); return p ? [p.className, p.textContent, p.attrs.title] : null; };
+          const pill = (x) => { const p = contextMeter(x, () => x); return p ? [p.className, p.textContent, p.attrs.title] : null; };
           const pop = (x) => contextPop(x).textContent;
-          const menu = (x) => { window.matchMedia = () => ({ matches: true }); const m = agentMenu(x).textContent; window.matchMedia = () => ({ matches: false }); return m; };
+          const phoneSub = (x) => { window.matchMedia = () => ({ matches: true }); AV = { id: "a1", head: new Node("div"), sub: new Node("div") }; SIGS = {};
+            renderHead(x); window.matchMedia = () => ({ matches: false }); return AV.sub.kids.map((k) => k.textContent); };
           const c1 = a({ used: 124000, window: 200000 });
           console.log(JSON.stringify([
             pill(c1), pill(a({ used: 150000, window: 200000 })), pill(a({ used: 190000, window: 200000 })),
             pill(a({ used: 900000, window: 1000000 })), pill(a({ used: 250000, window: 200000 })),
             pill(a(undefined)), pill(a({ used: 5, window: 0 })),  // an older runner: no meter
             pop(c1), pop(a({ used: 190000, window: 200000 })), pop(a({ used: 124000, window: 200000 }, { state: "stopped", running: false })),
-            menu(c1).includes("Context 62%124k of 200k tokens"), menu(a(undefined)).includes("Context"),
+            phoneSub(c1), phoneSub(a(undefined)),  // a phone's second line has the meter too
           ]));
         """)
         self.assertEqual(got, [
-            ["ctx-pill ", "Context62%", "124k of 200k tokens"], ["ctx-pill high", "Context75%", "150k of 200k tokens"],
-            ["ctx-pill full", "Context95%", "190k of 200k tokens"], ["ctx-pill full", "Context90%", "900k of 1M tokens"],
-            ["ctx-pill full", "Context100%", "250k of 200k tokens"], None, None,
+            ["meta-btn ctx-meter ", "62%", "Context: 124k of 200k tokens"], ["meta-btn ctx-meter high", "75%", "Context: 150k of 200k tokens"],
+            ["meta-btn ctx-meter full", "95%", "Context: 190k of 200k tokens"], ["meta-btn ctx-meter full", "90%", "Context: 900k of 1M tokens"],
+            ["meta-btn ctx-meter full", "100%", "Context: 250k of 200k tokens"], None, None,
             "Context62%124k of 200k tokens used. 76k free.Plenty of room.Start a new chat",
             "Context95%190k of 200k tokens used. 10k free.Nearly full. Claude compacts on its own at the limit, which can drop details. "
             "A new chat starts fresh.Start a new chat",
             "Context62%124k of 200k tokens used. 76k free.From the last task. The next message continues this conversation "
             "unless you start a new chat.Start a new chat",
-            True, False])
+            ["no repository (scratch folder)", "62%"], ["no repository (scratch folder)"]])
 
     def test_setup_wizard_words(self):
         got = self.run_js("""
@@ -1041,15 +1548,15 @@ class UiTests(unittest.TestCase):
         self.assertEqual(got, [
             [["coder", "Running and 2 queued", "running"], ["web-fixer", "Waiting for you", "waiting"], ["Settlers", "Project", ""],
              ["Inbox", "Page", ""]],
-            "New agent/Page, Pull requests/Page, Claude policy/Page, Settings/Page, Secrets/Settings, GitHub access/Settings, "
-            "Local models/Settings, Network/Settings, VM images/Settings, VM limits/Settings, This PC/Settings, Speech to text/Settings, Devices/Settings, "
-            "Appearance/Settings, Advanced/Settings",
+            "New agent/Page, Who's who/Page, Pull requests/Page, Claude policy/Page, Settings/Page, Secrets/Settings, GitHub access/Settings, "
+            "Local models/Settings, Network/Settings, VM images/Settings, VM limits/Settings, This PC/Settings, Schedules/Settings, Speech to text/Settings, "
+            "Devices/Settings, Appearance/Settings, Advanced/Settings",
             [["Settlers", "Project", ""], ["Settings", "Page", ""], ["Secrets", "Settings", ""], ["GitHub access", "Settings", ""],
              ["Local models", "Settings", ""], ["Network", "Settings", ""], ["VM images", "Settings", ""], ["VM limits", "Settings", ""],
-             ["This PC", "Settings", ""],
-             ["Speech to text", "Settings", ""], ["Devices", "Settings", ""], ["Appearance", "Settings", ""]],  # 12 at most
+             ["This PC", "Settings", ""], ["Schedules", "Settings", ""],
+             ["Speech to text", "Settings", ""], ["Devices", "Settings", ""]],  # 12 at most
             [["Network", "Settings", ""]], 0, 12,
-            "Settlers, Inbox, New agent, Pull requests, This device"])
+            "Settlers, Inbox, New agent, Who's who, Pull requests, This device"])
 
     def test_leaving_a_local_model_asks_before_sending_the_conversation(self):
         got = self.run_js("""
@@ -1141,7 +1648,7 @@ class UiTests(unittest.TestCase):
         """)
         self.assertEqual(got, [["Go to an agent, project or page…", 12, "true", "↑↓ to moveEnter to openEsc to close",
                                 None, "Nothing matches.", True, None, True],
-                               ["agent a3", "settings network", "settings secrets"]])  # the 12th item: the list shows 12
+                               ["agent a3", "settings models", "settings secrets"]])  # the 12th item: the list shows 12
 
     def test_the_quick_switcher_keeps_focus_and_closes_on_esc(self):
         got = self.run_js("""
@@ -1277,7 +1784,7 @@ class UiTests(unittest.TestCase):
           toast = (msg, err) => out.push([msg, !!err]);
           AV = { id: "a1", head: new Node("div"), sub: new Node("div") };
           renderHead(ag);
-          const where = AV.sub.kids[0];
+          const where = AV.head.kids[1];
           out.push(where.tag, where.className, where.attrs.title, where.textContent);
           navigator.clipboard = { writeText: async (t) => { copied.push("api " + t); } };
           where.fire("click");
@@ -1290,10 +1797,10 @@ class UiTests(unittest.TestCase):
           where.fire("click");
           await new Promise((r) => setTimeout(r));
           renderHead(Object.assign({}, ag, { repo: null, branch: null, id: "a1", name: "scratch" }));
-          out.push(AV.sub.kids[0].tag);
+          out.push(AV.head.kids[1].tag);
           console.log(JSON.stringify([out, copied]));
         """.replace("(() => {", ""))
-        self.assertEqual(got, [["button", "where copy ellipsis", "Click to copy the branch", "me/app · agent/bd856a9f",
+        self.assertEqual(got, [["button", "br-chip", "me/app · agent/bd856a9f. Click to copy the branch.", "me/app · agent/bd856a9f",
                                 ["Copied agent/bd856a9f", False], ["Copied agent/bd856a9f", False],
                                 ["Couldn't copy. The branch is agent/bd856a9f", True], "span"],
                                ["api agent/bd856a9f", "copy agent/bd856a9f"]])
@@ -1337,7 +1844,7 @@ class UiTests(unittest.TestCase):
           out.push(menu({}).includes("When it has nothing to do"), menu({ profile: "research" }).includes("When it has nothing to do"),
             menu({}).includes("Reset to cleanDeletes the disk. The next start is fresh."), menu({ mode: "memory" }).includes("Clear memoryForget stored conversations and memory"),
             menu({ mode: "memory", running: true, state: "ready" }).includes("Clear memoryStop the agent first"),
-            menu({}).includes("Clear memoryOnly for ephemeral + memory agents"), menu({}).includes("Stop after idle time"));
+            menu({}).includes("Clear memoryOnly for ephemeral agents with memory"), menu({}).includes("Stop after idle time"));
           console.log(JSON.stringify([out, calls]));
         """)
         self.assertEqual(got, [[
@@ -1389,6 +1896,7 @@ class UiTests(unittest.TestCase):
     def test_the_composer_chips_and_hint(self):
         got = self.run_js(self.COMPOSER + r"""
           const out = [nodes.map((n) => n.className)];
+          a.tasks = [{ id: "t0", state: "done", instructions: "x" }];  // past the first-run row
           const chips = () => AV.c.chips.kids.filter((k) => k.tag).map((k) => [k.textContent, k.className]);
           const hint = () => [AV.c.caption.textContent, AV.c.caption.hidden, AV.c.ta.placeholder];
           redraw(); out.push(chips(), hint());
@@ -1407,16 +1915,68 @@ class UiTests(unittest.TestCase):
           console.log(JSON.stringify(out));
         """)
         self.assertEqual(got, [
-            ["jump", "asks", "running-strip", "queued-cards", "composer", "caption"],  # ask, subagents, queued, then the box
-            [["Continue conversation ▾", "chip"], ["Default model ▾", "chip model-chip"], ["New branch", "chip"]],  # nothing teal by default
+            ["jump", "asks", "running-strip", "queued-cards", "fr-row", "composer", "caption"],  # ask, subagents, queued, a fresh agent's row, then the box
+            [["Continue conversation ▾", "chip"], ["Default model · Default effort ▾", "chip model-chip"], ["New branch", "chip"]],  # nothing teal by default
             ["", True, "Message coder…"],
             ["New conversation ▾", "chip on"], ["Earlier conversation ▾", "chip on"],
-            ["Opus · X-high ▾", "chip model-chip on"], ["claude-opus-5-5 ▾", "chip model-chip on"],
-            ["Qwen-27B-GGUF:Q8_0 · vast · Medium ▾", "chip model-chip on",
+            ["Opus 5.5 · Extra ▾", "chip model-chip on"], ["claude-opus-5-5 · Default effort ▾", "chip model-chip on"],
+            ["Qwen-27B-GGUF:Q8_0 · Medium ▾", "chip model-chip on",
              "Model and effort for the next message: hf.co/huihui-ai/Qwen-27B-GGUF:Q8_0 · vast · Medium"],
             ["Files are copied in read-only at /attachments.", False, "Message coder…"],
             ["Audio goes to whisper on gpu-box:8080, nowhere else.", False, "Listening…"],
             ["", True, "Message coder…"]])
+
+    def test_a_fresh_chat_suggests_a_start_for_each_kind_of_agent(self):
+        got = self.run_js("""
+          const kinds = [{ id: "a1", name: "web-fixer", repo: "me/plugin-lib", tasks: [] }, { id: "a2", name: "lab", repo: null, tasks: [] },
+            { id: "a3", name: "scout", profile: "research", tasks: [] }];
+          const walk = (n, f, out = []) => { if (n instanceof Node) { if (f(n)) out.push(n); n.kids.forEach((k) => walk(k, f, out)); } return out; };
+          const sugs = (node) => walk(node, (n) => n.className === "chip sug");
+          const out = kinds.map((a) => { const n = firstRun(a); return [find(n, "fr-title").textContent, sugs(n).map((b) => b.textContent)]; });
+          const prefill = suggestionsFor(kinds[0]).map(([, text]) => text);
+          console.log(JSON.stringify([out, prefill]));
+        """)
+        self.assertEqual(got[0], [
+            ["What should web-fixer work on?", ["Fix a TODO", "Add tests", "Explain this repo"]],
+            ["What should lab work on?", ["Set up a scratch project", "Try a tool", "Explain what you can do here"]],
+            ["What should scout work on?", ["Compare two libraries", "Summarise the docs of…", "Find recent news on…"]]])
+        self.assertEqual(got[1], ["Find one TODO in the code and fix it, with a test.",
+                                  "Add tests for the parts that have none, starting with the riskiest.",
+                                  "Explain how this repo is put together: the main parts, how they talk, and where to start reading."])
+
+    def test_a_suggestion_fills_the_box_and_sends_nothing(self):
+        got = self.run_js(self.COMPOSER + r"""
+          Node.prototype.dispatchEvent = function (e) { this.fire(e.type); };
+          const sent = [];
+          api = async (m, path, body) => { sent.push(path); return {}; };
+          a.state = "ready";
+          const walk = (n, f, out = []) => { if (n instanceof Node) { if (f(n)) out.push(n); n.kids.forEach((k) => walk(k, f, out)); } return out; };
+          const [fix] = walk(firstRun(a), (n) => n.className === "chip sug");
+          fix.fire("click");
+          await new Promise((r) => setTimeout(r));
+          console.log(JSON.stringify([AV.c.ta.value, composerState("a1").draft, AV.c.send.kids[0].disabled, sent]));
+        """)
+        self.assertEqual(got, ["Find one TODO in the code and fix it, with a test.", "Find one TODO in the code and fix it, with a test.", False, []])
+
+    def test_a_fresh_agent_gets_one_control_row_until_its_first_task(self):
+        got = self.run_js(self.COMPOSER + r"""
+          a.state = "ready"; a.project = "p1";
+          STATE.projects = [{ id: "p1", name: "Lantern" }];
+          const chips = (n) => n.kids.filter((k) => k.tag).map((k) => k.textContent);
+          redraw(); const desk = [chips(AV.c.chips), AV.c.firstRow.hidden];
+          window.matchMedia = (q) => ({ matches: q.includes("max-width") });  // a phone: the row sits above the box
+          redraw(); const phone = [chips(AV.c.firstRow), AV.c.firstRow.hidden, chips(AV.c.chips)];
+          a.tasks = [{ id: "t1", state: "queued", instructions: "x" }];
+          redraw(); const after = [AV.c.firstRow.hidden, chips(AV.c.firstRow), chips(AV.c.chips)];
+          window.matchMedia = () => ({ matches: false }); a.tasks = []; a.project = null; a.profile = "research"; a.repo = null;
+          redraw(); const research = chips(AV.c.chips);
+          console.log(JSON.stringify([desk, phone, after, research]));
+        """)
+        desk, phone, after, research = got
+        self.assertEqual(desk, [["Lantern ▾", "New branch", "Default model · Default effort ▾", "Isolated"], True])
+        self.assertEqual(phone, [["Lantern ▾", "New branch", "Default model · Default effort ▾", "Isolated"], False, []])
+        self.assertEqual(after, [True, [], ["Continue ▾"]])
+        self.assertEqual(research, ["No project ▾", "Default model · Default effort ▾", "Open web"])
 
     def test_talking_never_turns_the_send_button_into_stop(self):
         """While a task runs, an empty message box offers Stop this task where Send is. While you record,
@@ -1499,11 +2059,102 @@ class UiTests(unittest.TestCase):
         got = self.run_js(self.COMPOSER + r"""
           STATE.model_servers = [];
           const text = (n) => n.textContent || "";
-          const warned = (x) => text(modelPop(Object.assign({}, a, x))).includes("every MCP server sends all its tools");
+          const warned = (x) => text(modelMenu(Object.assign({}, a, x)).node).includes("every MCP server sends all its tools");
           console.log(JSON.stringify([warned({ model: "qwen3:8b", model_server: "vast", mcp: ["rea"] }),
             warned({ model: "qwen3:8b", model_server: "vast", mcp: [] }), warned({ model: "opus", mcp: ["rea"] })]));
         """)
         self.assertEqual(got, [True, False, False])  # Claude's models load them only when needed
+
+    MODEL_MENU = r"""
+      const calls = [], toasts = [];
+      api = async (m, path, body) => { calls.push([path, body]); return path === "/api/models" ? { servers: { vast: { models: ["hf.co/org/Qwen-27B:Q8_0"] } } } : {}; };
+      loadState = async () => {}; toast = (m) => toasts.push(m);
+      const tick = () => new Promise((r) => setTimeout(r, 0));
+      const walk = (n, f, out = []) => { if (n instanceof Node) { if (f(n)) out.push(n); n.kids.forEach((k) => walk(k, f, out)); } return out; };
+      const has = (n, cls) => n.className.split(" ").includes(cls);
+      const part = (n, cls) => walk(n, (k) => has(k, cls))[0];
+      const rows = (box) => walk(box, (k) => has(k, "mp-row")).map((r) => [part(r, "mp-name").textContent, has(r, "on"),
+        (part(r, "mp-key") || part(r, "mp-check")).textContent, (part(r, "mp-tag") || part(r, "mp-warn"))?.textContent || ""]);
+    """
+
+    def test_the_model_menu_lists_the_models_with_number_keys(self):
+        got = self.run_js(self.COMPOSER + self.MODEL_MENU + r"""
+          STATE.model_servers = ["vast"];
+          a.model = "sonnet"; a.effort = "high";
+          const m = modelMenu(a), main = part(m.node, "mp-main");
+          await tick();
+          const out = [rows(main), walk(main, (k) => has(k, "mp-sec")).map((k) => k.textContent),
+            walk(main, (k) => k.textContent === "More models…" && k.tag === "button").length];
+          const key = (k, extra) => m.key(Object.assign({ key: k, target: {} }, extra));
+          out.push(key("3", { target: { tagName: "INPUT", type: "text" } }), key("3", { ctrlKey: true }), key("9"), calls.length);
+          out.push(key("2")); await tick();
+          out.push(key("6")); await tick();
+          out.push(calls.slice(1));
+          console.log(JSON.stringify(out));
+        """)
+        self.assertEqual(got, [
+            [["Default model", False, "1", ""], ["Opus 5.5", False, "2", ""], ["Fable 5.2", False, "3", ""],
+             ["Sonnet 5.5", True, "✓", ""], ["Haiku 5.5", False, "5", ""], ["hf.co/org/Qwen-27B:Q8_0", False, "6", ""]],
+            ["Your models"], 1,
+            False, False, False, 1,  # typing in a field, with a modifier, or past the last model: left alone
+            True, True,
+            [["/api/agents/a1/model", {"model": "opus", "server": None}], ["/api/agents/a1/model", {"model": "hf.co/org/Qwen-27B:Q8_0", "server": "vast"}]]])
+
+    def test_the_effort_submenu_explains_and_warns(self):
+        got = self.run_js(self.COMPOSER + self.MODEL_MENU + r"""
+          STATE.model_servers = [];
+          a.effort = "high";
+          const m = modelMenu(a), main = part(m.node, "mp-main"), sub = part(m.node, "mp-sub"), row = part(m.node, "mp-effort");
+          const out = [row.textContent, sub.hidden];
+          row.fire("click");
+          out.push(sub.hidden, main.hidden, row.attrs["aria-expanded"], part(sub, "mp-about").textContent, rows(sub));
+          out.push(m.key({ key: "2", target: {} }), m.key({ key: "Escape", target: {} }), sub.hidden, m.key({ key: "Escape", target: {} }));
+          row.fire("click"); out.push(m.key({ key: "ArrowLeft", target: {} }), sub.hidden);
+          // on a phone the submenu takes the menu's place in the sheet, with a way back
+          window.matchMedia = () => ({ matches: true });
+          row.fire("click"); out.push(main.hidden, sub.hidden);
+          part(sub, "mp-back").fire("click"); out.push(main.hidden, sub.hidden);
+          walk(sub, (k) => has(k, "mp-row"))[5].fire("click"); await new Promise((r) => setTimeout(r, 0));
+          out.push(calls, toasts);
+          console.log(JSON.stringify(out));
+        """)
+        self.assertEqual(got, [
+            "EffortHigh›", True,
+            False, False, "true", "Higher effort means more thorough answers, but they take longer and cost more.",
+            [["Default", False, "", ""], ["Low", False, "", ""], ["Medium", False, "", "Recommended"], ["High", True, "✓", ""],
+             ["Extra", False, "", ""], ["Max", False, "", "Uses many more tokens"]],
+            False, True, True, False,  # Esc closes the submenu first, then is left to close the menu
+            True, True,
+            True, False, False, True,
+            [["/api/agents/a1/model", {"effort": "max"}]], ["Max effort from the next message"]])
+
+    def test_the_policy_gates_the_models_on_offer(self):
+        got = self.run_js(self.COMPOSER + self.MODEL_MENU + r"""
+          STATE.model_servers = [];
+          STATE.available_models = ["opus", "haiku", "claude-sonnet-5-5"];
+          const node = modelMenu(a).node;
+          const select = modelSelect(null, () => {}, () => {});
+          console.log(JSON.stringify([rows(node).slice(0, 4).map((r) => r[0]), walk(node, (k) => k.textContent === "More models…" && k.tag === "button").length,
+            walk(select, (k) => k.tag === "option").map((o) => o.textContent)]));
+        """)
+        self.assertEqual(got, [["Default model", "Opus 5.5", "Haiku 5.5", "claude-sonnet-5-5"], 0,
+                               ["Default", "Opus 5.5", "Haiku 5.5", "claude-sonnet-5-5"]])
+
+    def test_the_model_menu_takes_number_keys_only_while_open(self):
+        got = self.run_js(self.COMPOSER + self.MODEL_MENU + r"""
+          STATE.model_servers = [];
+          const anchor = el("button", {}); anchor.getBoundingClientRect = () => ({ left: 0, right: 100, top: 500, bottom: 520 });
+          window.innerHeight = 860;
+          const before = (document.ls.keydown || []).length;
+          openModelMenu(anchor, a, { width: 260, above: true, align: "left" });
+          const press = (k) => { const e = { key: k, target: {}, preventDefault() {}, stopPropagation() { e.stopped = true; } }; (document.ls.keydown || []).forEach((f) => f(e)); return !!e.stopped; };
+          const out = [(document.ls.keydown || []).length - before, press("4")];
+          await tick();
+          closePop();
+          out.push((document.ls.keydown || []).length - before, press("4"), calls);
+          console.log(JSON.stringify(out));
+        """)
+        self.assertEqual(got, [1, True, 0, False, [["/api/agents/a1/model", {"model": "sonnet", "server": None}]]])
 
     def test_long_pasted_text_goes_along_as_a_file(self):
         """Text copied out of a chat can hold whole commands and their output, far past what a message takes."""
@@ -1540,6 +2191,37 @@ class UiTests(unittest.TestCase):
             [False, ["Queued. Sends when the VM is ready.thirdEditCancelSend nowSend it before the other messages", "1 more queued"]],  # a phone has no hover: the tip is shown
             [True, []]])
 
+    def test_a_message_goes_straight_in_once_the_turn_is_over(self):
+        """When Claude's turn is over and only background work runs, a plain message goes in like a
+        normal send, so the button says Send, not Queue. A message that can't go in still queues, and
+        Stop asks first, since it ends the background work too."""
+        got = self.run_js(self.COMPOSER + r"""
+          const btn = () => [AV.c.send.kids[0].attrs["aria-label"] || AV.c.send.kids[0].textContent, AV.c.send.kids[0].attrs.title];
+          const c = composerState("a1"), out = [];
+          a.tasks = [{ id: "t1", state: "running", instructions: "first", created: at(60), started: at(60), live: true, background: 2 }];
+          c.draft = "the code is 1234"; redraw(); out.push(btn());
+          c.attach = [{ name: "a.png" }]; redraw(); out.push(btn()[0]);
+          c.attach = []; c.newBranch = true; redraw(); out.push(btn()[0]);
+          c.newBranch = false; a.model = "opus"; redraw(); out.push(btn()[0]);
+          a.model = null; delete a.tasks[0].background; redraw(); out.push(btn()[0]);
+          a.tasks[0].background = 2; a.tasks.push({ id: "t2", state: "queued", instructions: "then this", created: at(5) });
+          a.queue = ["t2"]; a.deliver = ["t2"]; redraw(); out.push(AV.c.queued.kids[0].kids[0].kids[0].textContent);
+          const asked = [], calls = [];
+          confirmModal = async (title, body) => { asked.push([title, body]); return false; };
+          api = async (m, url) => { calls.push(url); return {}; }; toast = () => {}; loadState = async () => {}; pollAgent = () => {};
+          (async () => {
+            await interruptTask(a); out.push(asked.pop(), calls.length);
+            delete a.tasks[0].background; await interruptTask(a); out.push(asked.length, calls.length);  // nothing in the background: no question
+            console.log(JSON.stringify(out));
+          })();
+        """)
+        self.assertEqual(got, [
+            ["Send", "Claude reads it now. Background work keeps running."],
+            "Queue ↑", "Queue ↑", "Queue ↑", "Queue ↑",
+            "Going in now. Background work keeps running.",
+            ["Stop this task?", "2 background jobs are still running and would be stopped too. What they did so far is kept."], 0,
+            0, 1])
+
     def test_send_now_says_what_happens(self):
         got = self.run_js(self.COMPOSER + r"""
           const q = (id, extra) => Object.assign({ id, state: "queued", instructions: "msg " + id, created: at(5) }, extra);
@@ -1570,7 +2252,8 @@ class UiTests(unittest.TestCase):
             a.tasks[1] = Object.assign({}, a.tasks[1], { state: "delivered", into: "t1", lost: "refused" });
             a.tasks[2] = Object.assign({}, a.tasks[2], { state: "delivered", into: "t1" });
             AV.pane = new Node("div"); SIGS = {}; renderTasks(a);
-            out.push(all(AV.pane).filter((n) => /\btask-state\b/.test(n.className || "") && n.textContent.startsWith("Sent")).map((n) => n.textContent));
+            out.push(all(AV.pane).filter((n) => /^tc( |$)/.test(n.className || "") && find(n, "task-chip").textContent === "Delivered")
+              .map((n) => [find(n, "task-tag").textContent, find(n, "task-tag").attrs.title, find(n, "tc-why")?.textContent || ""]));
             console.log(JSON.stringify(out));
           })();
         """)
@@ -1578,13 +2261,15 @@ class UiTests(unittest.TestCase):
             ["Claude reads it now. Background work keeps running.", "This stops the current task, then sends this message."],
             ["Send it before the other messages", "Send it before the other messages"],
             ["This stops the current task, and its background work too. What it did so far is kept. "
-             "Your message runs next, in the same conversation."],
+             "Your message runs next, in the same conversation. Or cancel, and it waits for the task to end."],
             ["Sent. Claude reads it now. Background work keeps running."],
             [{"deliver_only": True}],  # not asked, so the server must not stop the task
             ["first", "msg t2", "kept start"],
-            ["Sent into task t1 while it ran", "Sent into task t1 while it ran. Claude Code refused it."]])
+            [["Sent into a task", "Sent into task t1 while it ran", ""],
+             ["Sent into a task", "Sent into task t1 while it ran", "Sent into task t1 while it ran. Claude Code refused it."]]])
 
     def test_the_subagent_strip_opens_to_what_each_is_doing(self):
+        """Older runners send no parent ids: still a flat list, one row per job."""
         got = self.run_js(self.COMPOSER + r"""
           a.tasks = [{ id: "t1", state: "running", instructions: "go", created: at(90), started: at(90) }];
           CHAT.a1 = { last: 6, events: [
@@ -1601,16 +2286,263 @@ class UiTests(unittest.TestCase):
           const out = [];
           redraw(); out.push(strip());
           RUNNING_OPEN.add("a1"); renderRunning(a); out.push(strip());
+          out.push(find(AV.c.running, "tree-rows").kids.map((r) => find(r, "tree-branch") ? "child" : "top"));
           a.tasks[0].state = "done"; renderRunning(a); out.push(strip());
           out.push([moved.isAgent, moved.call?.tool, agentCard(moved, {}, true).textContent.slice(0, 18)]);
           console.log(JSON.stringify(out));
         """)
         self.assertEqual(got.pop(), [False, "Bash", "Backgroundsleep 40"])
         self.assertEqual(got, [
-            [False, ["2 subagents and 1 background command running: Explore, ./gradlew test, Writer▼"]],
-            [False, ["2 subagents and 1 background command running: Explore, ./gradlew test, Writer▲",
+            [False, ["Explore, ./gradlew test and Writer runningSubagentsStop task and background work▼"]],
+            [False, ["Explore, ./gradlew test and Writer runningSubagentsStop task and background work▲",
                      "ExploreFind the recipe APISearched Recipe1:02shell./gradlew test0:18WriterWrite docs1:01:40"]],
+            ["top", "top", "top"],
             [True, []]])
+
+    TREE = r"""
+      a.tasks = [{ id: "t1", state: "running", instructions: "go", created: at(300), started: at(300) }];
+      CHAT.a1 = { last: 13, events: [
+        { seq: 1, task: "t1", k: "tool", id: "ag1", tool: "Agent", verb: "Delegated", target: "Find the recipe parser", sub: "Explore", ts: at(72) },
+        { seq: 2, task: "t1", k: "sub", id: "ag1", state: "running", desc: "Find the recipe parser", sub: "Explore", tokens: 18200, ts: at(70) },
+        { seq: 3, task: "t1", k: "tool", id: "ag3", tool: "Agent", verb: "Delegated", target: "Find callers", sub: "Explore", parent: "ag1", ts: at(40) },
+        { seq: 4, task: "t1", k: "sub", id: "ag3", state: "running", desc: "Find callers", sub: "Explore", tokens: 6100, ts: at(39) },
+        { seq: 5, task: "t1", k: "tool", id: "g1", tool: "Grep", verb: "Searched", target: "parseIngredients", parent: "ag3", ts: at(10) },
+        { seq: 6, task: "t1", k: "tool", id: "ag4", tool: "Agent", verb: "Delegated", target: "Check the Gradle setup", sub: "general", parent: "ag1", ts: at(30) },
+        { seq: 7, task: "t1", k: "sub", id: "ag4", state: "completed", desc: "Check the Gradle setup", sub: "general", tokens: 4300, ms: 22000, summary: "JUnit 5", ts: at(8) },
+        { seq: 8, task: "t1", k: "tool", id: "b1", tool: "Bash", verb: "Ran", target: "./gradlew test", bg: true, ts: at(220) },
+        { seq: 9, task: "t1", k: "sub", id: "b1", state: "running", desc: "./gradlew test", ts: at(219) },
+        { seq: 10, task: "t1", k: "tool", id: "ag2", tool: "Agent", verb: "Delegated", target: "Write docs", sub: "Writer", bg: true, ts: at(245) },
+        { seq: 11, task: "t1", k: "sub", id: "ag2", state: "running", desc: "Write docs", sub: "Writer", tokens: 21600, ts: at(3) },
+        { seq: 12, task: "t1", k: "tool", id: "ag5", tool: "Agent", verb: "Delegated", target: "Find the old notes", sub: "Explore", parent: "ag2", ts: at(20) },
+        { seq: 13, task: "t1", k: "sub", id: "ag5", state: "failed", desc: "Find the old notes", sub: "Explore", tokens: 2000, summary: "wiki/ not in the repo", ts: at(5) }] };
+    """
+
+    def test_the_strip_nests_subagents_under_the_one_that_started_them(self):
+        got = self.run_js(self.COMPOSER + self.TREE + r"""
+          const out = [];
+          RUNNING_OPEN.add("a1"); redraw();
+          const head = AV.c.running.kids[0];
+          out.push(head.textContent);
+          out.push(find(AV.c.running, "tree-rows").kids.map((r) => [find(r, "tree-branch")?.textContent || "", find(r, "sdot").className,
+            find(r, "tree-desc").textContent, find(r, "tree-count")?.textContent || "", find(r, "tree-now").textContent]));
+          window.matchMedia = (q) => ({ matches: q === PHONE_QUERY }); redraw();
+          out.push(AV.c.running.kids[0].textContent);
+          console.log(JSON.stringify(out));
+        """)
+        self.assertEqual(got, [
+            "Explore, ./gradlew test and Writer running (+3 nested)52k tokensSubagentsStop task and background work▲",
+            [["", "sdot running", "Find the recipe parser", "+2", "Delegated Check the Gradle setup"],
+             ["├", "sdot running", "Find callers", "", "Searched parseIngredients"],
+             ["└", "sdot done", "Check the Gradle setup", "", "Done: JUnit 5"],
+             ["", "sdot running", "./gradlew test", "", ""],
+             ["", "sdot running", "Write docs", "+1", "Delegated Find the old notes"],
+             ["└", "sdot failed", "Find the old notes", "", "Failed: wiki/ not in the repo"]],
+            "3 running (+3 nested)Stop▲"])
+
+    PANE = r"""
+      a.tasks = [{ id: "t1", state: "running", instructions: "go", created: at(900), started: at(900) }];
+      const ev = [], seq = () => ev.length + 1;
+      const call = (id, target, sub, ts, extra) => ev.push({ seq: seq(), task: "t1", k: "tool", id, tool: "Agent", verb: "Delegated", target, sub, ts: at(ts), ...extra });
+      const sub = (id, state, desc, sub, ts, extra) => ev.push({ seq: seq(), task: "t1", k: "sub", id, state, desc, sub, ts: at(ts), ...extra });
+      call("ag1", "Avatar", "Explore", 220); sub("ag1", "running", "Avatar", "Explore", 200, { summary: "assessing deformation candidates" });
+      call("n1", "Find callers", "Explore", 100, { parent: "ag1" }); sub("n1", "running", "Find callers", "Explore", 90, { last: "Grep" });
+      call("n2", "Read the parser", "Explore", 50, { parent: "n1" }); sub("n2", "running", "Read the parser", "Explore", 40);
+      ev.push({ seq: seq(), task: "t1", k: "tool", id: "b1", tool: "Bash", verb: "Ran", target: "./gradlew test", bg: true, ts: at(300) });
+      sub("b1", "running", "Run the tests", "", 299);
+      call("ag2", "Check every page of the user guide for old screenshots", "Writer", 30);
+      call("ag3", "Skeletal", "general", 20);
+      for (let i = 0; i < 10; i++) { call("d" + i, "Done " + i, "Explore", 800 - i); sub("d" + i, "completed", "Done " + i, "Explore", 600 - i * 60, { summary: `Result ${i}\nmore` }); }
+      call("bad", "Find the old notes", "Explore", 700); sub("bad", "failed", "Find the old notes", "Explore", 30, { summary: "wiki/ not in the repo" });
+      CHAT.a1 = { last: ev.length, events: ev };
+      AV.main = new Node("main"); AV.subs = new Node("aside");
+      globalThis.CSS = { escape: (x) => x };
+      const texts = (n) => n.kids.filter((k) => k.tag).map((k) => k.textContent);
+      const rowsOf = () => find(AV.subs, "subs-list").kids.map((r) => r.className === "subs-row" || r.className === "subs-row nested"
+        ? [r.className, find(r, "sub-mark").className.replace(/mk\d/, "mk"), find(r, "subs-name").kids[0].textContent, find(r, "subs-type").textContent,
+           find(r, "subs-word")?.textContent || "", find(r, "subs-line").textContent, find(r, "subs-when").textContent, r.style.paddingLeft || ""]
+        : r.textContent);
+    """
+
+    def test_the_subagents_pane_lists_active_and_done(self):
+        got = self.run_js(self.COMPOSER + self.PANE + r"""
+          const out = [];
+          SUBS_OPEN.add("a1"); renderSubs(a);
+          out.push(AV.subs.hidden, texts(find(AV.subs, "subs-title")), rowsOf());
+          // Show more adds the next ones in place
+          find(AV.subs, "subs-list").kids.filter((k) => k.className === "show-more").at(-1).fire("click");
+          out.push(SHOWN["subs-d:a1"]);
+          console.log(JSON.stringify(out));
+        """)
+        self.assertEqual(got[0], False)
+        self.assertEqual(got[1], ["Subagents", "×"])
+        self.assertEqual(got[2], [
+            "Active · 6",
+            ["subs-row", "sub-mark mk running", "Avatar", "Explore", "", "assessing deformation candidates", "3:40", ""],
+            ["subs-row nested", "sub-mark mk running", "Find callers", "Explore", "", "Last tool: Grep", "1:40", ""],
+            ["subs-row nested", "sub-mark mk running", "Read the parser", "Explore", "", "Starting", "0:50", "44px"],
+            ["subs-row", "sub-mark mk running", "./gradlew test", "shell", "", "running", "5:00", ""],
+            "Show 2 more (2 not shown)",
+            "Done · 11",
+            ["subs-row", "sub-mark mk failed", "Find the old notes", "Explore", "Failed", "wiki/ not in the repo", "just now", ""],
+            *[["subs-row", "sub-mark mk completed", f"Done {i}", "Explore", "", f"Result {i}", f"{10 - i} min ago", ""] for i in range(9, 2, -1)],
+            "Show 3 more (3 not shown)"])
+        self.assertEqual(got[3], 16)
+
+    def test_the_subagents_pane_cuts_long_names_and_keeps_colors(self):
+        got = self.run_js(self.COMPOSER + self.PANE + r"""
+          SUBS_OPEN.add("a1"); SHOWN["subs-a:a1"] = 8; renderSubs(a);
+          const long = find(AV.subs, "subs-list").kids.find((r) => r.textContent.includes("Writer"));
+          const name = find(long, "subs-name").kids[0];
+          const s = { desc: "Avatar", type: "Explore" };
+          const colors = new Set(Array.from({ length: 40 }, (_, i) => markColor({ desc: "job " + i, type: "Explore" })));
+          // a running one that ends keeps its color
+          const before = markColor(subagentsOf(ev, true).subs.ag1);
+          console.log(JSON.stringify([name.textContent, name.attrs.title, markColor(s) === markColor({ ...s }), markColor(s) === markColor({ desc: "Avatar", type: "Writer" }),
+            colors.size, before === markColor(subagentsOf(ev, false).subs.ag1), subagentsOf(ev, false).subs.ag1.state]));
+        """)
+        self.assertEqual(got[0], "Check every page of the user guide for…")
+        self.assertEqual(got[1], "Check every page of the user guide for old screenshots")
+        self.assertLessEqual(len(got[0]), 40)
+        self.assertEqual(got[2:4], [True, False])
+        self.assertEqual(got[4], 8)  # all 8 colors in use
+        self.assertEqual(got[5:], [True, "stopped"])
+
+    def test_a_progress_summary_is_not_the_result(self):
+        got = self.run_js(r"""
+          const evs = [{ k: "sub", id: "x", state: "running", desc: "d", summary: "reading the parser" },
+            { k: "sub", id: "x", state: "running", desc: "d", summary: "writing the fix" }];
+          const running = subagentsOf(evs, true).subs.x;
+          const done = subagentsOf([...evs, { k: "sub", id: "x", state: "completed", desc: "d" }], true).subs.x;
+          const told = subagentsOf([...evs, { k: "sub", id: "x", state: "completed", desc: "d", summary: "Fixed it" }], true).subs.x;
+          console.log(JSON.stringify([[running.progress, running.summary ?? null], [done.progress, done.summary ?? null], told.summary]));
+        """)
+        self.assertEqual(got, [["writing the fix", None], ["writing the fix", None], "Fixed it"])
+
+    def test_the_subagents_pane_says_when_there_are_none(self):
+        got = self.run_js(self.COMPOSER + r"""
+          AV.main = new Node("main"); AV.subs = new Node("aside");
+          a.tasks = [{ id: "t1", state: "done", instructions: "go" }];
+          CHAT.a1 = { last: 1, events: [{ seq: 1, task: "t1", k: "tool", id: "r1", tool: "Read", verb: "Read", target: "x" }] };
+          SUBS_OPEN.add("a1"); renderSubs(a);
+          console.log(JSON.stringify([find(AV.subs, "subs-list").textContent, subsCount(a)]));
+        """)
+        self.assertEqual(got, ["No subagents in this task yet. Claude starts them for parallel work.", ""])
+
+    def test_the_subagents_pane_covers_the_last_task_when_none_runs(self):
+        got = self.run_js(self.COMPOSER + self.PANE + r"""
+          a.tasks[0].state = "done"; a.tasks.push({ id: "t2", state: "queued", instructions: "next" });
+          SUBS_OPEN.add("a1"); renderSubs(a);
+          console.log(JSON.stringify([subsCount(a), find(AV.subs, "subs-list").kids.filter((k) => k.className === "subs-head").map((k) => k.textContent)]));
+        """)
+        self.assertEqual(got, ["0 working · 17 done", ["Done · 17"]])  # what ran is stopped now
+
+    def test_the_subagents_pane_opens_from_the_strip_more_and_the_header(self):
+        got = self.run_js(self.COMPOSER + self.PANE + r"""
+          const out = [], state = () => [SUBS_OPEN.has("a1"), AV.subs.hidden];
+          redraw();
+          const btn = find(AV.c.running.kids[0], "subs-btn");
+          const e = btn.fire("click"); out.push([btn.textContent, !!e.stopped, ...state(), RUNNING_OPEN.has("a1")]);
+          find(AV.c.running.kids[0], "subs-btn").fire("click"); out.push(state());
+          // More in the tabs
+          let pop = null;
+          openPop = (anchor, node) => { pop = node; }; closePop = () => {};
+          AV.tabs = Object.assign(new Node("div"), { querySelector: () => null }); renderTabs(a);
+          AV.tabs.kids.at(-1).fire("click");
+          const item = pop.kids.at(-1); out.push(item.textContent); item.fire("click"); out.push(state());
+          // the header's second line
+          SUBS_OPEN.delete("a1"); renderSubs(a);
+          AV.head = new Node("div"); AV.sub = new Node("div"); renderHead(a);
+          const meta = find(AV.sub, "subs-meta"); out.push(meta.textContent); meta.fire("click"); out.push(state());
+          // a row shows its top job's card in the chat
+          const opened = []; renderChat = () => opened.push([...OPEN_TOOLS]);
+          AV.chat = Object.assign(new Node("div"), { querySelector: (q) => ({ scrollIntoView() { opened.push(q); } }) });
+          find(AV.subs, "subs-list").kids.find((r) => r.textContent.includes("Read the parser")).fire("click");
+          out.push(opened);
+          console.log(JSON.stringify(out));
+        """)
+        self.assertEqual(got[0], ["Subagents", True, True, False, False])  # the strip itself didn't toggle
+        self.assertEqual(got[1], [False, True])
+        self.assertEqual(got[2], "Subagents6 working · 11 done")
+        self.assertEqual(got[3], [True, False])
+        self.assertEqual(got[4], "6 working · 11 done")
+        self.assertEqual(got[5], [True, False])
+        self.assertEqual(got[6], [["a1"], '[data-key="a1"]'])  # Avatar's card, the first event
+
+    def test_the_subagents_pane_is_a_screen_with_back_on_a_phone(self):
+        got = self.run_js(self.COMPOSER + self.PANE + r"""
+          window.matchMedia = (q) => ({ matches: q === PHONE_QUERY });
+          UI.view = "agent";
+          const out = [];
+          redraw(); out.push(!!find(AV.c.running.kids[0], "subs-btn"));  // no room on the strip: it's under More
+          toggleSubs("a1", true);
+          const back = find(AV.subs, "subs-title").kids[0];
+          out.push([back.className, back.attrs["aria-label"], AV.subs.hidden]);
+          upTarget()(); out.push([SUBS_OPEN.has("a1"), AV.subs.hidden]);
+          toggleSubs("a1", true); find(AV.subs, "subs-title").kids[0].fire("click"); out.push(SUBS_OPEN.has("a1"));
+          // a row closes the screen and shows the card
+          renderChat = () => {}; AV.chat = Object.assign(new Node("div"), { querySelector: () => null });
+          toggleSubs("a1", true); find(AV.subs, "subs-list").kids[1].fire("click"); out.push(SUBS_OPEN.has("a1"));
+          console.log(JSON.stringify(out));
+        """)
+        self.assertEqual(got, [False, ["icon-btn m-back", "Back", False], [False, True], False, False])
+
+    def test_stop_all_asks_before_it_stops_the_task(self):
+        got = self.run_js(self.COMPOSER + self.TREE + r"""
+          redraw();
+          const asked = [], calls = [];
+          confirmModal = async (title, body) => { asked.push(title); return false; };
+          api = async (m, url) => { calls.push(url); return {}; }; toast = () => {}; loadState = async () => {}; pollAgent = () => {};
+          const ev = find(AV.c.running.kids[0], "stop-all").fire("click");
+          await new Promise((r) => setTimeout(r, 0));
+          console.log(JSON.stringify([asked, calls, !!ev.stopped, RUNNING_OPEN.has("a1")]));
+        """)
+        self.assertEqual(got, [["Stop this task?"], [], True, False])  # asked, nothing sent, and the strip didn't toggle
+
+    def test_a_background_job_that_ends_after_the_turn_gets_a_result_card(self):
+        got = self.run_js(self.COMPOSER + r"""
+          globalThis.renderMarkdown = (text) => new Node("#text", text);  // md.js isn't loaded here
+          const t = { id: "t1", state: "running", instructions: "go", created: at(300), started: at(300), background: 2 };
+          a.tasks = [t];
+          const evs = [
+            { seq: 1, task: "t1", k: "tool", id: "ag1", tool: "Agent", verb: "Delegated", target: "Find the recipe parser", sub: "Explore", bg: true, ts: at(250) },
+            { seq: 2, task: "t1", k: "tool", id: "c1", tool: "Read", verb: "Read", target: "Parser.java", parent: "ag1", ts: at(240) },
+            { seq: 3, task: "t1", k: "tool", id: "b1", tool: "Bash", verb: "Ran", target: "./gradlew test", bg: true, ts: at(240) },
+            { seq: 4, task: "t1", k: "sub", id: "x7", state: "completed", desc: "Before the end", bg: true, ts: at(200) },
+            { seq: 5, task: "t1", k: "done", ok: true, turns: 3, ts: at(180) },
+            { seq: 6, task: "t1", k: "sub", id: "ag1", state: "completed", desc: "Find the recipe parser", sub: "Explore", tokens: 18200, ms: 72000,
+              summary: "Found it in `Parser.java`.", ts: at(178) },
+            { seq: 7, task: "t1", k: "sub", id: "b1", state: "failed", desc: "./gradlew test", summary: "BUILD FAILED in 3m 40s", ts: at(20) }];
+          const x = { evs, reqs: [], dels: [], denied: [], asks: [] };
+          const cards = (nodes) => nodes.filter((n) => /\bbg-event\b/.test(n.className));
+          const out = [];
+          let block = taskBlock(a, t, x);
+          out.push(cards(block).map((c) => [c.className, c.kids.filter((k) => k.tag).map((k) => k.textContent)]));
+          out.push(block.at(-1).className);  // still running: the cards sit above "Working for"
+          t.state = "done"; t.finished = at(10); block = taskBlock(a, t, x);
+          out.push(block.slice(-3).map((n) => n.className));  // done: below the end line
+          // the buttons put a message in the box for you to send
+          AV.c.ta.dispatchEvent = () => {};
+          const [ok, bad] = cards(block), btn = (c, i) => find(c, "bg-event-foot").kids[i];
+          btn(ok, 0).fire("click"); out.push(composerState("a1").draft);
+          composerState("a1").draft = ""; btn(bad, 0).fire("click"); out.push(composerState("a1").draft);
+          // Show steps opens the card's steps in place
+          renderChat = () => {}; btn(ok, 1).fire("click"); block = taskBlock(a, t, x);
+          out.push([find(cards(block)[0], "bg-event-steps")?.textContent, find(cards(block)[0], "bg-event-foot").kids[1].textContent]);
+          console.log(JSON.stringify(out));
+        """)
+        first = got[0]
+        self.assertEqual([c[0] for c in first], ["bg-event", "bg-event failed"])
+        ok, bad = first[0][1], first[1][1]
+        self.assertEqual(ok[0][:len("Background job finishedExplore · Find the recipe parser · 1 min 12 s · 18k tokensAutomated")],
+                         "Background job finishedExplore · Find the recipe parser · 1 min 12 s · 18k tokensAutomated")
+        self.assertEqual(ok[1:], ["Found it in `Parser.java`.", "Ask Claude to continueShow steps"])
+        self.assertTrue(bad[0].startswith("Background command failed./gradlew test · 3 min 40 sAutomated"), bad[0])
+        self.assertEqual(bad[1:], ["BUILD FAILED in 3m 40s", "Ask Claude to fix itShow full output"])
+        self.assertEqual(got[1], "working-row")
+        self.assertEqual(got[2], ["meta-line", "bg-event", "bg-event failed"])
+        self.assertEqual(got[3], "Continue with the result of Find the recipe parser")
+        self.assertEqual(got[4], "The background command ./gradlew test failed: fix it")
+        self.assertEqual(got[5], ["ReadParser.java", "Hide steps"])
 
     def test_new_agent_shows_its_shortcut(self):
         mount = r"""
@@ -1704,14 +2636,14 @@ class UiTests(unittest.TestCase):
           const list = secretList(st, cfg);
           const agents = [{ name: "coder", repo: "me/app", agent: "claude", mcp: ["pixellab"] }, { name: "r", profile: "research" }];
           const lib = { pixellab: { secrets: ["PIXELLAB_API_KEY"] } };
-          console.log(JSON.stringify([list.map((s) => s.key), list.map((s) => s.name), secretSummary(list),
+          console.log(JSON.stringify([list.map((s) => s.key), list.map((s) => s.name), list.map((s) => secretUsedBy(s.key, cfg, agents, lib)),
             list.map((s) => secretUsers(s.key, cfg, agents, lib)),
             storedText("pasted", { pasted: null }, ""), storedText("command (not loaded yet)", {}, "pass show gh"), storedText("missing", {}, "")]));
         """)
         self.assertEqual(got[0], ["mcp:PIXELLAB_API_KEY", "agent:claude:CLAUDE_CODE_OAUTH_TOKEN", "panel_token",
                                   "research:CLAUDE_CODE_OAUTH_TOKEN", "token:bot"])  # missing, locked, then set (an optional one isn't missing)
         self.assertEqual(got[1], ["PIXELLAB_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "Panel GitHub token", "CLAUDE_CODE_OAUTH_TOKEN", "GH_TOKEN"])
-        self.assertEqual(got[2], "5 secrets: 1 missing, 1 locked until an agent needs it")
+        self.assertEqual(got[2], ["coder", "coder", "Pull requests page", "r", "coder"])  # the table's Used by column
         self.assertEqual(got[3], ["Used by coder (MCP: pixellab)", "Used by coder", "Used by the Pull requests page", "Used by r", "Used by coder"])
         self.assertEqual(got[4:], ["Pasted, kept in memory", "From the command pass show gh, not read yet", ""])
 
@@ -1844,6 +2776,91 @@ class UiTests(unittest.TestCase):
         self.assertEqual(json_keys, ["pixellab", "extra", "pixel2"])
         self.assertEqual(names, ["pixellab", "pixel2"])
 
+    def test_add_a_server_that_signs_in_with_oauth(self):
+        got = self.run_js("""
+          const all = (n) => [n, ...n.kids.flatMap((k) => k.kids ? all(k) : [])];
+          const sent = [];
+          globalThis.api = async (m, u, body) => { sent.push(body); return { name: body.name, server: { auth: body.auth }, note: "" }; };
+          loadState = async () => {};
+          document.body.kids = []; STATE = { role: "owner", can_save_secrets: true };
+          mcpAddDialog("x", () => {});
+          const nodes = all(document.body), by = (l) => nodes.find((n) => n.attrs["aria-label"] === l);
+          for (const n of nodes) if (["input", "textarea"].includes(n.tag)) n.value = "";
+          by("Sent as").value = "bearer";
+          const type = (l, v) => { by(l).value = v; by(l).fire("input"); };
+          const swOf = (t) => nodes.find((n) => n.className.includes("switch") && n.parent?.textContent.includes(t));
+          const key = swOf("It needs an API key"), oauth = swOf("Sign in with the provider (OAuth)");
+          type("Name", "eleven"); type("URL", "https://api.eleven.example/mcp");
+          key.fire("click"); oauth.fire("click");
+          const exclusive = [key.attrs["aria-checked"], oauth.attrs["aria-checked"]];
+          type("Client ID", " cid-9 ");
+          const oauthRow = oauth.parent;
+          nodes.find((n) => n.tag === "button" && n.textContent === "Local").fire("click");
+          const hiddenForLocal = oauthRow.hidden;
+          nodes.find((n) => n.tag === "button" && n.textContent === "Remote").fire("click");
+          nodes.find((n) => n.tag === "button" && n.textContent === "Add").fire("click");
+          for (let i = 0; i < 4; i++) await Promise.resolve();
+          console.log(JSON.stringify([exclusive, hiddenForLocal, sent]));
+        """)
+        exclusive, hidden_for_local, sent = got
+        self.assertEqual(exclusive, ["false", "true"])  # one way to sign in
+        self.assertTrue(hidden_for_local)  # only a remote server signs in with OAuth
+        self.assertEqual(sent, [{"name": "eleven", "url": "https://api.eleven.example/mcp", "auth": "oauth", "client_id": "cid-9"}])
+
+    def test_the_mcp_library_shows_and_starts_oauth_sign_ins(self):
+        got = self.run_js("""
+          const srv = { type: "http", url: "https://api.eleven.example/mcp", auth: "oauth" };
+          const lib = { a: srv, b: srv, c: srv };
+          const calls = [], opened = [];
+          globalThis.api = async (m, u, body) => { calls.push([m, u, body]);
+            if (u === "/api/policy") return { policy: { permission_mode: "dontAsk", claude_md: "", managed_settings: {} }, mcp_servers: lib, mcp_keys: {} };
+            if (u.endsWith("/sign-in")) return { url: "https://auth.eleven.example/authorize?state=s" };
+            return {}; };
+          window.open = (u, t, f) => opened.push([u, t, f]);
+          const realTimeout = setTimeout; globalThis.setTimeout = (f, ms) => (ms === 2000 ? (f(), {}) : realTimeout(f, ms));
+          let polls = 0;
+          loadState = async () => { if (++polls === 2) STATE.mcp_servers.c.oauth = "signed-in"; };
+          confirmModal = async () => true;
+          STATE = { role: "owner", policy_version: 3, plugins: {}, agents_list: [],
+            mcp_servers: Object.fromEntries([["a", "signed-in"], ["b", "needs-sign-in"], ["c", "signed-out"]].map(([n, oauth]) =>
+              [n, { type: "http", hosts: ["api.eleven.example"], secrets: [], oauth }])) };
+          const main = new Node("main");
+          VIEWS.policy.mount(main);
+          for (let i = 0; i < 4; i++) await Promise.resolve();
+          const P = VIEWS.policy.p, rows = () => P.mcpList.querySelectorAll(".mcp-item").map((r) => r.textContent);
+          const all = (n) => [n, ...n.kids.flatMap((k) => k.kids ? all(k) : [])];
+          const button = (row, t) => all(P.mcpList.querySelectorAll(".mcp-item")[row]).find((n) => n.tag === "button" && n.textContent === t);
+          const first = rows();
+          button(2, "Sign in").fire("click");
+          for (let i = 0; i < 20; i++) await Promise.resolve();
+          const after = rows();
+          button(0, "Sign out").fire("click");
+          for (let i = 0; i < 8; i++) await Promise.resolve();
+          STATE.role = "device";
+          const device = mcpControls({ id: "a1", name: "x", mcp: [] }).map((n) => n.textContent);
+          console.log(JSON.stringify([first, after, opened, calls.filter(([m]) => m === "POST"), device]));
+        """)
+        first, after, opened, posts, device = got
+        self.assertIn("Signed in · refreshes itselfSign out", first[0])
+        self.assertIn("Needs sign-inSign in", first[1])
+        self.assertIn("Not signed inSign in", first[2])
+        self.assertIn("Signed in · refreshes itself", after[2])
+        self.assertEqual(opened, [["https://auth.eleven.example/authorize?state=s", "_blank", "noopener,noreferrer"]])
+        self.assertEqual(posts, [["POST", "/api/mcp/c/sign-in", {}], ["POST", "/api/secrets", {"key": "mcp-oauth:a", "forget": True}]])
+        self.assertIn("Needs sign-in", device[1])  # a paired device sees the state only
+        self.assertNotIn("Sign in", "".join(device))
+
+    def test_secrets_lists_oauth_sign_ins_as_mcp(self):
+        got = self.run_js("""
+          STATE = { mcp_servers: { eleven: { oauth: "needs-sign-in" }, other: { oauth: "signed-out" } } };
+          const row = (key, st) => { const state = secretState(key, st); return [secretKind(key), secretChip({ key, st, state }), !!state.missing, secretAbout(key, {}).name]; };
+          console.log(JSON.stringify([row("mcp-oauth:eleven", "pasted"), row("mcp-oauth:other", "missing"),
+            (STATE.mcp_servers.other.oauth = "signed-in", row("mcp-oauth:other", "saved on this PC"))]));
+        """)
+        self.assertEqual(got, [["mcp", ["Needs sign-in", "warn"], False, "Sign-in for eleven"],
+                               ["mcp", ["Not signed in", ""], False, "Sign-in for other"],  # never Missing: there is nothing to paste
+                               ["mcp", ["Signed in", "ok"], False, "Sign-in for other"]])
+
     def test_agent_links_open_after_showing_where_they_go(self):
         got = self.run_js("""
           const opened = [], asked = [];
@@ -1907,16 +2924,181 @@ class UiTests(unittest.TestCase):
         self.assertEqual(got[1], {"cilly-token": "tok", "cilly-view": "{}"})
         self.assertEqual(got[2], "tok")
 
+    PROJECT_PRELUDE = """
+          const all = (n, out = []) => { if (n instanceof Node) { out.push(n); n.kids.forEach((k) => all(k, out)); } return out; };
+          const buttons = (n) => all(n).filter((x) => x.tag === "button").map((x) => x.textContent);
+          const text = (nodes) => nodes.map((n) => (n instanceof Node ? n.textContent : "")).join("|");
+          const item = (id, text, state) => ({ id, text, state, task: null, agent_id: null, agent: null, created: "" });
+          const p = { id: "p1", name: "Lantern", instructions: "A notes app.", notes: [{ id: "n1", text: "Run pnpm test." }], files: [{ name: "spec.md", size: 2048 }],
+            allow: ["crates.io"], repos: ["me/demo-repo"], route: null, research_agent: "r1", research_auto: false,
+            pending: [{ id: "s1", text: "Redis is on 6379.", agent: "a1", created: "" }, { id: "s2", text: "Use SQLite 3.45.", agent: "a1", created: "" }],
+            defaults: { mcp: [], auto_stop: null, mode: null, image: null, model: null, effort: null } };
+          const coder = { id: "a1", name: "coder", project: "p1", profile: "coding", repo: "me/demo-repo", branch: "agent/wc", pr: "https://github.com/me/demo-repo/pull/7",
+            pr_ci: "passed", summary: "Added per-site ports", status: { key: "waiting" }, tasks: [],
+            backlog: [item("b1", "Show the word count.", "doing"), item("b2", "Export as Markdown.", "open"), item("b3", "Set up pnpm.", "done")] };
+          const fixer = { id: "a2", name: "web-fixer", project: "p1", profile: "coding", repo: "me/plugin-lib", branch: "agent/sync", pr: "", status: { key: "idle" }, tasks: [],
+            backlog: [item("b4", "Sync settings.", "open"), item("b5", "Load test the server.", "open")] };
+          const researcher = { id: "r1", name: "researcher", project: "p1", profile: "research", status: { key: "idle" }, tasks: [] };
+          STATE = { role: "owner", repos: ["me/demo-repo", "me/plugin-lib"], mcp_servers: {}, images: [], projects: [p], agents_list: [coder, fixer, researcher],
+            routes: { standard: "direct", names: [], kinds: {}, tor: {} } };
+          const members = [coder, fixer, researcher];
+          const PRS = [{ repo: "me/demo-repo", number: 7, title: "Add a word count", branch: "agent/wc", url: "https://github.com/me/demo-repo/pull/7", draft: false },
+            { repo: "me/plugin-lib", number: 9, title: "Sync settings", branch: "someone/else", url: "https://github.com/me/plugin-lib/pull/9", draft: true },
+            { repo: "me/other", number: 4, title: "Not ours", branch: "agent/x", url: "https://github.com/me/other/pull/4", draft: false }];
+          PROJECT_PRS.list = PRS;
+          const prs = projectPrs(members);
+          const calls = [], went = [];
+          globalThis.api = async (m, u, b) => { calls.push([m, u, b]); return {}; };
+          globalThis.loadState = async () => {}; globalThis.pollInbox = async () => {};
+          go = (view, o) => { went.push([view, o || {}]); Object.assign(UI, { view, sec: null }, o || {}); };
+          UI.sec = null;
+    """
+
     def test_project_header(self):
-        got = self.run_js("""
-          const p = { id: "p1", name: "Lantern" }, members = [{ id: "a1", name: "coder", status: { key: "running" } }];
-          const text = (role) => { STATE = { role }; return projectHeader(p, members).textContent; };
-          console.log(JSON.stringify([text("owner"), text("device")]));
+        got = self.run_js(self.PROJECT_PRELUDE + """
+          const header = (role) => { STATE.role = role; const h = projectHeader(p, members, prs); return [h.textContent, buttons(h)]; };
+          const owner = header("owner"), device = header("device");
+          console.log(JSON.stringify({ owner, device }));
         """)
-        self.assertIn("coder", got[0])
-        self.assertIn("+ New agent here", got[0])
-        self.assertIn("Delete project", got[0])
-        self.assertNotIn("Delete project", got[1])  # a paired device can't change projects
+        self.assertIn("2 open PRs", got["owner"][0])
+        self.assertIn("+ New agent here", got["owner"][1])
+        self.assertIn("···", got["owner"][1])
+        self.assertNotIn("Delete project", got["owner"][0])  # in the ··· menu now
+        self.assertIn("+ New agent here", got["device"][1])
+        self.assertNotIn("···", got["device"][1])  # a paired device can't change projects
+
+    def test_the_project_summary_counts_and_links(self):
+        got = self.run_js(self.PROJECT_PRELUDE + """
+          const scrolled = [];
+          Node.prototype.scrollIntoView = function () { scrolled.push(Object.keys(IDS).find((k) => IDS[k] === this)); };
+          const sum = projectSummary(p, members, prs), links = sum.kids.filter((k) => k.tag === "button");
+          const words = sum.textContent;
+          for (const b of links) { UI.sec = null; b.fire("click"); }
+          const fromOverview = [went.splice(0), scrolled.splice(0)];
+          UI.sec = "files";
+          links.at(-1).fire("click");
+          const fromFiles = [went.splice(0), scrolled.splice(0)];
+          STATE.role = "device";
+          const ro = projectSummary(p, members, prs);
+          coder.project = researcher.project = null;
+          const bare = projectSummary({ ...p, pending: [] }, [fixer], []).textContent;
+          console.log(JSON.stringify({ words, fromOverview, fromFiles, bare, ro: [ro.textContent, buttons(ro)] }));
+        """)
+        self.assertEqual(got["words"], "3 agents·1 needs you·2 open PRs·4 backlog items·2 suggested notes")
+        # the overview is open: only the backlog switches tabs, the rest scroll to their group
+        self.assertEqual(got["fromOverview"], [[["project", {"projectId": "p1", "sec": "backlog"}]],
+                                               ["proj-agents", "proj-agents", "proj-prs", "proj-pending"]])
+        self.assertEqual(got["fromFiles"], [[["project", {"projectId": "p1", "sec": "overview"}]], ["proj-pending"]])
+        self.assertEqual(got["bare"], "1 agent·2 backlog items")  # no zero counts
+        self.assertEqual(got["ro"], ["3 agents·1 needs you·2 open PRs·4 backlog items·2 suggested notes", []])  # to read on a paired device
+
+    def test_the_project_header_has_a_row_per_agent_with_its_pr(self):
+        got = self.run_js(self.PROJECT_PRELUDE + """
+          const rows = members.map(projectAgentRow);
+          const pr = all(rows[0]).find((n) => n.tag === "a");
+          rows[1].kids[0].fire("click");
+          const empty = projectHeader(p, [], []).textContent;
+          console.log(JSON.stringify({ rows: rows.map((r) => r.textContent), href: pr.attrs.href, dot: all(pr).find((n) => n.className.startsWith("st-dot")).className,
+            went, empty }));
+        """)
+        self.assertEqual(got["rows"], ["coderme/demo-repoWaiting for you · Added per-site portsPR #7· checks passed",
+                                       "web-fixerme/plugin-libIdleNo PR yet", "researcherOpen webIdle"])
+        self.assertEqual((got["href"], got["dot"]), ("https://github.com/me/demo-repo/pull/7", "st-dot ok"))
+        self.assertEqual(got["went"], [["agent", {"agentId": "a2", "tab": "chat"}]])
+        self.assertIn("No agents yet.", got["empty"])
+
+    def test_the_project_menu_renames_and_deletes(self):
+        got = self.run_js(self.PROJECT_PRELUDE + """
+          let pop = null;
+          const log = [];
+          openPop = (anchor, node) => { pop = node; };
+          confirmModal = async (title, body, action) => { log.push([title, action]); return true; };
+          const h = projectHeader(p, members, prs), title = all(h).find((n) => n.tag === "input");
+          title.focus = () => log.push("focus"); title.select = () => log.push("select");
+          all(h).find((n) => n.textContent === "···").fire("click");
+          const items = buttons(pop);
+          all(pop).find((n) => n.textContent === "Rename").fire("click");
+          all(pop).find((n) => n.textContent === "Delete project").fire("click");
+          await new Promise((r) => setTimeout(r, 10));
+          console.log(JSON.stringify({ items, log, calls, went }));
+        """)
+        self.assertEqual(got["items"], ["Rename", "Delete project"])
+        self.assertEqual(got["log"], ["focus", "select", ["Delete Lantern?", "Delete project"]])
+        self.assertEqual(got["calls"], [["POST", "/api/projects/p1/delete", {}]])
+        self.assertEqual(got["went"], [["new", {}]])
+
+    def test_the_project_tabs_start_on_the_overview(self):
+        got = self.run_js(self.PROJECT_PRELUDE + """
+          const tabs = projectPage(p, members, {}, prs)[1];
+          const labels = tabs.kids.map((t) => t.textContent), on = tabs.kids.filter((t) => t.className === "tab on").map((t) => t.textContent);
+          tabs.kids[2].fire("click");
+          UI.sec = "files";
+          const now = projectPage(p, members, {}, prs)[1].kids.filter((t) => t.className === "tab on").map((t) => t.textContent);
+          UI.sec = "nonsense";
+          console.log(JSON.stringify({ labels, on, went, now, fallback: projectTab() }));
+        """)
+        self.assertEqual(got["labels"], ["Overview", "Instructions and notes", "Backlog4", "Files1", "Settings"])
+        self.assertEqual(got["on"], ["Overview"])
+        self.assertEqual(got["went"], [["project", {"projectId": "p1", "sec": "backlog"}]])
+        self.assertEqual(got["now"], ["Files1"])
+        self.assertEqual(got["fallback"], "overview")
+
+    def test_the_project_tab_is_kept_for_a_reload(self):
+        got = self.run_js("""
+          const saved = {};
+          sessionStorage.setItem = (k, v) => { saved[k] = v; }; sessionStorage.getItem = (k) => saved[k] ?? null;
+          globalThis.api = async () => ({ prs: [], errors: [] });
+          renderSidebar = () => {}; renderMobileNav = () => {}; lookBar = () => {}; checkNotify = () => {}; checkPairing = () => {}; applyLook = () => {};
+          const p = { id: "p1", name: "Lantern", instructions: "", notes: [], files: [], allow: [], repos: [], pending: [], defaults: { mcp: [] } };
+          STATE = { role: "owner", repos: [], mcp_servers: {}, images: [], projects: [p], agents_list: [], setup: { done: true }, tools: {} };
+          go("project", { projectId: "p1", sec: "files" });
+          const kept = JSON.parse(saved["cilly-view"]).sec;
+          Object.assign(UI, { view: null, projectId: null, sec: null });
+          route();
+          const after = [UI.view, UI.projectId, UI.sec];
+          go("project", { projectId: "p1" });  // the sidebar's link: the overview
+          console.log(JSON.stringify({ kept, after, fresh: [UI.sec, JSON.parse(saved["cilly-view"]).sec] }));
+        """)
+        self.assertEqual(got, {"kept": "files", "after": ["project", "p1", "files"], "fresh": [None, None]})
+
+    def test_each_project_tab_shows_its_part(self):
+        got = self.run_js(self.PROJECT_PRELUDE + """
+          const tab = (k) => { UI.sec = k; return projectPage(p, members, {}, prs).slice(2); };
+          const over = tab("overview"), review = all(over[1]).filter((n) => n.tag === "a").map((n) => [n.textContent, n.attrs.href]);
+          const notes = tab("notes"), backlog = tab("backlog"), files = tab("files"), settings = tab("settings");
+          PROJECT_PRS.list = null;
+          const loading = text(tab("overview"));
+          PROJECT_PRS.errors = ["me/demo-repo: the panel's token can't see this repository"];
+          const failed = text(tab("overview"));
+          const notesIn = all(over[0]).filter((n) => n.tag === "textarea").map((n) => n.value);
+          console.log(JSON.stringify({ over: text(over), notesIn, overButtons: buttons(over[1]), review, notes: [text(notes), buttons(el("div", {}, ...notes)),
+            all(notes[0]).find((n) => n.tag === "textarea").value], backlog: text(backlog), backlogButtons: buttons(backlog[0]), files: [text(files), buttons(files[0])],
+            settings: [text(settings), buttons(settings[0]), settings[0].kids.map((c) => c.kids.length)], loading, failed }));
+        """)
+        over = got["over"]
+        self.assertEqual(got["notesIn"], ["Redis is on 6379.", "Use SQLite 3.45."])  # to edit before adding
+        for want in ("Suggested notes", "Add to notes", "Export as Markdown.", "Being worked on", "Load test the server.",
+                     "Add a word count", "me/demo-repo #7 · coder · Open · checks passed", "Sync settings", "me/plugin-lib #9 · Draft"):
+            self.assertIn(want, over)
+        self.assertNotIn("Set up pnpm.", over)  # the overview has what's open, the Backlog tab all of it
+        self.assertNotIn("Not ours", over)  # a PR on a repository no agent here works on
+        self.assertEqual(got["overButtons"], ["All items", "Open backlog", "Do now", "Open backlog", "Do now", "Do now", "All PRs"])
+        self.assertEqual(got["review"], [["Review", "https://github.com/me/demo-repo/pull/7"], ["Review", "https://github.com/me/plugin-lib/pull/9"]])
+        self.assertIn("Run pnpm test.", got["notes"][0])
+        self.assertEqual(got["notes"][1], ["Save", "Remove", "Add"])
+        self.assertEqual(got["notes"][2], "A notes app.")
+        self.assertIn("Set up pnpm.", got["backlog"])
+        self.assertIn("Done", got["backlog"])
+        self.assertLess(got["backlog"].index("Show the word count."), got["backlog"].index("Export as Markdown."))  # doing, open, then done
+        self.assertLess(got["backlog"].index("Export as Markdown."), got["backlog"].index("Set up pnpm."))
+        self.assertEqual(got["backlogButtons"], ["Open backlog", "Do now", "Open backlog", "Do now", "Do now"])
+        self.assertEqual((("spec.md" in got["files"][0]), got["files"][1]), (True, ["i", "Remove", "+ Upload files"]))  # i: the (i) with the details
+        for want in ("Defaults for new agents", "Web research", "Answered by", "YOLO mode", "Allowed sites", "Route"):
+            self.assertIn(want, got["settings"][0])
+        self.assertIn("Save sites", got["settings"][1])
+        self.assertEqual(got["settings"][2], [1, 3])  # the defaults in the wide column, research, handoffs and sites beside them
+        self.assertIn("Loading…", got["loading"])
+        self.assertIn("the panel's token can't see this repository", got["failed"])
 
     def test_the_lifecycle_list_and_the_attach_dialog_keep_their_own_styles(self):
         css = read(os.path.join(STATIC, "style.css"))
@@ -2065,26 +3247,494 @@ class UiTests(unittest.TestCase):
         self.assertEqual(got["desk"], [True, "modal-back"])  # a dialog on the PC
         self.assertEqual((got["sheet"], got["anchored"]), ("stack tight attach-sheet", True))  # a bottom sheet on a phone
 
-    def test_the_project_on_a_phone_is_a_list_of_screens(self):
+    def test_export_one_file_or_folder_from_its_row(self):
         got = self.run_js("""
-          const p = { id: "p1", name: "Lantern", instructions: "a\\n\\nb\\nc", notes: [{ id: "n1", text: "x" }], files: [], allow: ["a.io", "b.io"],
-            repos: ["me/app", "me/lib"], pending: [{ id: "n2", text: "Redis", agent: "a1" }], research_agent: "r1", research_auto: false,
-            defaults: { mcp: [], auto_stop: null, mode: null, image: null, model: null, effort: null } };
-          STATE = { role: "owner", repos: ["me/app", "me/lib"], mcp_servers: {}, images: [], projects: [p],
-            agents_list: [{ id: "r1", name: "researcher", profile: "research", tasks: [] }, { id: "a1", name: "coder", project: "p1", tasks: [], status: { key: "idle" } }] };
-          window.matchMedia = () => ({ matches: true });
-          const members = STATE.agents_list.filter((a) => a.project === "p1");
-          const list = projectPhone(p, members, {});
-          const rows = list.at(-1).kids.map((r) => r.textContent);
-          UI.sec = "instructions";
-          const sub = projectPhone(p, members, {});
-          const desk = projectPage(p, members, {})[1].kids.map((col) => col.kids.length);
-          console.log(JSON.stringify({ rows, pending: list[3].textContent.startsWith("Suggested notes · 1"), sub: [sub[1].textContent, sub.at(-1).className], desk }));
+          const all = (n, out = []) => { if (n instanceof Node) { out.push(n); n.kids.forEach((k) => all(k, out)); } return out; };
+          globalThis.setInterval = () => 0;
+          Node.prototype.getBoundingClientRect = () => ({ top: 0, right: 0, bottom: 0, left: 0 });
+          const calls = [];
+          const listing = { "": [{ name: "renders", kind: "dir", size: 0, mtime: 0 }, { name: "report.md", kind: "file", size: 2048, mtime: 0 },
+                                 { name: "passwd", kind: "link", size: 0, mtime: 0 }],
+                            renders: [{ name: "a.png", kind: "file", size: 1024, mtime: 0 }, { name: "b.png", kind: "file", size: 2048, mtime: 0 }] };
+          globalThis.api = async (m, u, b) => {
+            calls.push([m, u, b]);
+            if (u.includes("/files?")) return { entries: listing[decodeURIComponent(u.split("path=")[1])] };
+            return { export: { id: "e9" }, agent: {} };
+          };
+          globalThis.loadState = async () => {};
+          const tick = () => new Promise((r) => setTimeout(r, 0));
+          const a = { id: "a1", name: "coder", running: true, state: "ready", mode: "ephemeral", tasks: [], export_dest: "/home/me/out",
+            exports: [{ id: "e1", what: "outbox", subpath: "renders", state: "done", created: "2026-12-16T10:00:00Z", files: 2, bytes: 3072, dest: "/home/me/out" }] };
+          const view = (role) => {
+            STATE = { role, agents_list: [a], repos: [] }; AV = { id: "a1", pane: new Node("div") }; SIGS = {};
+            Object.assign(FB, { key: "a1", what: "outbox", path: "", sel: null });
+            renderFiles(a);
+            return AV.pane;
+          };
+          let pane = view("owner");
+          await tick(); await tick();
+          const acts = all(pane).filter((n) => n.className.includes("fb-act"));
+          const rowsWithActs = acts.map((b) => b.parent.kids[0].textContent);
+          acts[0].fire("click");
+          const menu = all(POP.node).filter((n) => n.tag === "button").map((n) => n.textContent);
+          all(POP.node).find((n) => n.textContent === "Export…" && n.tag === "button").fire("click");
+          await tick(); await tick();
+          const pop = POP.node, title = find(pop, "title").textContent, keep = !!find(pop, "keep-outbox");
+          const recent = all(pop).filter((n) => n.className.includes("grow ellipsis")).map((n) => n.textContent);
+          all(pop).find((n) => n.tag === "button" && n.textContent === "Export").fire("click");
+          await tick();
+          const posted = calls.find((c) => c[0] === "POST");
+          closePop();
+          acts[1].fire("click");
+          all(POP.node).find((n) => n.textContent === "Export…" && n.tag === "button").fire("click");
+          const fileTitle = find(POP.node, "title").textContent;
+          closePop();
+          pane = view("device");
+          await tick(); await tick();
+          const device = [all(pane).filter((n) => n.className.includes("fb-act")).length, pane.textContent.includes("Export is for your PC")];
+          console.log(JSON.stringify({ rowsWithActs, menu, title, keep, recent, posted, fileTitle, device }));
+          process.exit(0);
         """)
-        self.assertEqual(got["rows"], ["Instructions3 lines›", "Notes1›", "Files0›", "Defaults for new agents2 repos›", "Web researchresearcher›", "Allowed sites2›"])
-        self.assertTrue(got["pending"])
-        self.assertEqual(got["sub"], ["Instructions", "m-foot"])  # Save pinned at the bottom
-        self.assertEqual(got["desk"], [5, 2])  # the PC keeps both columns, the defaults in the wide one
+        self.assertEqual(got["rowsWithActs"], ["renders", "report.md2.0 KiB"])  # not the link
+        self.assertEqual(got["menu"], ["Export…"])
+        self.assertEqual(got["title"], "Export outbox/renders (2 files, 3.0 KiB)")
+        self.assertFalse(got["keep"])  # keeping the whole outbox is for the whole-outbox Export…
+        self.assertIn("outbox/renders", got["recent"][0])
+        self.assertEqual(got["posted"], ["POST", "/api/agents/a1/export", {"what": "outbox", "dest": "/home/me/out", "path": "renders"}])
+        self.assertEqual(got["fileTitle"], "Export outbox/report.md (2.0 KiB)")
+        self.assertEqual(got["device"], [0, True])
+
+    def test_the_project_on_a_phone_is_a_list_of_screens(self):
+        got = self.run_js(self.PROJECT_PRELUDE + """
+          window.matchMedia = () => ({ matches: true });
+          const list = projectPhone(p, members, {}, prs);
+          const rows = list.at(-1).kids.map((r) => r.textContent), head = list[0];
+          list.at(-1).kids[1].fire("click");
+          const sub = projectPhone(p, members, {}, prs);
+          sub[0].kids[0].fire("click");
+          UI.sec = "settings";
+          const settings = projectPhone(p, members, {}, prs);
+          console.log(JSON.stringify({ rows, head: [find(head, "m-back-link").textContent, find(head, "wide-add").textContent, head.textContent.includes("4 backlog items")],
+            sub: [sub[0].textContent, sub[1].textContent, buttons(el("div", {}, ...sub))], went, settings: [settings[1].textContent, buttons(el("div", {}, ...settings)).includes("Save sites")] }));
+        """)
+        self.assertEqual(got["rows"], ["Overview2›", "Instructions and notes1›", "Backlog4›", "Files1›", "Settings›"])
+        self.assertEqual(got["head"], ["← Agents", "+ New agent here", True])
+        self.assertEqual(got["sub"], ["← Lantern", "Instructions and notes", ["← Lantern", "Save", "Remove", "Add"]])
+        self.assertEqual(got["went"], [["project", {"projectId": "p1", "sec": "notes"}], ["project", {"projectId": "p1"}]])
+        self.assertEqual(got["settings"], ["Settings", True])
+
+    BACKLOG_PRELUDE = """
+          const all = (n, out = []) => { if (n instanceof Node) { out.push(n); n.kids.forEach((k) => all(k, out)); } return out; };
+          const buttons = (n) => all(n).filter((x) => x.tag === "button").map((x) => x.textContent);
+          const item = (id, text, state, extra) => ({ id, text, state, task: null, agent_id: null, agent: null, created: "", ...extra });
+          const p = { id: "p1", name: "Lantern", instructions: "", notes: [], files: [], allow: [], repos: [], pending: [], defaults: { mcp: [] } };
+          const coder = { id: "a1", name: "coder", project: "p1", profile: "coding", state: "ready", running: true, tasks: [],
+            backlog_pending: [{ id: "s1", text: "Add a dark theme.", agent: "a1", created: "" }],
+            backlog: [item("b1", "Open one", "open"), item("b2", "Being done", "doing", { task: "t1", agent_id: "a1" }), item("b3", "Old", "done"),
+              item("b4", "Says done", "check", { agent_id: "a1" })] };
+          const helper = { id: "a2", name: "helper", project: "p1", profile: "coding", state: "ready", running: true, tasks: [],
+            backlog: [item("b5", "By the other", "doing", { task: "t2", agent_id: "a2" }), item("b6", "Helper's open one", "open")] };
+          const loner = { id: "a3", name: "loner", profile: "coding", state: "ready", running: true, tasks: [], backlog: [item("b7", "Alone", "open")] };
+          STATE = { role: "owner", repos: [], mcp_servers: {}, images: [], projects: [p], agents_list: [coder, helper, loner,
+            { id: "r1", name: "researcher", project: "p1", profile: "research", tasks: [] }] };
+          const calls = [];
+          globalThis.api = async (m, u, b) => { calls.push([m, u, b]); return {}; };
+          globalThis.loadState = async () => {}; globalThis.pollInbox = async () => {};
+    """
+
+    def test_the_project_backlog_is_an_overview_per_agent(self):
+        got = self.run_js(self.BACKLOG_PRELUDE + """
+          const grouped = (nodes) => el("div", {}, ...nodes).kids.map((g) => [g.kids[0].kids[0].textContent, buttons(g.kids[0]),
+            all(g).filter((n) => n.className.includes("backlog-row")).map((r) => [r.kids[0].kids[0].textContent, buttons(r)])]);
+          const body = el("div", {}, ...backlogOverview(p, true));
+          const groups = grouped(backlogOverview(p, true)), full = grouped(projectParts(p, {}).backlog.body);
+          const inputs = all(body).filter((n) => n.tag === "input").length;
+          all(body).find((x) => x.textContent === "Do now").fire("click");
+          await new Promise((r) => setTimeout(r));
+          const count = projectTabs(p).kids[2].textContent;
+          STATE.role = "device";
+          const ro = el("div", {}, ...projectReadParts(p).backlog.body);
+          console.log(JSON.stringify({ groups, full, inputs, count, calls, ro: buttons(ro),
+            empty: [el("div", {}, ...backlogOverview({ id: "p9" }, true)).textContent, el("div", {}, ...backlogOverview({ id: "p9" }, true, true)).textContent] }));
+        """)
+        # the overview: each member's open and doing items under its name (what's being done first), not the done or checked ones,
+        # and not the research agent or an agent in no project
+        self.assertEqual(got["groups"], [["coder", ["Open backlog"], [["Being done", []], ["Open one", ["Do now"]]]],
+                                         ["helper", ["Open backlog"], [["By the other", []], ["Helper's open one", ["Do now"]]]]])
+        # the Backlog tab: all of them, done and checked ones last
+        self.assertEqual(got["full"], [["coder", ["Open backlog"], [["Being done", []], ["Open one", ["Do now"]], ["Says done", []], ["Old", []]]],
+                                       ["helper", ["Open backlog"], [["By the other", []], ["Helper's open one", ["Do now"]]]]])
+        self.assertEqual((got["inputs"], got["count"]), (0, "Backlog4"))  # no add box: items belong to an agent
+        self.assertEqual(got["calls"], [["POST", "/api/agents/a1/backlog/b1/do-now", {}]])
+        self.assertEqual(got["ro"], ["Open backlog", "Open backlog"])  # a paired device reads it, no Do now
+        self.assertEqual(got["empty"], ["Nothing open.", "No backlog items yet."])
+
+    def test_a_long_backlog_is_paged(self):
+        got = self.run_js(self.BACKLOG_PRELUDE + """
+          coder.backlog = Array.from({ length: 25 }, (_, i) => item(`${i}`.padStart(8, "0"), `item ${i}`, "open"));
+          const nodes = backlogList(coder, true);
+          const over = backlogOverview(p, true)[0].kids[1];
+          console.log(JSON.stringify([all(nodes[0]).filter((n) => n.className.includes("backlog-row")).length, nodes[0].kids.at(-1).textContent,
+            over.kids.at(-1).textContent]));
+        """)
+        self.assertEqual(got, [20, "Show 5 more (5 not shown)", "Show 5 more (5 not shown)"])
+
+    def test_the_backlog_tab_on_an_agent(self):
+        got = self.run_js(self.BACKLOG_PRELUDE + """
+          const tabBar = () => Object.assign(new Node("div"), { querySelector: () => null });
+          AV = { id: "a3", tabs: tabBar(), pane: new Node("div") };
+          UI.tab = "chat";
+          let pop = null;
+          openPop = (anchor, node) => { pop = node; };
+          const moreLabels = () => { AV.tabs.kids.at(-1).fire("click"); return pop.kids.map((k) => find(k, "grow").kids[0].textContent); };
+          renderTabs(loner);
+          const tabs = moreLabels();
+          AV.tabs = tabBar();
+          renderTabs(STATE.agents_list[3]);
+          const research = moreLabels();
+          AV = { id: "a1", pane: new Node("div") };
+          renderBacklog(coder);
+          const head = [AV.pane.kids[0].kids[0].textContent, all(AV.pane.kids[0].kids[2]).some((n) => n.tag === "input")];
+          const rows = all(AV.pane).filter((n) => n.className.includes("backlog-row")).map((r) => [r.kids[0].kids[0].textContent, buttons(r)]);
+          const suggested = all(AV.pane).find((n) => n.className.includes("note-pending"));
+          all(AV.pane).find((x) => x.textContent === "Do now").fire("click");
+          await new Promise((r) => setTimeout(r));
+          AV.backlogIn.input.value = "Write the docs.";
+          AV.backlogIn.add();
+          await new Promise((r) => setTimeout(r));
+          STATE.role = "device";
+          renderBacklog(coder);
+          console.log(JSON.stringify({ tabs, research, head, rows, suggested: buttons(suggested), calls,
+            device: [buttons(AV.pane), AV.pane.textContent.includes("Changed on your PC."), AV.pane.textContent.includes("Add a dark theme.")] }));
+        """)
+        self.assertEqual(got["tabs"], ["Logs", "Backlog", "Subagents"])  # under More; an agent in no project has one too
+        self.assertNotIn("Backlog", got["research"])
+        self.assertEqual(got["head"], ["Backlog", True])  # the add box on top
+        self.assertEqual(got["rows"], [["Says done", ["Reopen", "Confirm"]], ["Being done", ["coder", "Reopen", "Done"]],
+                                       ["Open one", ["Remove", "Done", "Do now"]], ["Old", ["Remove", "Reopen"]]])  # the done one folded away
+        self.assertEqual(got["suggested"], ["Dismiss", "Add to backlog"])
+        self.assertEqual(got["calls"], [["POST", "/api/agents/a1/backlog/b1/do-now", {}], ["POST", "/api/agents/a1/backlog", {"text": "Write the docs."}]])
+        self.assertEqual(got["device"], [[], True, False])  # read only, no suggestions to decide
+
+    def test_backlog_items_in_the_inbox(self):
+        got = self.run_js(self.BACKLOG_PRELUDE + """
+          window.matchMedia = () => ({ matches: false });
+          const base = { kind: "backlog", project: "p1", agent: "a1", created: "", text: "Add a dark theme." };
+          const card = (it) => { const c = inboxCard(it); return [c.kids[0].textContent, c.kids[1].textContent, buttons(c)]; };
+          const out = [card({ ...base, id: "s1", key: "backlog:a1:s1", check: false }), card({ ...base, id: "b4", key: "backlog:a1:b4", check: true })];
+          all(inboxCard({ ...base, id: "b4", check: true })).find((x) => x.textContent === "Confirm").fire("click", { stopPropagation() {} });
+          await new Promise((r) => setTimeout(r));
+          STATE.role = "device";
+          out.push(card({ ...base, id: "s1", check: false }));
+          console.log(JSON.stringify({ out, calls }));
+        """)
+        self.assertEqual([o[1:] for o in got["out"]], [["Add to its backlog?", ["Dismiss", "Add"]], ["coder says it did this", ["Reopen", "Confirm"]],
+                                                     ["Add to its backlog?", ["Review"]]])
+        self.assertTrue(got["out"][0][0].startswith("Backlog"))
+        self.assertIn("coder", got["out"][0][0])
+        self.assertEqual(got["calls"][0], ["POST", "/api/agents/a1/backlog/b4/done", {}])
+
+    SCHED_PRELUDE = BACKLOG_PRELUDE + """
+          const sched = (extra) => ({ id: "s1", name: "Digest", agent: "a1", prompt: "Write it.", kind: "daily", at: "06:00", enabled: true,
+            last_run: null, created: "", by: "you", next_text: "tomorrow at 06:00", ...extra });
+    """
+
+    def test_the_words_for_each_kind_of_schedule(self):
+        got = self.run_js(self.SCHED_PRELUDE + """
+          const all4 = [sched(), sched({ kind: "weekly", day: 0, at: "09:30" }), sched({ kind: "weekly", day: 6 }), sched({ kind: "every", hours: 12 }),
+            sched({ kind: "every", hours: 1 }), sched({ kind: "once", time: "2026-12-16T17:00:00Z", time_text: "Dec 16 at 18:00" })];
+          console.log(JSON.stringify([all4.map(scheduleWords), scheduleNext(sched()), scheduleNext(sched({ enabled: false })),
+            scheduleNext(sched({ kind: "once", enabled: false, last_run: "2026-12-16T17:00:05Z", next_text: null })), scheduleLast(sched())]));
+        """)
+        self.assertEqual(got, [["Daily at 06:00", "Mondays at 09:30", "Sundays at 06:00", "Every 12 hours", "Every hour", "Once, Dec 16 at 18:00"],
+                               "Next tomorrow at 06:00", "Off", "Done", "Not run yet"])
+
+    def test_the_schedules_tab_lists_them_and_acts_right_away(self):
+        got = self.run_js(self.SCHED_PRELUDE + """
+          globalThis.api = async (m, u, b) => { calls.push([m, u, b]); return { schedules: SCHED.list }; };
+          VIEWS.settings.p = {};
+          const T = schedulesTab();
+          VIEWS.settings.p.schedules = T;
+          T.render();
+          const loading = T.node.textContent;
+          Object.assign(SCHED, { loaded: true, zone: "CET", list: [sched(), sched({ id: "s2", name: "Heap check", agent: "a2", kind: "once",
+            time_text: "today at 18:00", by: "helper", error: "its agent was deleted", enabled: false })] });
+          T.render();
+          const rows = all(T.node).filter((n) => n.className === "set-row");
+          const text = rows.map((r) => r.textContent);
+          all(rows[0]).find((n) => n.textContent === "Run now").fire("click");
+          await new Promise((r) => setTimeout(r));
+          const empty = schedulesTab(); SCHED.list = []; SIGS.schedulesTab = null; empty.render();
+          console.log(JSON.stringify([loading, buttons(rows[0]), text, calls.map((c) => c.slice(0, 2)), empty.node.textContent.includes("No schedules yet")]));
+        """)
+        self.assertEqual(got[0], "Loading…")
+        self.assertEqual(got[1], ["Run now", "Edit", "Delete", ""])  # and the switch
+        self.assertIn("Digest", got[2][0])
+        self.assertIn("coder · Daily at 06:00 · Next tomorrow at 06:00", got[2][0])
+        self.assertIn("helper · Once, today at 18:00 · Off", got[2][1])
+        self.assertIn("Asked for by helper.", got[2][1])
+        self.assertIn("Failed: its agent was deleted", got[2][1])
+        self.assertEqual(got[3], [["POST", "/api/schedules/s1/run-now"]])
+        self.assertTrue(got[4])
+
+    def test_the_schedule_form_sends_what_applies(self):
+        got = self.run_js(self.SCHED_PRELUDE + """
+          globalThis.api = async (m, u, b) => { calls.push([m, u, b]); return { schedules: [] }; };
+          scheduleDialog(null, "a2");
+          const modal = document.body.kids.at(-1);
+          const inputs = all(modal).filter((n) => ["input", "select", "textarea"].includes(n.tag));
+          const [agent, name, prompt, kind] = inputs;
+          const fields = all(modal).filter((n) => n.className === "field");
+          const shown = () => fields.filter((f) => !f.hidden).map((f) => f.kids[0].textContent);
+          const out = [agent.value, shown()];
+          kind.value = "weekly"; kind.fire("change"); out.push(shown());
+          kind.value = "every"; kind.fire("change"); out.push(shown());
+          kind.value = "once"; kind.fire("change"); out.push(shown());
+          name.value = " Heap check "; prompt.value = "Check the heap.";
+          all(modal).find((n) => n.textContent === "Add schedule").fire("click");
+          await new Promise((r) => setTimeout(r));
+          console.log(JSON.stringify([out, calls]));
+        """)
+        self.assertEqual(got[0], ["a2", ["Agent", "Name", "Message", "Repeat", "Time"], ["Agent", "Name", "Message", "Repeat", "Day", "Time"],
+                                  ["Agent", "Name", "Message", "Repeat", "Every how many hours"], ["Agent", "Name", "Message", "Repeat", "Date", "Time"]])
+        self.assertEqual(got[1][0][:2], ["POST", "/api/schedules"])
+        self.assertEqual({k: got[1][0][2][k] for k in ("agent", "name", "prompt", "kind", "enabled")},
+                         {"agent": "a2", "name": "Heap check", "prompt": "Check the heap.", "kind": "once", "enabled": True})
+
+    def test_schedules_in_the_agent_menu_the_tasks_tab_and_the_inbox(self):
+        got = self.run_js(self.SCHED_PRELUDE + """
+          const a = STATE.agents_list[0];
+          const owner = agentMenu(a).textContent.includes("Schedule a message…");
+          STATE.role = "device";
+          const device = agentMenu(a).textContent.includes("Schedule a message…");
+          STATE.role = "owner";
+          const row = taskRow(a, { id: "t1", state: "done", created: "2026-12-15T06:00:01Z", instructions: "Write it.", schedule: "Digest" }).textContent;
+          const it = { kind: "schedule", key: "sched:a1:p1", id: "p1", agent: "a1", created: "", time: "2026-12-15T17:00:00Z", when_text: "today at 18:00", text: "Check the heap." };
+          const card = inboxCard(it);
+          const out = [owner, device, row.includes("Scheduled: Digest"), itemTitle(it), card.textContent.includes("Check the heap."), buttons(card), KIND.schedule];
+          all(card).find((x) => x.textContent === "Approve").fire("click", { stopPropagation() {} });
+          await new Promise((r) => setTimeout(r));
+          STATE.role = "device";
+          out.push(buttons(inboxCard(it)));
+          console.log(JSON.stringify([out, calls]));
+        """)
+        self.assertEqual(got[0], [True, False, True, "coder wants to wake today at 18:00", True, ["Dismiss", "Approve"], ["Follow-up", "accent"], ["Review"]])
+        self.assertEqual(got[1], [["POST", "/api/agents/a1/schedule-proposals/p1/approve", {}]])
+
+    def test_a_handoff_in_the_inbox_the_review_page_and_the_agent_tabs(self):
+        got = self.run_js(self.BACKLOG_PRELUDE + """
+          const files = [{ path: "report.md", size: 2048 }, { path: "notes/todo.txt", size: 11 }];
+          const it = { kind: "handoff", key: "hand:a1:h1", id: "h1", agent: "a1", created: "", to: "a2", reply_to: null,
+            why: "It owns the parser.", message: "Check it.", reply: true, files };
+          const rep = { ...it, key: "hand:a2:h2", id: "h2", agent: "a2", to: "a1", reply_to: "h1", why: "", message: "", reply: false,
+            files: [{ path: "reply.md", size: 9 }] };
+          globalThis.api = async (m, u, b) => { calls.push([m, u, b]); return m === "GET" ? { files: [{ path: "report.md", content: "# Report" }] } : {}; };
+          const card = inboxCard(it);
+          const out = [itemTitle(it), itemSummary(it), buttons(card), KIND.handoff, itemTitle(rep), buttons(inboxCard(rep))];
+          Object.assign(INBOX, { items: [], loaded: true });
+          VIEWS.review.p = { inner: el("div"), key: null };
+          const parts = [el("div"), el("div"), el("h1"), el("div")];
+          const acts = reviewHandoff(it, parts);
+          const page = el("div", {}, ...parts);
+          const sel = all(page).find((x) => x.tag === "select");
+          out.push(all(sel).filter((x) => x.tag === "option").map((x) => x.textContent), sel.value, page.textContent.includes("report.md (2.0 KiB)"),
+            page.textContent.includes("Why"), page.textContent.includes("Asked for."), acts.map((b) => b.textContent));
+          sel.value = "a3";
+          acts[1].fire("click");
+          await new Promise((r) => setTimeout(r));
+          const rparts = [el("div"), el("div"), el("h1"), el("div")];
+          const racts = reviewHandoff(rep, rparts);
+          out.push(all(el("div", {}, ...rparts)).some((x) => x.tag === "select"));
+          racts[0].fire("click");
+          await new Promise((r) => setTimeout(r));
+          out.push(taskRow(STATE.agents_list[1], { id: "t1", state: "done", created: "", instructions: "Handoff h1", from_agent: "a1" }).textContent.includes("From coder"));
+          out.push(["waiting", "sent", "replied", "dismissed"].map((st) => all(handoffRow(STATE.agents_list[0], { id: "h1", kind: "send", to: "a2", why: "x", files, state: st, created: "" }))
+            .filter((x) => x.tag === "button").map((x) => x.textContent).join()));
+          console.log(JSON.stringify([out, calls.filter((c) => c[0] === "POST")]));
+        """)
+        self.assertEqual(got[0], ["coder wants to send 2 files to helper", "It owns the parser.", ["Dismiss", "Review"], ["Handoff", "accent"],
+                                  "helper replies to coder", ["Dismiss", "Review"], ["helper", "loner"], "a2", True, True, True,
+                                  ["Dismiss", "Approve"], False, True, ["Review", "", "", ""]])
+        self.assertEqual(got[1], [["POST", "/api/agents/a1/handoffs/h1/approve", {"to": "a3"}], ["POST", "/api/agents/a2/handoffs/h2/dismiss", {}]])
+
+    def test_roles_show_in_the_header_the_sidebar_and_the_project_rows(self):
+        got = self.run_js(self.BACKLOG_PRELUDE + """
+          Object.assign(coder, { role: "Reviewer", role_note: "Reviews every PR.", repo: "me/app", branch: "agent/x", mode: "persistent" });
+          STATE.egress_ports = [443];
+          const popped = [];
+          openPop = (anchor, node) => popped.push(node);
+          const head = () => { AV = { id: "a1", head: new Node("div"), sub: new Node("div") }; SIGS = {}; renderHead(coder);
+            return [AV.head.kids.slice(0, 3).map((k) => [k.className, k.textContent]), AV.sub.kids.slice(0, 1).map((k) => k.className)]; };
+          const out = [head()];
+          const chip = AV.head.kids[1];
+          out.push(chip.attrs.title);
+          chip.fire("click");
+          const fields = all(popped[0]).filter((n) => n.tag === "input");
+          out.push(fields.map((f) => [f.value, f.attrs.maxlength, f.attrs.placeholder]));
+          fields[0].value = " Lead reviewer "; fields[0].fire("change");
+          await new Promise((r) => setTimeout(r));
+          out.push(head()[0].map((k) => k[0]).includes("role-chip"));
+          window.matchMedia = () => ({ matches: true }); out.push(head()[1]); window.matchMedia = () => ({ matches: false });
+          const tag = (a, opts) => all(sidebarRow(a, opts)).filter((n) => n.className.includes("sb-ptag")).map((n) => [n.textContent, n.attrs.title]);
+          out.push(tag(coder, { tag: true, compact: true }), tag(helper, { tag: true, compact: true }), tag(coder, { member: true, compact: true }));
+          out.push(all(projectAgentRow(coder)).filter((n) => n.className === "role-chip").map((n) => n.textContent), all(projectAgentRow(helper)).some((n) => n.className === "role-chip"));
+          console.log(JSON.stringify([out, calls]));
+        """)
+        self.assertEqual(got[0], [
+            [[["name", "coder"], ["role-chip", "Reviewer"], ["br-chip", "me/app · agent/x"]], []],
+            "Reviews every PR. Click to change the role.",
+            [["Reviewer", 40, "Role, such as Reviewer"], ["Reviews every PR.", 200, "What it does, in one line"]],
+            True, ["role-chip"],
+            [["Reviewer", "Reviews every PR. · Lantern"]], [["Lantern", "Lantern"]], [],
+            ["Reviewer"], False])
+        self.assertEqual(got[1], [["POST", "/api/agents/a1/organize", {"role": "Lead reviewer"}]])
+
+    def test_new_agent_takes_a_role_and_links_to_whos_who(self):
+        got = self.run_js(r"""
+          document.createElementNS = (ns, t) => new Node(t);
+          Node.prototype.querySelector = () => new Node("div");
+          STATE = { agents_list: [{ id: "a1", name: "coder", profile: "coding", role: "Reviewer", tasks: [] }, { id: "a2", name: "helper", profile: "coding", tasks: [] },
+              { id: "r1", name: "finder", profile: "research", tasks: [] }], projects: [], repos: [], speech: { enabled: false }, mcp_servers: {}, presets: {},
+            images: [], vm_defaults: {}, setup: { steps: [], claude: "pasted" }, tools: { qemu: 1, "qemu-img": 1, kvm: 1, bwrap: 1 } };
+          Object.defineProperty(globalThis, "navigator", { value: { platform: "Linux" }, configurable: true });
+          VIEWS.new.mount(new Node("main")); VIEWS.new.update(true);
+          const P = VIEWS.new.p, out = [];
+          out.push(P.role.attrs.maxlength, P.roleNote.attrs.maxlength, !!P.roleRow.hidden, P.who.hidden, P.whoLine.textContent);
+          let body = null, went = null;
+          api = async (m, path, b) => { body = b; return { id: "abcd1234" }; };
+          loadState = async () => {}; go = (v) => { went = v; };
+          P.inject = { get: async () => null, clear() {} };
+          P.role.value = "Reviewer"; P.role.fire("input"); P.roleNote.value = "Reviews every PR."; P.roleNote.fire("input");
+          await create();
+          out.push(body.role, body.role_note, NEW.role, NEW.roleNote);
+          NEW.profile = "research"; VIEWS.new.update(true);
+          out.push(!!P.roleRow.hidden);
+          await create();
+          out.push("role" in body);
+          P.who.fire("click");
+          out.push(went);
+          console.log(JSON.stringify(out));
+        """)
+        self.assertEqual(got, [40, 200, False, False, "2 coding agents, 1 with a role", "Reviewer", "Reviews every PR.", "", "", True, False, "team"])
+
+    def test_whos_who_lists_the_coding_agents_and_edits_their_roles(self):
+        got = self.run_js(self.BACKLOG_PRELUDE + """
+          Object.assign(coder, { role: "Reviewer", role_note: "Reviews every PR.", pr: "https://github.com/me/app/pull/7" });
+          STATE.agents_list.push({ id: "a4", name: "gone", profile: "coding", archived: true, tasks: [] });
+          const main = new Node("main");
+          VIEWS.team.mount(main); VIEWS.team.update();
+          const list = VIEWS.team.p.list;
+          const rows = list.kids.map((r) => [r.kids[0].textContent, all(r).filter((n) => n.tag === "input").map((n) => n.value), r.kids[2].textContent]);
+          const before = list.redraws;
+          VIEWS.team.update();
+          const same = list.redraws === before;
+          const note = all(list.kids[2]).filter((n) => n.tag === "input")[1];
+          note.value = "Owns the event parser"; note.fire("change");
+          await new Promise((r) => setTimeout(r));
+          console.log(JSON.stringify([main.textContent.includes("Who's who"), rows, same, calls]));
+        """)
+        self.assertEqual(got[0], True)
+        self.assertEqual([r[0] for r in got[1]], ["lonerNo project · Stopped", "coderLantern · Stopped", "helperLantern · Stopped"])  # no research or archived agents
+        self.assertEqual([r[1] for r in got[1]], [["", ""], ["Reviewer", "Reviews every PR."], ["", ""]])
+        self.assertEqual([r[2] for r in got[1]][0], "No PR yet")
+        self.assertIn("#7", got[1][1][2])
+        self.assertTrue(got[2])
+        self.assertEqual(got[3], [["POST", "/api/agents/a2/organize", {"role_note": "Owns the event parser"}]])
+
+    def test_a_new_agent_request_in_the_inbox_and_its_review_page(self):
+        got = self.run_js(self.BACKLOG_PRELUDE + """
+          STATE.repos = ["me/app", "me/web"];
+          const it = { kind: "new_agent", key: "newagent:a1:n1", id: "n1", agent: "a1", created: "", name: "reviewer", role: "Reviewer",
+            role_note: "Reviews every PR.", why: "Nobody reviews the PRs.", repo: "me/web", for_project: "p1", instructions: "Review only." };
+          const out = [itemTitle(it), itemSummary(it), buttons(inboxCard(it)), KIND.new_agent];
+          Object.assign(INBOX, { items: [], loaded: true });
+          VIEWS.review.p = { inner: el("div"), key: null };
+          const parts = [el("div"), el("div"), el("h1"), el("div")];
+          const acts = reviewNewAgent(it, parts);
+          const page = el("div", {}, ...parts), fields = all(page).filter((n) => ["input", "select", "textarea"].includes(n.tag));
+          out.push(fields.map((f) => [f.attrs["aria-label"], f.value]), page.textContent.includes("Nobody reviews the PRs."), acts.map((b) => b.textContent));
+          fields[0].value = "pr-reviewer"; fields[3].value = ""; fields[4].value = "";
+          acts[1].fire("click");
+          await new Promise((r) => setTimeout(r));
+          acts[0].fire("click");
+          await new Promise((r) => setTimeout(r));
+          STATE.role = "device";
+          const dparts = [el("div"), el("div"), el("h1"), el("div")];
+          out.push(buttons(inboxCard(it)), reviewNewAgent(it, dparts).map((n) => n.textContent),
+            all(el("div", {}, ...dparts)).filter((n) => n.tag === "input").every((n) => n.disabled));
+          console.log(JSON.stringify([out, calls]));
+        """)
+        self.assertEqual(got[0], ["coder asks for a new agent: Reviewer", "Nobody reviews the PRs.", ["Dismiss", "Review"], ["New agent", "lavender"],
+                                  [["Name", "reviewer"], ["Role", "Reviewer"], ["What it does", "Reviews every PR."], ["Repository", "me/web"],
+                                   ["Project", "p1"], ["Instructions", "Review only."]], True, ["Dismiss", "Create"],
+                                  ["Review"], ["Decide it from your PC."], True])
+        self.assertEqual(got[1], [["POST", "/api/agents/a1/new-agents/n1/create", {"name": "pr-reviewer", "role": "Reviewer", "role_note": "Reviews every PR.",
+                                                                                    "repo": None, "project": None, "instructions": "Review only."}],
+                                  ["POST", "/api/agents/a1/new-agents/n1/dismiss", {}]])
+
+    def test_handoffs_without_review_are_a_project_switch_for_the_owner(self):
+        got = self.run_js(self.PROJECT_PRELUDE + """
+          const asked = [];
+          confirmModal = async (title) => { asked.push(title); return true; }; toast = () => {};
+          const handoffs = (q) => { UI.sec = "settings"; return el("div", {}, ...projectPage(q, members, {}, prs).slice(2)); };
+          const card = (page) => all(page).find((n) => n.className === "card flush" || n.className === "card flush yolo-on" ? n.textContent.startsWith("Handoffs") : false);
+          STATE.yolo_rounds = 3;
+          const off = card(handoffs(p));
+          const label = all(off).find((n) => n.tag === "label"), b = all(label).find((n) => n.tag === "button");
+          const out = [off.className, label.textContent, b.attrs["aria-checked"]];
+          b.fire("click");
+          await new Promise((r) => setTimeout(r));
+          out.push(asked, calls.filter((c) => c[0] === "POST"));
+          const paused = card(handoffs({ ...p, handoff_auto: true, handoff_paused: true, handoff_rounds: 3 }));
+          out.push(paused.className, paused.textContent.includes("Paused after 3 rounds without review. New handoffs wait in the inbox until you message an agent here."));
+          STATE.yolo_rounds = null;
+          out.push(card(handoffs({ ...p, handoff_auto: true })).textContent.includes("There's no round limit in Settings"));
+          const parts = projectReadParts({ ...p, handoff_auto: true });
+          STATE.role = "device";
+          const ro = el("div", {}, ...projectPageReadOnly({ ...p, handoff_auto: true }, members, prs));
+          out.push(el("div", {}, ...parts.handoffs.body).textContent, all(card(ro)).some((n) => n.attrs?.role === "switch"));
+          console.log(JSON.stringify(out));
+        """)
+        self.assertEqual(got[0], "card flush")
+        self.assertEqual(got[1], "Agents here may hand work to each other without my review"
+                                 "Only between coding agents in this project. Their files are still checked, and after 3 rounds in a row the next handoff waits for you.")
+        self.assertEqual(got[2], "false")
+        self.assertEqual(got[3], ["Let agents here hand work to each other?"])
+        self.assertEqual(got[4], [["POST", "/api/projects/p1", {"handoff_auto": True}]])
+        self.assertEqual(got[5:8], ["card flush yolo-on", True, True])
+        self.assertEqual(got[8:], ["Without my reviewOn", False])
+
+    def test_a_handoff_sent_without_review_is_a_record_not_a_wait(self):
+        got = self.run_js(self.BACKLOG_PRELUDE + """
+          const files = [{ path: "report.md", size: 2048 }, { path: "notes/todo.txt", size: 11 }];
+          const it = { kind: "handoff", key: "hand:a1:h1", id: "h1", agent: "a1", created: "", to: "a2", reply_to: null, project: "p1",
+            why: "It owns the parser.", message: "Check it.", reply: true, files, done: true, sent: "" };
+          globalThis.api = async (m, u, b) => { calls.push([m, u, b]); return m === "GET" ? { files: [{ path: "report.md", content: "# Report" }] } : {}; };
+          const card = inboxCard(it);
+          const out = [itemTitle(it), all(card).find((n) => n.className.startsWith("tag ")).textContent, buttons(card)];
+          INBOX.items = [it];
+          out.push(waitItems(STATE.agents_list[0]).length);
+          const told = [];
+          globalThis.notify = (...a) => told.push(a); globalThis.notePrefs = () => ({ on: true, needs: true }); globalThis.watching = () => false;
+          NOTE.inbox = new Set();
+          checkInboxNotify();
+          out.push(told.length);
+          Object.assign(INBOX, { loaded: true });
+          VIEWS.review.p = { inner: el("div"), key: null };
+          const parts = [el("div"), el("div"), el("h1"), el("div")];
+          const acts = reviewHandoff(it, parts);
+          const page = el("div", {}, ...parts);
+          out.push(all(page).some((x) => x.tag === "select"), page.textContent.includes("without your review, because Lantern lets its agents hand work to each other"),
+            acts.map((b) => b.textContent));
+          acts[0].fire("click");
+          await new Promise((r) => setTimeout(r));
+          const row = (h) => all(handoffRow(STATE.agents_list[0], { id: "h1", kind: "send", to: "a2", why: "x", files, created: "", ...h })).find((x) => x.className.startsWith("tag ")).textContent;
+          out.push(row({ state: "sent", auto: true }), row({ state: "sent" }), row({ state: "replied", auto: true }));
+          console.log(JSON.stringify([out, calls.filter((c) => c[0] === "POST")]));
+        """)
+        self.assertEqual(got[0], ["coder sent 2 files to helper", "Sent without review", ["Dismiss", "View"], 0, 0, False, True, ["Dismiss"],
+                                  "sent (no review)", "sent", "replied"])
+        self.assertEqual(got[1], [["POST", "/api/agents/a1/handoffs/h1/dismiss", {}]])
 
     def test_save_settings_keeps_the_themes_appearance_saved(self):
         # Save settings sends the whole config: what the Appearance tab saved goes with it, without the panel's own themes
@@ -2096,6 +3746,60 @@ class UiTests(unittest.TestCase):
         self.assertEqual(got, {"theme": "0123abcd", "themes": {"0123abcd": {"name": "Night shift", "colors": {"--bg": "#101418"},
                                                                             "font": "4567cdef", "mono": "geist-mono", "size": 110,
                                                                             "mono_size": 100}}})
+
+    def test_the_state_poll_says_when_you_typed_and_only_the_owner_sends_a_time_zone(self):
+        got = self.run_js("""
+          const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+          STATE = null;
+          const first = statePath();
+          STATE = { role: "device" };
+          const device = statePath();
+          noteTyping();
+          const typed = statePath();
+          STATE = { role: "owner" };
+          const owner = new URLSearchParams(statePath().split("?")[1]);
+          TYPED_AT = Date.now() - 3 * 60 * 1000 - 1;
+          const later = new URLSearchParams(statePath().split("?")[1]);
+          console.log(JSON.stringify([first, device, typed, owner.get("tz") === tz, owner.get("typing"), later.get("typing"), later.has("tz")]));
+        """)
+        self.assertEqual(got, ["/api/state", "/api/state", "/api/state?typing=1", True, "1", None, True])
+
+    def test_typing_in_a_message_box_counts(self):
+        got = self.run_js("""
+          const before = TYPED_AT;
+          const a = { id: "a1", name: "x", state: "ready", running: true, mode: "persistent", queue: [], mcp: [], tasks: [] };
+          STATE = { agents_list: [a], speech: { enabled: false }, mcp_servers: {} };
+          UI.agentId = "a1"; AV = { id: "a1" };
+          composer(a);
+          AV.c.ta.fire("input");
+          const chat = TYPED_AT > 0;
+          TYPED_AT = 0; NEW.text = "";
+          VIEWS.new.mount(new Node("div"));
+          VIEWS.new.p.ta.fire("input");
+          console.log(JSON.stringify([before, chat, TYPED_AT > 0]));
+        """)
+        self.assertEqual(got, [0, True, True])
+
+    def test_the_time_zone_switch_renders_and_saves(self):
+        from cilly import config as C
+        got = self.run_js("""
+          const calls = [], cfg = %s;
+          STATE = { role: "owner", tools: {}, host: { cmds: {} }, service: {}, build: {}, images: [], presets: {}, recipes: {}, base_image: "",
+            appearance: { theme: "classic", themes: {} }, agents_list: [], projects: [] };
+          appearanceSection = () => ({ node: new Node("div"), render() {} }); imagesSection = () => new Node("div");  // not what this checks
+          api = async (m, path, body) => { calls.push([m, path, body]);
+            return path === "/api/settings" ? { config: JSON.parse(JSON.stringify(cfg)), secrets: {}, secret_times: {}, tokens: {} } : { devices: [], pending: [] }; };
+          VIEWS.settings.mount(new Node("div"));
+          await new Promise((r) => setTimeout(r, 10));
+          const P = VIEWS.settings.p, off = P.shareTz.classList.contains("on");
+          P.shareTz.classList.contains = () => true;  // the fake DOM's classList keeps no state: as after a click
+          VIEWS.settings.markDirty();
+          const dirty = P.dirtyTabs.has("host");
+          await VIEWS.settings.save();
+          const put = calls.find(([m]) => m === "PUT");
+          console.log(JSON.stringify([P.panels.host.textContent.includes("Tell agents my time zone"), off, dirty, put[2].config.owner]));
+        """ % json.dumps(C.DEFAULT_CONFIG))
+        self.assertEqual(got, [True, False, True, {"share_timezone": True}])
 
     def test_phone_settings_list_summaries(self):
         got = self.run_js("""
@@ -2112,6 +3816,329 @@ class UiTests(unittest.TestCase):
                                   "appearance": "Night shift"})
         self.assertEqual(got[1], ["1 locked", 0, "4 vCPU, 6 GiB", "Off"])
 
+
+    def test_a_paired_device_sees_itself_as_a_card(self):
+        got = self.run_js("""
+          const now = Date.now() / 1000;
+          STATE = { role: "device", device: { id: "d1", name: "Pixel 8", created: now - 7200, last_seen: now - 900 }, tools: {}, build: {}, agents_list: [] };
+          CONN.at = Date.now();
+          const main = new Node("div");
+          const find = (n, cls) => n instanceof Node ? (n.className.split(" ").includes(cls) ? n : n.kids.map((k) => find(k, cls)).find(Boolean)) : undefined;
+          VIEWS.more.mount(main); VIEWS.more.update();
+          const card = find(main, "dev-card"), forget = find(main, "err-out");
+          const ok = [find(card, "title").textContent, [...card.querySelectorAll(".dev-kv")].map((r) => r.kids.map((k) => k.textContent)).slice(0, 2),
+            find(card, "conn").textContent, find(card, "dot").className];
+          CONN.ok = false; VIEWS.more.update();
+          const down = [find(main, "conn").textContent, find(main, "dot").className];
+          console.log(JSON.stringify([ok, down, forget.textContent, forget.className, main.textContent.includes("Notify me in this browser")]));
+        """)
+        self.assertEqual(got, [["Pixel 8", [["Paired", "2 h ago"], ["Last seen", "Just now"]], "Connected", "dot s-ready"],
+                               ["Can't reach cilly", "dot s-failed"], "Forget this device", "btn err-out wide", True])
+
+    def test_settings_shows_this_browser_and_each_paired_device_as_a_card(self):
+        got = self.run_js("""
+          const now = Date.now() / 1000;
+          globalThis.setTimeout = () => 0;
+          api = async () => ({ devices: [{ id: "d1", name: "Pixel", created: now - 7200, last_seen: now - 600 }], pending: [] });
+          STATE = { role: "owner", agents_list: [] };
+          const box = pairedSection();
+          await refreshPaired();
+          const cards = box.querySelectorAll(".dev-card").map((c) => [find(c, "title").textContent,
+            c.querySelectorAll(".dev-kv").map((r) => r.kids[0].textContent), find(c, "dev-foot")?.textContent || ""]);
+          console.log(JSON.stringify([cards, find(box, "pair-help").textContent.startsWith("Pair a new device")]));
+        """)
+        self.assertEqual(got, [[["This browser", ["Signed in", "Can use"], ""], ["Pixel", ["Paired", "Last seen"], "Revoke"]], True])
+
+    def run_settings(self, body: str, phone: bool = False, edit: str = ""):
+        """Settings mounted on the default config, after `edit` changed it, then `body` with P."""
+        from cilly import config as C
+        return self.run_js("""
+          const DEFAULTS = %s, cfg = JSON.parse(JSON.stringify(DEFAULTS));
+          %s;
+          window.matchMedia = () => ({ matches: %s });
+          STATE = { role: "owner", tools: { qemu: 1, "qemu-img": 1, kvm: 1, bwrap: 1 }, host: { cmds: {} }, service: {}, build: {}, images: [], presets: {}, recipes: {},
+            base_image: "b1", agents_list: [], projects: [], can_save_secrets: true, setup: { done: true }, policy_version: 1,
+            appearance: { theme: "classic", themes: { classic: { name: "Classic", builtin: true, colors: {} }, night: { name: "Night", colors: {} } }, fonts: [],
+              builtin_fonts: { geist: { name: "Geist", family: "Geist" } } } };
+          loadState = async () => {};
+          api = async (m, path) => (path === "/api/settings" ? { config: JSON.parse(JSON.stringify(cfg)), defaults: DEFAULTS, secret_times: {}, tokens: {},
+            secrets: { "agent:claude:CLAUDE_CODE_OAUTH_TOKEN": "missing" } } : { devices: [], pending: [], servers: {} });
+          VIEWS.settings.mount(new Node("main"));
+          await new Promise((r) => setTimeout(r, 10));
+          const P = VIEWS.settings.p;
+          const type = (q) => { P.search.value = q; P.search.fire("input"); };
+          const rail = () => P.tabs.kids.map((k) => k.className === "set-group" ? "# " + k.textContent : k.kids[0].textContent);
+        """ % (json.dumps(C.DEFAULT_CONFIG), edit, "true" if phone else "false") + body)
+
+    def test_settings_search_lists_every_tabs_rows_from_the_panels(self):
+        got = self.run_settings("""
+          const rows = settingsIndex();
+          console.log(JSON.stringify([[...new Set(rows.map((r) => r.tab))], rows.map((r) => r.tab + "/" + r.label),
+            rows.find((r) => r.label === "YOLO round limit").text.includes("For agents in YOLO mode"), rows.every((r) => r.node.setting.label === r.label)]));
+        """)
+        self.assertEqual(got[0], ["secrets", "github", "models", "network", "images", "vm", "host", "schedules", "speech", "devices", "notifications",
+                                  "appearance", "advanced"])
+        for label in ["secrets/CLAUDE_CODE_OAUTH_TOKEN", "github/Branch names", "network/Never reach", "network/Routes", "vm/Default memory (MiB)",
+                      "host/Tell agents my time zone", "speech/whisper-server", "appearance/Fonts", "advanced/Full configuration"]:
+            self.assertIn(label, got[1])
+        self.assertEqual(got[2:], [True, True])  # a row's help text counts, its tip too
+
+    def test_settings_search_keeps_the_tabs_and_rows_that_match(self):
+        got = self.run_settings("""
+          const shown = (tab) => settingsIndex().filter((r) => r.tab === tab && !r.node.hidden).map((r) => r.label);
+          VIEWS.settings.showTab("vm");
+          const out = [];
+          type("PROXY");  // VM limits has none: the first tab that does opens
+          out.push([rail(), UI.settingsTab, shown("network"), P.panels.vm.hidden, P.panels.network.hidden]);
+          type("default memory");  // every word, anywhere in the row
+          out.push([rail(), shown("vm")]);
+          type("vm");  // the tab's name matches all of its rows; VM limits stays open
+          out.push([UI.settingsTab, shown("vm").length]);
+          type("zzz");
+          out.push(rail());
+          const esc = P.search.fire("keydown", { key: "Escape" });
+          out.push([P.search.value, rail().length, settingsIndex().every((r) => !r.node.hidden), esc.prevented, esc.stopped, UI.settingsTab]);
+          console.log(JSON.stringify(out));
+        """)
+        self.assertEqual(got[0], [["# Network and VMs", "Network"], "network", ["Routes", "Tokens"], True, False])
+        self.assertEqual(got[1], [["# Network and VMs", "VM limits"], ["Default memory (MiB)"]])
+        self.assertEqual(got[2][0], "vm")
+        self.assertEqual(got[2][1], 8)
+        self.assertEqual(got[3], ["No settings match."])
+        self.assertEqual(got[4], ["", 15, True, True, True, "vm"])
+
+    def test_slash_opens_settings_search_but_not_while_you_type(self):
+        got = self.run_settings("""
+          let focused = 0;
+          P.search.focus = () => { focused++; };
+          const press = () => { const e = { key: "/", code: "Slash", altKey: false, shiftKey: false, ctrlKey: false, metaKey: false, prevented: false, preventDefault() { e.prevented = true; } };
+            for (const f of document.ls.keydown) f(e); return [focused, e.prevented]; };
+          UI.view = "settings";
+          const out = [press()];
+          const field = new Node("input"); field.tagName = "INPUT"; field.type = "text";
+          document.activeElement = field; out.push(press());
+          const box = new Node("textarea"); box.tagName = "TEXTAREA";
+          document.activeElement = box; out.push(press());
+          const sw = new Node("input"); sw.tagName = "INPUT"; sw.type = "checkbox";
+          document.activeElement = sw; out.push(press());
+          document.activeElement = null; UI.view = "agent"; out.push(press());
+          console.log(JSON.stringify(out));
+        """)
+        self.assertEqual(got, [[1, True], [1, False], [1, False], [2, True], [2, False]])
+
+    def test_settings_rail_marks_what_needs_you_and_what_changed_from_the_default(self):
+        got = self.run_settings("""
+          const dots = () => Object.fromEntries(P.tabs.kids.filter((k) => k.className.startsWith("set-item"))
+            .map((k) => [k.kids[0].textContent, k.kids.slice(1).map((d) => d.className + ": " + d.attrs.title)]).filter(([, d]) => d.length));
+          const out = [dots(), P.rail.textContent.includes("Needs your attention"), P.rail.textContent.includes("Changed from the default")];
+          P.spUrl.value = "http://gpu-box:8080";
+          VIEWS.settings.markDirty();
+          STATE.tools = { qemu: 1, "qemu-img": 1, bwrap: 1 };  // no /dev/kvm
+          STATE.appearance.theme = "night";
+          VIEWS.settings.update();
+          out.push(dots());
+          console.log(JSON.stringify(out));
+        """, edit='cfg.vm.cpus = 2; cfg.egress.allow.push("example.com")')
+        self.assertEqual(got[0], {"Secrets": ["tab-dot: A secret is missing"], "Network": ["tab-dot changed: Changed from the default"],
+                                  "VM limits": ["tab-dot changed: Changed from the default"]})
+        self.assertEqual(got[1:3], [True, True])
+        self.assertEqual(got[3], {"Secrets": ["tab-dot: A secret is missing"], "Network": ["tab-dot changed: Changed from the default"],
+                                  "VM limits": ["tab-dot changed: Changed from the default"], "This PC": ["tab-dot: Something this PC needs is missing"],
+                                  "Speech to text": ["tab-dot: Unsaved changes"], "Appearance": ["tab-dot changed: Changed from the default"]})
+
+    def test_phone_settings_search_lists_rows_under_their_screen_and_opens_one(self):
+        got = self.run_settings("""
+          P.body.parentElement = {};
+          const texts = (cls) => P.found.kids.filter((k) => k.className === cls).map((k) => k.textContent);
+          const out = [[texts("m-group"), P.found.kids[3].kids[0].kids[0].kids.map((k) => k.className || k.textContent)]];  // Network, with its dot
+          type("proxy");
+          const list = P.found.kids[1].kids;
+          out.push([texts("m-group"), list.map((b) => b.textContent)]);
+          const routes = settingsIndex().find((r) => r.label === "Routes"), scrolled = [];
+          routes.node.firstElementChild.scrollIntoView = (o) => scrolled.push(o);
+          list[0].fire("click");
+          out.push([UI.sec, P.body.kids.includes(P.panels.network), scrolled]);
+          VIEWS.settings.open(null);
+          out.push([P.search.value, texts("m-group")]);
+          console.log(JSON.stringify(out));
+        """, phone=True, edit='cfg.egress.allow.push("example.com")')
+        self.assertEqual(got[0], [["Accounts", "Network and VMs", "Panel"], ["Network", "tab-dot changed"]])
+        self.assertEqual(got[1], [["Network"], ["Routes›", "Tokens›"]])
+        self.assertEqual(got[2], ["network", True, [{"block": "center"}]])
+        self.assertEqual(got[3], ["proxy", ["Network"]])
+
+    SECRETS_JS = """
+          const all = (n) => [n, ...n.kids.flatMap((k) => k.kids ? all(k) : [])];
+          const byClass = (n, cls) => all(n).filter((k) => k.className?.split(" ").includes(cls));
+          const now = Math.floor(Date.now() / 1000);
+          P.secrets = { "token:bot": "pasted", "panel_token": "missing", "mcp:PIXELLAB_API_KEY": "missing", "agent:claude:CLAUDE_CODE_OAUTH_TOKEN": "command (not loaded yet)",
+            "research:CLAUDE_CODE_OAUTH_TOKEN": "saved on this PC", "model-ssh:rented": "pasted" };
+          P.times = { "token:bot": { pasted: now - 480 }, "research:CLAUDE_CODE_OAUTH_TOKEN": { saved: now - 7200 }, "model-ssh:rented": { pasted: now - 30 } };
+          P.c.tokens.bot.repos = ["me/app"];
+          STATE.agents_list = [{ name: "coder", repo: "me/app", agent: "claude", mcp: ["pixellab"] }, { name: "r", profile: "research" }];
+          STATE.mcp_servers = { pixellab: { secrets: ["PIXELLAB_API_KEY"] } };
+          renderSecrets();
+          const rows = () => all(P.secretsBox).filter((n) => n.tag === "tr" && n.setting);
+          const chips = () => byClass(P.secretsBox, "chip").map((c) => c.kids.map((k) => k.textContent).join(" ") + (c.className.includes(" on") ? " (on)" : ""));
+        """
+
+    def test_secrets_table_lists_missing_first_then_by_kind_with_its_columns(self):
+        got = self.run_settings(self.SECRETS_JS + """
+          console.log(JSON.stringify([rows().map((r) => r.kids.slice(0, 4).map((td) => td.textContent)),
+            all(P.secretsBox).filter((n) => n.tag === "th").map((th) => th.textContent || th.attrs["aria-label"]), byClass(P.secretsBox, "sec-card").length]));
+        """)
+        self.assertEqual(got[0], [
+            ["PIXELLAB_API_KEYMCP server key", "MCP key", "Missing", "coder"],
+            ["CLAUDE_CODE_OAUTH_TOKENClaude Code in coding agents", "Claude login", "LockedFrom a command, not read yet", "coder"],
+            ["CLAUDE_CODE_OAUTH_TOKENResearch agents", "Claude login", "SetSaved on this PC 2 h ago", "r"],
+            ["GH_TOKENGitHub token “bot”", "GitHub token", "SetPasted 8 min ago, kept in memory", "coder"],
+            ["SSH key for rentedMade by cilly for its tunnel. The public key is under Local models", "SSH key", "SetPasted just now, kept in memory", "No agent yet"],
+            ["Panel GitHub tokenOptional. Public repositories work without it", "Panel", "Not set", "Pull requests page"]])
+        self.assertEqual(got[1:], [["Name", "For", "State", "Used by", "Actions"], 0])  # a table on the PC, no cards
+
+    def test_secrets_state_chips_and_the_missing_strip(self):
+        got = self.run_settings(self.SECRETS_JS + """
+          const strips = byClass(P.secretsBox, "sec-strip").map((x) => x.textContent);
+          console.log(JSON.stringify([byClass(P.secretsBox, "sec-chip").map((c) => c.textContent + " " + c.className.split(" ").pop()), strips,
+            rows().map((r) => r.className)]));
+        """)
+        self.assertEqual(got[0], ["Missing err", "Locked warn", "Set ok", "Set ok", "Set ok", "Not set sec-chip"])
+        self.assertEqual(got[1], ["1 missing: PIXELLAB_API_KEY. Agents that need it ask for it.Set value", "1 locked until an agent needs it.Unlock now"])
+        self.assertEqual(got[2], ["missing", "", "", "", "", ""])
+
+    def test_secrets_filter_chips_count_and_filter_the_rows(self):
+        got = self.run_settings(self.SECRETS_JS + """
+          const out = [chips()];
+          const click = (label) => byClass(P.secretsBox, "chip").find((c) => c.kids[0].textContent === label).fire("click");
+          click("GitHub");
+          out.push([chips().filter((c) => c.endsWith("(on)")), rows().map((r) => r.setting.label)]);
+          click("Missing");
+          out.push(rows().map((r) => r.setting.label));
+          type("token");  // a search looks through every secret again
+          out.push([P.secFilter, rows().length, rows().filter((r) => !r.hidden).map((r) => r.setting.label)]);
+          console.log(JSON.stringify(out));
+        """)
+        self.assertEqual(got[0], ["All 6 (on)", "Missing 1", "Claude 2", "GitHub 1", "MCP 1", "SSH 1", "Panel 1"])  # kinds with none get no chip
+        self.assertEqual(got[1], [["GitHub 1 (on)"], ["GH_TOKEN"]])
+        self.assertEqual(got[2], ["PIXELLAB_API_KEY"])
+        self.assertEqual(got[3], ["all", 6, ["CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "GH_TOKEN", "Panel GitHub token"]])
+
+    def test_secrets_actions_set_replace_and_forget_behind_a_confirm(self):
+        got = self.run_settings(self.SECRETS_JS + """
+          const popped = [], asked = [], calls = [];
+          openPop = (anchor, node) => popped.push(node); closePop = () => {};
+          confirmModal = async (title, body, action, danger) => { asked.push([title, action, danger]); return true; };
+          api = async (m, path, body) => { calls.push([m, path, body]); return path === "/api/settings" ? { secrets: P.secrets, secret_times: P.times } : {}; };
+          const acts = rows().map((r) => [r.setting.label, all(r.kids[4]).filter((n) => n.tag === "button").map((b) => b.attrs["aria-label"] || b.textContent)]);
+          const gh = rows().find((r) => r.setting.label === "GH_TOKEN"), editRow = () => gh.parent.kids[gh.parent.kids.indexOf(gh) + 1];
+          all(gh).find((n) => n.textContent === "Replace" && n.tag === "button").fire("click");
+          const input = all(editRow()).find((n) => n.tag === "input");
+          const opened = [editRow().hidden, input.attrs.type, input.attrs["aria-label"]];
+          all(editRow()).find((n) => n.textContent === "Cancel").fire("click");
+          opened.push(editRow().hidden);
+          all(gh).find((n) => n.attrs["aria-label"] === "More for GH_TOKEN").fire("click");
+          const menu = all(popped[0]).filter((n) => n.tag === "button").map((b) => b.textContent);
+          all(popped[0]).find((n) => n.tag === "button" && n.textContent === "Forget").fire("click");
+          await new Promise((r) => setTimeout(r, 10));
+          console.log(JSON.stringify([acts, opened, menu, asked, calls.filter((c) => c[0] === "POST")]));
+        """)
+        self.assertEqual(got[0], [["PIXELLAB_API_KEY", ["Set value"]], ["CLAUDE_CODE_OAUTH_TOKEN", ["More for CLAUDE_CODE_OAUTH_TOKEN"]],  # from a command: nothing to paste
+                                  ["CLAUDE_CODE_OAUTH_TOKEN", ["Replace", "More for CLAUDE_CODE_OAUTH_TOKEN"]], ["GH_TOKEN", ["Replace", "More for GH_TOKEN"]],
+                                  ["SSH key for rented", ["Replace", "More for SSH key for rented"]], ["Panel GitHub token", ["Set value"]]])
+        self.assertEqual(got[1], [False, "password", "Value for GH_TOKEN", True])
+        self.assertEqual(got[2], ["Forget"])
+        self.assertEqual(got[3], [["Forget GH_TOKEN?", "Forget", True]])
+        self.assertEqual(got[4], [["POST", "/api/secrets", {"key": "token:bot", "forget": True}]])
+
+    def test_the_missing_strip_opens_the_missing_secret_even_under_another_filter(self):
+        got = self.run_settings(self.SECRETS_JS + """
+          byClass(P.secretsBox, "chip").find((c) => c.kids[0].textContent === "GitHub").fire("click");
+          byClass(P.secretsBox, "sec-strip")[0].kids.at(-1).fire("click");
+          const row = rows()[0], edit = row.parent.kids[1];
+          console.log(JSON.stringify([P.secFilter, row.setting.label, edit.hidden, all(edit).some((n) => n.attrs["aria-label"] === "Value for PIXELLAB_API_KEY")]));
+        """)
+        self.assertEqual(got, ["missing", "PIXELLAB_API_KEY", False, True])
+
+    def test_secrets_on_a_phone_are_cards_under_their_kind(self):
+        got = self.run_settings(self.SECRETS_JS + """
+          P.body.parentElement = {};
+          VIEWS.settings.open("secrets");
+          const groups = byClass(P.secretsBox, "sec-group").map((g) => [byClass(g, "section-title")[0].textContent,
+            byClass(g, "sec-card").map((c) => [c.setting.label, byClass(c, "sec-chip")[0].textContent,
+              all(c).filter((n) => n.tag === "button").map((b) => b.attrs["aria-label"] || b.textContent).join(", ")])]);
+          console.log(JSON.stringify([groups, rows().length, byClass(P.secretsBox, "chip").length, settingsIndex().filter((r) => r.tab === "secrets").map((r) => r.label)]));
+        """, phone=True)
+        self.assertEqual(got[0], [["Claude logins", [["CLAUDE_CODE_OAUTH_TOKEN", "Locked", "More for CLAUDE_CODE_OAUTH_TOKEN"],
+                                                     ["CLAUDE_CODE_OAUTH_TOKEN", "Set", "Replace, More for CLAUDE_CODE_OAUTH_TOKEN"]]],
+                                  ["GitHub tokens", [["GH_TOKEN", "Set", "Replace, More for GH_TOKEN"]]],
+                                  ["MCP server keys", [["PIXELLAB_API_KEY", "Missing", "Set value"]]],
+                                  ["SSH keys", [["SSH key for rented", "Set", "Replace, More for SSH key for rented"]]],
+                                  ["Panel", [["Panel GitHub token", "Not set", "Set value"]]]])
+        self.assertEqual(got[1:3], [0, 0])  # no table and no filter chips
+        self.assertEqual(got[3], ["CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "GH_TOKEN", "PIXELLAB_API_KEY", "SSH key for rented", "Panel GitHub token",
+                                  "Save on this PC"])  # Search settings finds the cards
+
+    def test_secrets_turn_into_cards_on_a_narrow_window(self):
+        got = self.run_settings(self.SECRETS_JS + """
+          const before = [rows().length, byClass(P.secretsBox, "sec-card").length];
+          window.matchMedia = (q) => ({ matches: q === "(max-width: 899px)" });  // under 900 px, but not a phone
+          VIEWS.settings.update();
+          console.log(JSON.stringify([before, rows().length, byClass(P.secretsBox, "sec-card").length, P.phone]));
+        """)
+        self.assertEqual(got, [[6, 0], 0, 6, False])
+
+    def test_settings_search_lists_and_filters_the_secrets_rows(self):
+        got = self.run_settings(self.SECRETS_JS + """
+          const out = [settingsIndex().filter((r) => r.tab === "secrets").map((r) => r.label)];
+          type("gh_token");
+          out.push([rows().filter((r) => !r.hidden).map((r) => r.setting.label), rail()]);
+          type("github token");  // what a secret is for counts too
+          out.push(rows().filter((r) => !r.hidden).map((r) => r.setting.label));
+          console.log(JSON.stringify(out));
+        """)
+        self.assertEqual(got[0], ["PIXELLAB_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "GH_TOKEN", "SSH key for rented", "Panel GitHub token",
+                                  "Save on this PC"])
+        self.assertEqual(got[1], [["GH_TOKEN"], ["# Accounts", "Secrets"]])
+        self.assertEqual(got[2], ["GH_TOKEN", "Panel GitHub token"])
+
+    def test_settings_save_bar_shows_only_with_unsaved_changes_and_discard_reverts(self):
+        got = self.run_settings("""
+          const bar = P.saveNote, out = [[bar.hidden, bar.parent.className]];
+          P.network.allow.value += "\\nexample.org";
+          VIEWS.settings.markDirty();
+          out.push([bar.hidden, bar.kids.map((k) => [k.className, k.textContent])]);
+          bar.kids[1].fire("click");  // Discard
+          await new Promise((r) => setTimeout(r, 10));
+          out.push([bar.hidden, P.network.allow.value.includes("example.org"), [...P.dirtyTabs]]);
+          console.log(JSON.stringify(out));
+        """)
+        self.assertEqual(got[0], [True, "set-main"])  # under the open tab, not the rail
+        self.assertEqual(got[1], [False, [["warn small grow", "Unsaved changes in Network"], ["link", "Discard"], ["btn primary", "Save settings"]]])
+        self.assertEqual(got[2], [True, False, []])
+
+    def test_settings_tabs_have_a_title_a_help_line_and_titled_cards(self):
+        got = self.run_settings("""
+          const all = (n) => [n, ...n.kids.flatMap((k) => k.kids ? all(k) : [])];
+          console.log(JSON.stringify(Object.entries(P.panels).map(([k, p]) => [k, p.kids[0].className, p.kids[0].kids[0].tag, p.kids[0].kids[1].textContent,
+            all(p).filter((n) => n.className === "card set-block").map((c) => c.kids[0].kids[0].textContent.length > 0), SAVED_BY_BUTTON.has(k)])));
+        """)
+        for key, intro, tag, help_line, titled, by_button in got:
+            self.assertEqual([intro, tag], ["set-intro", "h2"], key)
+            self.assertTrue(help_line, key)
+            self.assertTrue(all(titled), key)
+            if not by_button and key != "appearance":
+                self.assertIn("saved right away", help_line, key)  # the tabs without Save settings say so
+        self.assertIn("A click on a theme uses it right away.", dict((k, h) for k, _, _, h, _, _ in got)["appearance"])
+        self.assertGreaterEqual(sum(len(t) for *_, t, _ in got), 18)
+
+    def test_phone_settings_screens_keep_a_sticky_save_for_tabs_saved_with_the_button(self):
+        got = self.run_settings("""
+          P.body.parentElement = {};
+          const foot = (k) => { VIEWS.settings.open(k); return P.body.kids.filter((n) => n.className === "m-foot").map((n) => n.textContent); };
+          P.spUrl.value = "http://gpu-box:8080";
+          console.log(JSON.stringify([foot("network"), foot("speech"), foot("secrets")]));
+        """, phone=True)
+        self.assertEqual(got, [["Save settings"], ["Unsaved changesSave settings"], []])  # Secrets saves right away
 
     def test_devices_on_a_phone_load_when_their_screen_opens(self):
         got = self.run_js("""
@@ -2136,7 +4163,8 @@ class UiTests(unittest.TestCase):
           const p = { id: "p1", name: "Lantern", instructions: "", notes: [], files: [], allow: [], repos: [], research_agent: null, research_auto: false,
             pending: [{ id: "n2", text: "A long note. ".repeat(20), agent: "a1" }], defaults: { mcp: [], auto_stop: null, mode: null, image: null, model: null, effort: null } };
           STATE = { role: "owner", repos: [], mcp_servers: {}, images: [], projects: [p], agents_list: [{ id: "a1", name: "coder", project: "p1", tasks: [], status: { key: "idle" } }] };
-          const screen = projectPhone(p, STATE.agents_list, {});
+          UI.sec = "overview";
+          const screen = projectPhone(p, STATE.agents_list, {}, []);
           const t = screen.map((n) => n && n.kids && find(n, "note-edit")).find(Boolean);
           t.scrollHeight = 186; timers.forEach((f) => f());
           const first = t.style.height;
@@ -2408,7 +4436,7 @@ class UiTests(unittest.TestCase):
           STATE = { role: "owner", agents_list: [], images: [], presets: {}, repos: [], tools: { qemu: 1, "qemu-img": 1, kvm: 1, bwrap: 1 }, build: {} };
           const config = { tokens: {}, egress: { allow: [], never_reach: [], ports: [443] }, research: { yolo_rounds: 3 }, agents: {},
             vm: { cpus: 2, memory_mb: 4096, max_cpus: 8, max_memory_mb: 16384, idle_stop_minutes: 30 },
-            speech: { enabled: true, whisper_url: "http://gpu-box.local:8080", max_seconds: 120 } };
+            speech: { enabled: true, whisper_url: "http://gpu-box.local:8080", max_seconds: 120 }, owner: { share_timezone: false } };
           api = async () => ({ config, secrets: {}, devices: [], pending: [] });
           VIEWS.settings.mount(new Node("main"));
           await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
@@ -2423,8 +4451,8 @@ class UiTests(unittest.TestCase):
     def test_a_paired_device_gets_the_same_way_back_from_a_project(self):
         got = self.run_js("""
           window.matchMedia = () => ({ matches: true });
-          const p = { id: "p1", name: "Lantern", instructions: "", notes: [], files: [], allow: [], repos: [], defaults: { mcp: [] } }, members = [];
-          const back = (role) => { STATE = { role }; const nodes = projectPageReadOnly(p, members);
+          const p = { id: "p1", name: "Lantern", instructions: "", notes: [], files: [], allow: [], repos: [], pending: [], defaults: { mcp: [] } }, members = [];
+          const back = (role) => { STATE = { role }; const nodes = projectPageReadOnly(p, members, []);
             return [find(nodes[0], "m-back-link")?.textContent, find(nodes[0], "icon-btn")?.textContent ?? null]; };  // not a bare ←
           console.log(JSON.stringify(back("device")));
         """)
@@ -2510,7 +4538,7 @@ class UiTests(unittest.TestCase):
           console.log(JSON.stringify([d.tag, d.kids[0].textContent, d.kids[1].kids.map((c) => c.kids[0].textContent),
             d.kids[1].kids.map((c) => c.kids[1].kids.length)]));
         """)
-        self.assertEqual(got, ["details", "What a paired device can do", ["Can", "Can't"], [14, 7]])  # can, and can't (adding MCP servers, and plugins from other sites, among them)
+        self.assertEqual(got, ["details", "What a paired device can do", ["Can", "Can't"], [16, 10]])  # can, and can't (adding MCP servers, and plugins from other sites, among them)
 
     def test_on_the_pc_the_sign_in_page_leads_with_the_startup_link(self):
         got = self.run_js("""
@@ -2533,10 +4561,10 @@ class UiTests(unittest.TestCase):
     def test_a_paired_device_sees_a_projects_settings_without_controls(self):
         got = self.run_js("""
           const p = { id: "p1", name: "Lantern", instructions: "Use Gradle", notes: [{ id: "n", text: "Run tests" }], files: [{ name: "spec.pdf", size: 2048 }],
-            allow: ["crates.io"], repos: ["me/app"], research_agent: "r1", research_auto: true, route: null,
+            allow: ["crates.io"], repos: ["me/app"], pending: [], research_agent: "r1", research_auto: true, route: null,
             defaults: { mcp: ["linear"], plugins: [], mode: "persistent", auto_stop: false, keep_outbox: "/home/me/outboxes", model: null, effort: "high", image: null } };
           STATE = { role: "device", routes: { standard: "tor" }, agents_list: [{ id: "r1", name: "researcher", profile: "research" }], projects: [p] };
-          const nodes = projectPageReadOnly(p, []);
+          const nodes = projectPageReadOnly(p, [], []);
           const tags = new Set(), walk = (n) => { tags.add(n.tag); n.kids?.forEach(walk); };
           nodes.slice(2).forEach(walk);
           const text = nodes.slice(2).map((n) => n.textContent).join("|");
@@ -2545,15 +4573,18 @@ class UiTests(unittest.TestCase):
         """)
         self.assertEqual(got, [[], True, True, True, True, True, True, True, False])  # all of it to read, no control, no host path
 
-    def test_an_owner_on_a_phone_sees_a_rename_link_on_a_project(self):
+    def test_an_owner_on_a_phone_renames_a_project_from_its_menu(self):
         got = self.run_js("""
+          let pop = null;
+          openPop = (anchor, node) => { pop = node; };
           const p = { id: "p1", name: "Lantern", instructions: "", notes: [], files: [], allow: [], repos: [], pending: [], defaults: { mcp: [] } };
           STATE = { role: "owner", repos: [], mcp_servers: {}, images: [], projects: [p], agents_list: [] };
           window.matchMedia = () => ({ matches: true });
-          const top = projectPhone(p, [], {})[0];
-          console.log(JSON.stringify(top.kids.at(-1).kids.map((k) => k.textContent)));
+          const card = projectPhone(p, [], {}, [])[0].kids[1];
+          find(card, "icon-btn").fire("click");
+          console.log(JSON.stringify([find(card, "title-field") ? "field" : "", pop.kids.map((k) => k.textContent)]));
         """)
-        self.assertEqual(got, ["Rename", "···"])  # the menu stays for Delete
+        self.assertEqual(got, ["field", ["Rename", "Delete project"]])  # the name is a field too
 
     def test_a_policy_that_did_not_load_cannot_be_saved(self):
         got = self.run_js("""
@@ -2610,7 +4641,7 @@ class UiTests(unittest.TestCase):
           const P = VIEWS.settings.p = { phone: false, dirtyTabs: new Set(), saveNote: { hidden: true }, github: { chosen: { bot: new Set(["me/a"]) } },
             network: { allow: field("a.io"), never: [], routes: { routes: {}, route: "", own: false, doh: "", keep: true, pushOwn: true } },
             cpus: field("4"), mem: field("4096"), maxc: field("8"), maxm: field("16384"), idle: field("30"), yolo: field("3"), yoloAll: field(""),
-            spOn: field(""), spUrl: field(""), spMax: field("120"), json: field("{}"), branches: { mode: "kind", prefix: field("cilly/") } };
+            spOn: field(""), spUrl: field(""), spMax: field("120"), shareTz: field(""), json: field("{}"), branches: { mode: "kind", prefix: field("cilly/") } };
           P.github.idents = { bot: { name: "agent-bot", email: "00000000+agent-bot@users.noreply.github.com" } };
           P.base = VIEWS.settings.signatures();
           VIEWS.settings.markDirty();
@@ -2777,8 +4808,9 @@ class DeviceDocsTests(unittest.TestCase):
         a, x = "/api/agents/0123abcd", "0123abcd"
         can = {"create agents": [("POST", "/api/agents")],
                "chat with them": [("GET", "/api/state"), ("GET", f"{a}/chat"), ("GET", f"{a}/log"), ("GET", f"{a}/memory"),
-                                  ("POST", f"{a}/message"), ("POST", f"{a}/interrupt"), ("GET", f"{a}/tasks/{x}/message"),
-                                  ("POST", f"{a}/tasks/{x}/cancel"), ("POST", f"{a}/tasks/{x}/send-now")],
+                                  ("POST", f"{a}/message"), ("POST", f"{a}/interrupt"), ("GET", f"{a}/tasks/{x}/message")],
+               "reorder, change or remove its queued messages": [("POST", f"{a}/tasks/{x}/move-up"), ("POST", f"{a}/tasks/{x}/cancel"),
+                                                                 ("POST", f"{a}/tasks/{x}/send-now")],
                "send them files": [("POST", f"{a}/uploads")],
                "start and stop them": [("POST", f"{a}/start"), ("POST", f"{a}/stop")],
                "turn MCP servers, plugins and skills on and off for them": [("POST", f"{a}/mcp"), ("POST", f"{a}/plugins"), ("POST", f"{a}/skills")],
@@ -2786,7 +4818,7 @@ class DeviceDocsTests(unittest.TestCase):
                    ("POST", f"{a}/route"), ("POST", f"{a}/image"),
                    ("POST", f"{a}/auto-stop"), ("POST", f"{a}/idle-stop"), ("POST", f"{a}/when-idle"), ("POST", f"{a}/keep-running")],
                "change its Bash command and task time limits": [("POST", f"{a}/limits")],
-               "rename, pin or archive it, move it into a project": [("POST", f"{a}/organize")],
+               "rename, pin or archive it, give it a role, move it into a project": [("POST", f"{a}/organize")],
                "link it to a research agent, with YOLO on or off": [("POST", f"{a}/link")],
                "attach a repository": [("POST", f"{a}/attach-repo")],
                "allow a site for one agent on the ports every site gets": [("POST", f"{a}/allow"), ("POST", f"{a}/disallow"),
@@ -2796,10 +4828,12 @@ class DeviceDocsTests(unittest.TestCase):
                "answer agents in the inbox": [("GET", "/api/inbox"), ("GET", f"{a}/deliveries"), ("GET", f"{a}/deliveries/{x}"),
                    ("GET", f"{a}/denials"), ("POST", f"{a}/denials/dismiss"),
                    *[("POST", f"{a}/{k}/{x}/{v}") for k, vs in (("requests", ("approve", "dismiss")), ("asks", ("answer", "dismiss")),
-                                                                 ("deliveries", ("forward", "dismiss"))) for v in vs]],
+                                                                 ("deliveries", ("forward", "dismiss")), ("handoffs", ("approve", "dismiss"))) for v in vs],
+                   ("GET", f"{a}/handoffs/{x}")],
                "use voice input": [("POST", "/api/transcribe")],
                "see pull requests and image builds": [("GET", "/api/prs"), ("GET", "/api/images/build")],
-               "see your themes and fonts": [("GET", f"/api/fonts/{x}")]}
+               "see your themes and fonts": [("GET", f"/api/fonts/{x}")],
+               "see schedules": [("GET", "/api/schedules")]}
         said = {r for routes in can.values() for r in routes} | {("POST", "/api/devices/me/forget")}  # unpairing itself
         for claim, routes in can.items():
             self.assertIn(claim.lower(), lists["can"])
@@ -2816,6 +4850,12 @@ class DeviceDocsTests(unittest.TestCase):
                 "allow a site for all agents": not device_body_ok(f"{a}/allow", {"scope": "global"}),
                 "delete or reset an agent": not device_may("POST", f"{a}/delete") and not device_may("POST", f"{a}/reset"),
                 "add project notes": not device_may("POST", f"/api/projects/{x}/notes/{x}/approve"),
+                "change an agent's backlog or send it an item": not device_may("POST", f"{a}/backlog")
+                and not any(device_may("POST", f"{a}/backlog/{x}/{v}") for v in ("approve", "dismiss", "remove", "done", "reopen", "do-now")),
+                "add, change or run schedules, or approve an agent's follow-up": not device_may("POST", "/api/schedules")
+                and not any(device_may("POST", f"/api/schedules/{x}{v}") for v in ("", "/delete", "/run-now", "/enable", "/disable"))
+                and not any(device_may("POST", f"{a}/schedule-proposals/{x}/{v}") for v in ("approve", "dismiss")),
+                "create a new agent another agent asks for": not any(device_may("POST", f"{a}/new-agents/{x}/{v}") for v in ("create", "dismiss")),
                 "approve another device": not device_may("POST", f"/api/devices/pending/{x}/approve"),
                 "open Settings, Claude policy or secrets": not any(device_may("GET", p) for p in ("/api/settings", "/api/policy", "/api/secrets"))}
         self.assertTrue(device_body_ok(f"{a}/link", {"research_agent": x, "auto": True}))  # YOLO from a phone, by your choice
@@ -2836,7 +4876,7 @@ class StyleTokenTests(unittest.TestCase):
     def test_the_touch_block_covers_the_agent_views_small_controls(self):
         block = self.css[self.css.index("/* ---- touch:"):]
         block = block[:block.index("\n}\n")]
-        for sel in [".state-pill", ".send-pill", ".q-act", ".tool-line.clickable", ".running-row", ".file-chip .x", ".m-state", ".ctx-tag",
+        for sel in [".st-btn", ".sb-chip", ".br-chip", ".meta-btn", ".pr-chip", ".send-pill", ".q-act", ".tool-line.clickable", ".running-row", ".file-chip .x",
                     ".inert-note", ".ask-opt", ".host-add"]:
             self.assertIn(sel, block, sel)
         for small in ["min-height: 36px", "min-height: 40px"]:  # a phone rule later in the file would beat the shared 44 px
@@ -2845,7 +4885,7 @@ class StyleTokenTests(unittest.TestCase):
     def test_the_touch_block_covers_the_pages_small_controls(self):
         block = self.css[self.css.index("/* ---- touch:"):]
         block = block[:block.index("\n}\n")]
-        for sel in [".add-row", "details.adv > summary", ".step-exit", '.color-row input[type="color"]', ".sec-grid .ellipsis"]:
+        for sel in [".add-row", "details.adv > summary", ".step-exit", '.color-row input[type="color"]', ".sec-card .ellipsis"]:
             self.assertIn(sel, block, sel)
 
     def test_page_rows_keep_to_the_4_px_grid_and_one_save_look(self):
@@ -2972,3 +5012,148 @@ class StyleTokenTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MarkdownTests(unittest.TestCase):
+    """md.js, which the UI tests leave out: loaded here on its own, over the same stand-in DOM."""
+
+    def run_md(self, body: str):
+        src = FAKE_DOM + read(os.path.join(STATIC, "app.js")) + "\n" + read(os.path.join(STATIC, "md.js")) + "\n;(async () => {\n" + body + "\n})();"
+        r = subprocess.run(["node", "-"], input=src, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        return json.loads(r.stdout)
+
+    def test_code_fences_the_way_models_write_them(self):
+        got = self.run_md(r"""
+          const show = (src) => renderMarkdown(src).kids.map((k) => k.className === "md-code"
+            ? ["code", k.kids[0].kids[0].textContent, k.kids[1].textContent] : [k.className, k.textContent]);
+          console.log(JSON.stringify([
+            show("```yaml\nkey: v\n```"),                     // plain
+            show("yaml```\nkey: v\n```"),                     // the language before the backticks
+            show("```yaml key: v```"),                        // open and close on one line
+            show("Use this: ```yaml\nkey: v\n```\nThen go."), // a fence at the end of a sentence
+            show("```yaml title=config.yml\nkey: v\n```"),    // an info string after the language
+            show("Run `ls` and ```a``` now"),                 // inline spans stay inline
+            show("```\nno lang\n```"),
+          ]));
+        """)
+        self.assertEqual(got, [
+            [["code", "yaml", "key: v"]],
+            [["code", "yaml", "key: v"]],
+            [["code", "yaml", "key: v"]],
+            [["md-p", "Use this:"], ["code", "yaml", "key: v"], ["md-p", "Then go."]],
+            [["code", "yaml", "key: v"]],
+            [["md-p", "Run ls and a now"]],
+            [["code", "code", "no lang"]]])
+
+    def test_verdict_cells_show_as_pills(self):
+        got = self.run_md(r"""
+          const md = "| a |\n|---|\n" + ["Yes", "no.", "PASSED", "Failed", "ok", "Missing", "done", "Pending.",
+            "No practical fit", "Yes, with 32 GB", "Nope", "**Yes**"].map((c) => `| ${c} |`).join("\n");
+          const cells = find(renderMarkdown(md), "md-table").kids[1].kids.map((tr) => find(tr, "md-cell"));
+          console.log(JSON.stringify(cells.map((c) => c.kids.map((k) => k.tag === "#text" ? k.text : [k.className, k.textContent]))));
+        """)
+        self.assertEqual(got, [
+            [["md-pill ok", "Yes"]], [["md-pill err", "no."]], [["md-pill ok", "PASSED"]], [["md-pill err", "Failed"]],
+            [["md-pill ok", "ok"]], [["md-pill err", "Missing"]], [["md-pill ok", "done"]], [["md-pill warn", "Pending."]],
+            ["No practical fit"], ["Yes, with 32 GB"], ["Nope"], [["", "Yes"]]])  # bold stays bold, not a pill
+
+    def test_source_lines_are_muted(self):
+        got = self.run_md(r"""
+          const cls = (src) => renderMarkdown(src).kids[0].className;
+          console.log(JSON.stringify(["Source: [Hugging Face](https://huggingface.co/x)", "Sources: a, b", "**Source:** x",
+            "source: x", "The source: x", "Resources: x"].map(cls)));
+        """)
+        self.assertEqual(got, ["md-p md-source"] * 4 + ["md-p", "md-p"])
+
+    def test_code_block_is_one_box_with_the_label_and_copy_inside(self):
+        got = self.run_md(r"""
+          let copied = null;
+          navigator.clipboard = { writeText: async (t) => { copied = t; } };
+          const box = renderMarkdown("```bash\nls -la\n```").kids[0], [head, pre] = box.kids, copy = head.kids[1];
+          copy.fire("click");
+          await new Promise((r) => setTimeout(r, 0));
+          const bare = renderMarkdown("```\nx\n```").kids[0].kids[0];
+          console.log(JSON.stringify([box.className, box.kids.length, head.className, head.kids.map((k) => [k.tag, k.className, k.textContent]),
+            pre.tag, copied, bare.kids[0].textContent]));
+        """)
+        self.assertEqual(got, ["md-code", 2, "md-code-head", [["span", "md-code-lang", "bash"], ["button", "link", "Copied"]],
+                               "pre", "ls -la", "code"])
+        css = read(os.path.join(STATIC, "style.css"))
+        head = re.search(r"\.md-code-head \{([^}]*)\}", css).group(1)
+        self.assertNotIn("background", head)  # no bar of its own: the box's background shows through
+
+    def test_shell_highlighting_leaves_arguments_alone(self):
+        got = self.run_md(r"""
+          const spans = (code, lang) => highlight(code, lang).filter((k) => typeof k !== "string").map((k) => [k.className, k.textContent]);
+          console.log(JSON.stringify([spans("curl -LsSf https://x.sh | sh\nollama run Qwen4-35B --port 8080 # go\nif true; then echo \"hi\"; fi", "bash"),
+            spans("String s = Foo.bar(2);", "java")]));
+        """)
+        self.assertEqual(got[0], [["hl-n", "8080"], ["hl-c", "# go"], ["hl-k", "if"], ["hl-k", "then"], ["hl-k", "echo"],
+                                  ["hl-s", '"hi"'], ["hl-k", "fi"]])
+        self.assertEqual(got[1], [["hl-t", "String"], ["hl-t", "Foo"], ["hl-f", "bar"], ["hl-n", "2"]])
+
+    def test_task_lists_get_a_checkbox_you_cant_tick(self):
+        got = self.run_md(r"""
+          const items = (src) => renderMarkdown(src).kids[0].kids.map((li) => [li.className, li.kids[0].tag === "input"
+            ? [li.kids[0].attrs.type, li.kids[0].className, li.kids[0].disabled, !!li.kids[0].checked] : null, li.textContent]);
+          console.log(JSON.stringify([items("- [ ] write it\n- [x] test it\n  more\n- plain"), items("1. [X] one\n2. [ ] two"),
+            renderMarkdown("- [ ] a").kids[0].tag, renderMarkdown("1. [ ] a").kids[0].tag]));
+        """)
+        self.assertEqual(got, [
+            [["md-task", ["checkbox", "md-check", True, False], "write it"], ["md-task", ["checkbox", "md-check", True, True], "test it more"],
+             ["", None, "plain"]],
+            [["md-task", ["checkbox", "md-check", True, True], "one"], ["md-task", ["checkbox", "md-check", True, False], "two"]],
+            "ul", "ol"])
+
+    def test_callouts_get_a_label_and_their_kind(self):
+        got = self.run_md(r"""
+          const show = (src) => { const q = renderMarkdown(src).kids[0]; return [q.tag, q.className, q.kids.map((k) => k.textContent)]; };
+          console.log(JSON.stringify([show("> [!NOTE]\n> Read this."), show("> [!TIP]\n> A **tip**."), show("> [!warning] Careful."),
+            show("> [!IMPORTANT]\n> Must."), show("> [!CAUTION]\n> Not one."), show("> Just a quote.")]));
+        """)
+        self.assertEqual(got, [
+            ["blockquote", "md-callout md-callout-note", ["Note", "Read this."]], ["blockquote", "md-callout md-callout-tip", ["Tip", "A tip."]],
+            ["blockquote", "md-callout md-callout-warning", ["Warning", "Careful."]], ["blockquote", "md-callout md-callout-important", ["Important", "Must."]],
+            ["blockquote", "md-quote", ["[!CAUTION]\nNot one."]], ["blockquote", "md-quote", ["Just a quote."]]])
+
+    def test_outbox_images_show_inline_only_in_their_agents_chat(self):
+        got = self.run_md(r"""
+          STATE = { agents_list: [{ id: "a1", name: "coder", running: true, state: "ready" }] };
+          globalThis.chatThumb = (a, what, path) => el("button", { class: "chat-thumb" }, `${a.id} ${what} ${path}`);
+          const show = (src, ctx) => renderMarkdown(src, ctx).kids[0].kids.map((k) => [k.className, k.textContent]);
+          const ctx = { agentId: "a1" };
+          console.log(JSON.stringify([show("![shot](outbox/shot.png)", ctx), show("![shot](~/outbox/ui/a.JPG)", ctx),
+            show("![shot](/home/agent/outbox/b.webp)", ctx), show("![shot](outbox/shot.png)"), show("![shot](outbox/shot.png)", { agentId: "gone" }),
+            show("![web](https://example.com/x.png)", ctx), show("![x](outbox/../x.png)", ctx), show("![x](scratch/x.png)", ctx),
+            show("![x](outbox/notes.md)", ctx)]));
+        """)
+        self.assertEqual(got, [
+            [["chat-thumb", "a1 outbox shot.png"]], [["chat-thumb", "a1 outbox ui/a.JPG"]], [["chat-thumb", "a1 outbox b.webp"]],
+            [["md-img", "[image: shot]"]], [["md-img", "[image: shot]"]], [["md-img", "[image: web]"]],
+            [["md-img", "[image: x]"]], [["md-img", "[image: x]"]], [["md-img", "[image: x]"]]])
+
+    def test_links_to_vm_files_open_the_viewer(self):
+        got = self.run_md(r"""
+          STATE = { agents_list: [{ id: "r", repo: "me/app" }, { id: "s", repo: null }, { id: "q", profile: "research" }] };
+          const opened = [];
+          globalThis.openFile = (a, what, path) => opened.push([a.id, what, path]);
+          const show = (src, id) => [renderMarkdown(src, id && { agentId: id }).kids[0].kids[0]].map((k) => {
+            if (k.className === "link md-file") { k.fire("click"); return ["file", k.kids[0].textContent, k.textContent]; }
+            return [k.tag, k.className, k.textContent];
+          })[0];
+          const out = [show("[report](~/outbox/report.md)", "s"), show("[r](outbox/r.txt)", "r"), show("[r](/home/agent/outbox/r.txt)", "q"),
+            show("[shot](/attachments/ab12/shot.png)", "s"), show("[notes](~/scratch/notes.txt)", "s"), show("[main](src/main.py)", "r"),
+            show("[readme](./README.md)", "r"), show("[up](~/outbox/../secret)", "s"), show("[up](src/../../etc/passwd)", "r"),
+            show("[notes](~/scratch/notes.txt)", "r"), show("[notes](~/scratch/notes.txt)", "q"), show("[main](src/main.py)", "s"),
+            show("[git](src/.git/config)", "r"), show("[home](~/.ssh/id_rsa)", "s"), show("[report](~/outbox/report.md)"),
+            show("[dir](outbox/)", "s")];
+          console.log(JSON.stringify([out, opened]));
+        """)
+        out, opened = got
+        self.assertEqual(out[:7], [["file", "md", "mdreport"], ["file", "txt", "txtr"], ["file", "txt", "txtr"], ["file", "png", "pngshot"],
+                                   ["file", "txt", "txtnotes"], ["file", "py", "pymain"], ["file", "md", "mdreadme"]])
+        self.assertEqual(opened, [["s", "outbox", "report.md"], ["r", "outbox", "r.txt"], ["q", "outbox", "r.txt"], ["s", "attachments", "ab12/shot.png"],
+                                  ["s", "scratch", "notes.txt"], ["r", "repo", "src/main.py"], ["r", "repo", "README.md"]])
+        for k in out[7:]:  # .., a source the agent doesn't have, .git, other home folders, no agent, a folder: text as before
+            self.assertEqual(k[:2], ["span", ""], k)

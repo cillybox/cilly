@@ -1,8 +1,9 @@
 """Projects: a reusable setup for agents that work on the same thing.
 
 A project holds instructions for CLAUDE.md, extra allowed hosts, its repositories,
-defaults for new agents, a research agent, files every agent gets read-only, and
-notes: things worth remembering that agents suggest and you approve.
+defaults for new agents, a research agent, whether its coding agents may hand work to
+each other without your review, files every agent gets read-only, and notes: things
+worth remembering that agents suggest and you approve.
 
 Settings live in projects.json (config dir, mode 0600, no secrets in it); files in
 <data dir>/projects/<id>/files/.  Everything here is checked again on load, because
@@ -108,6 +109,7 @@ def _blank(pid: str, name: str) -> dict:
             "defaults": {"mode": None, "auto_stop": None, "image": None, "model": None, "effort": None, "mcp": [], "plugins": [], "skills": [], "keep_outbox": None,
                          "model_server": None, "skip_global": [], "account": None, "disk_gb": None},
             "research_agent": None, "research_auto": False, "route": None,
+            "handoff_auto": False, "handoff_rounds": 0, "handoff_paused": False,
             "notes": [], "pending": [], "seen": [], "files": []}
 
 
@@ -150,6 +152,11 @@ def _checked(p: dict) -> dict | None:
     ra = p.get("research_agent")
     out["research_agent"] = ra if isinstance(ra, str) and re.fullmatch(r"[0-9a-f]{8}", ra) else None
     out["research_auto"] = p.get("research_auto") is True and bool(out["research_agent"])
+    # handoffs between its coding agents without your review, so many rounds in a row (the panel counts them)
+    out["handoff_auto"] = p.get("handoff_auto") is True
+    hr = p.get("handoff_rounds")
+    out["handoff_rounds"] = hr if type(hr) is int and 0 <= hr <= 1_000_000 else 0
+    out["handoff_paused"] = p.get("handoff_paused") is True
     for key, limit in (("notes", MAX_NOTES), ("pending", MAX_PENDING)):
         out[key] = [{"id": n["id"], "text": clean_text(n.get("text"), MAX_NOTE), "created": str(n.get("created") or "")[:40],
                      "agent": n.get("agent") if isinstance(n.get("agent"), str) else None}

@@ -61,7 +61,7 @@ class ThemeTests(unittest.TestCase):
         a, same = TH.save_theme(a, tid, {"name": "Mine 2"})
         self.assertEqual((same, a["themes"][tid]["name"], a["themes"][tid]["colors"]), (tid, "Mine 2", {}))
         all_ = TH.all_themes(a)
-        self.assertEqual(list(all_)[:3], ["dusk", "classic", "dystopian"])
+        self.assertEqual(list(all_)[:3], ["classic", "dusk", "dystopian"])
         self.assertEqual((all_["classic"]["builtin"], all_[tid]["builtin"]), (True, False))
         with self.assertRaises(TH.ThemeError):
             TH.save_theme(a, "classic", {"name": "Changed"})
@@ -70,12 +70,12 @@ class ThemeTests(unittest.TestCase):
         with self.assertRaises(TH.ThemeError):
             TH.set_standard(a, "deadbeef")
         a = TH.delete_theme(a, tid)
-        self.assertEqual(a, {"theme": "dusk", "themes": {}})  # the standard goes back to the default
+        self.assertEqual(a, {"theme": "classic", "themes": {}})  # the standard goes back to the default
 
     def test_the_config_file_is_checked_too(self):
         cfg = C._merge(C.DEFAULT_CONFIG, {})
         C.validate(cfg)
-        self.assertEqual((cfg["appearance"]["theme"], TH.STANDARD), ("dusk", "dusk"))  # Dusk unless you pick another
+        self.assertEqual((cfg["appearance"]["theme"], TH.STANDARD), ("classic", "classic"))  # Classic unless you pick another
         for a in ({"theme": "gone", "themes": {}},
                   {"theme": "classic", "themes": {"Mine": {"name": "Mine"}}},
                   {"theme": "classic", "themes": {"0123abcd": {"name": "Mine", "colors": {"--bg": "blue"}}}}):

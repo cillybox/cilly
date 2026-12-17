@@ -44,7 +44,8 @@ function folderCount(entries) {
   return [dirs ? `${dirs} folder${dirs === 1 ? "" : "s"}` : "", files ? `${files} file${files === 1 ? "" : "s"}` : ""].filter(Boolean).join(", ") || "Empty";
 }
 const SOURCE_ROOT = { repo: "repository", scratch: "~/scratch", outbox: "~/outbox" };
-function fileBrowser(a, up, extras, strip) {  // extras: the toolbar's right end (Export…); strip: a line under it
+// extras: the toolbar's right end (Export…); strip: a line under it; exportItem(anchor, item): Export… for one row
+function fileBrowser(a, up, extras, strip, exportItem) {
   const sources = fileSources(a);
   if (FB.key !== a.id || !sources.some((s) => s[0] === FB.what)) Object.assign(FB, { key: a.id, what: sources[0][0], path: "", sel: null });
   const list = el("div", { class: "fb-list" }), crumbs = el("div", { class: "fb-crumbs" }), head = el("div", { class: "fb-head" });
@@ -82,10 +83,22 @@ function fileBrowser(a, up, extras, strip) {  // extras: the toolbar's right end
     const path = (FB.path ? FB.path + "/" : "") + e.name, stamp = `${e.mtime}:${e.size}`;
     const meta = [e.kind === "file" ? fmtBytes(e.size) : e.kind === "link" ? "link, not followed" : e.kind === "other" ? "not a file" : "", fileAge(e.mtime)].filter(Boolean).join(" · ");
     const open = e.kind === "dir" ? () => go(path) : e.kind === "file" ? () => pick(path, stamp) : null;
-    return el("button", { class: "fb-row" + (FB.sel?.path === path ? " sel" : ""), disabled: !open, onclick: open || undefined,
+    const b = el("button", { class: "fb-row" + (FB.sel?.path === path ? " sel" : ""), disabled: !open, onclick: open || undefined,
       ondblclick: e.kind === "file" ? () => openFile(a, FB.what, path, stamp) : undefined },
       el("span", { class: "fb-icon" }, fileIcon(e.kind)), el("span", { class: "ellipsis", title: e.name }, e.name), el("span", { class: "fb-meta" }, meta),
       isPhone() ? el("span", { class: "chev", "aria-hidden": "true" }, open ? "›" : "") : "");
+    return exportItem && open ? el("div", { class: "fb-item" }, b, rowMenu(e, path)) : b;
+  };
+  const rowMenu = (e, path) => {
+    const item = { what: FB.what, path, kind: e.kind, size: e.size };
+    const more = el("button", { class: "icon-btn fb-act", type: "button", title: "More", "aria-label": `Actions for ${e.name}`, "aria-haspopup": "menu" }, "···");
+    more.addEventListener("click", () => {
+      const opened = openPop(more, el("div", { class: "menu", role: "menu" },
+        el("button", { class: "menu-item", role: "menuitem", onclick: () => { closePop(); exportItem(more, item); } }, "Export…")),
+      { width: 160, onClose: () => more.setAttribute("aria-expanded", "false") });
+      if (opened) more.setAttribute("aria-expanded", "true");
+    });
+    return more;
   };
   const drawList = () => {
     if (!entries) return;
@@ -219,9 +232,9 @@ function markedText(text, lang) {
 // ---- images in the chat: yours (from /attachments) and the ones the agent put in ~/outbox ----
 // Thumbnails are drawn once and kept, so redrawing the chat doesn't fetch them again.
 const CHAT_THUMBS = new Map(), THUMB_LOADING = new Set();
-function chatThumb(a, what, path) {
-  const key = `${a.id}:${what}:${path}`, name = path.split("/").pop();
-  const btn = el("button", { class: "chat-thumb", type: "button", title: name, "data-thumb": key, "data-agent": a.id, "data-what": what, "data-path": path,
+function chatThumb(a, what, path, big) {
+  const key = `${a.id}:${what}:${path}${big ? ":big" : ""}`, name = path.split("/").pop();
+  const btn = el("button", { class: "chat-thumb" + (big ? " big" : ""), type: "button", title: name, "data-thumb": key, "data-agent": a.id, "data-what": what, "data-path": path,
     onclick: () => {  // every picture in this chat, in the order they appear
       const all = [...document.querySelectorAll(".chat-thumb")].filter((b) => b.dataset.agent === a.id);
       openImages(a, all.map((b) => ({ what: b.dataset.what, path: b.dataset.path })), Math.max(0, all.indexOf(btn)));
@@ -233,7 +246,7 @@ function chatThumb(a, what, path) {
     const up = a.running && ["ready", "busy"].includes(a.state);
     if (up && !THUMB_LOADING.has(key)) {
       THUMB_LOADING.add(key);
-      fetchFile(a, what, path).then((info) => info.preview === "image" ? drawImage(info, 480) : null).then((c) => {
+      fetchFile(a, what, path).then((info) => info.preview === "image" ? drawImage(info, big ? 1600 : 480) : null).then((c) => {
         if (!c) return;
         c.classList.add("chat-thumb-img");
         CHAT_THUMBS.set(key, c);

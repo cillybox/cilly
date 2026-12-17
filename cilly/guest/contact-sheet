@@ -1,0 +1,42 @@
+#!/usr/bin/env node
+// contact-sheet <out.png> <image>...: one labelled sheet of up to 30 images, for reviewing many at once
+// without sending each one to the model. Rendered by the image's headless Chromium.
+"use strict";
+const fs = require("fs");
+const path = require("path");
+
+const [out, ...images] = process.argv.slice(2);
+if (!out || !images.length || !out.toLowerCase().endsWith(".png")) {
+  console.error("usage: contact-sheet <out.png> <image>...");
+  process.exit(2);
+}
+if (images.length > 30) {
+  console.error("at most 30 images per sheet; make several sheets");
+  process.exit(2);
+}
+const types = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp" };
+const cells = images.map((p, i) => {
+  const type = types[path.extname(p).toLowerCase()];
+  if (!type) { console.error(`${p}: not a PNG, JPEG, GIF or WebP`); process.exit(2); }
+  const data = fs.readFileSync(p).toString("base64");
+  const label = `${i + 1}. ${path.basename(p)}`.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  return `<figure><img src="data:${type};base64,${data}"><figcaption>${label}</figcaption></figure>`;
+});
+const cols = images.length <= 2 ? images.length : images.length <= 6 ? 3 : 4;
+const html = `<!doctype html><meta charset="utf-8"><style>
+body{margin:0;padding:12px;background:#fff;font:14px system-ui,sans-serif;color:#111}
+main{display:grid;grid-template-columns:repeat(${cols},1fr);gap:12px;width:${cols * 400 + (cols - 1) * 12}px}
+figure{margin:0;border:1px solid #ccc;padding:6px;background:#f6f6f6}
+img{display:block;width:100%;height:auto;max-height:600px;object-fit:contain;background:#fff}
+figcaption{padding-top:4px;font-family:monospace;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+</style><main>${cells.join("")}</main>`;
+
+(async () => {
+  const { chromium } = require("playwright");
+  const browser = await chromium.launch();
+  const page = await browser.newPage({ viewport: { width: cols * 400 + (cols - 1) * 12 + 24, height: 800 } });
+  await page.setContent(html, { waitUntil: "load" });
+  await page.screenshot({ path: out, fullPage: true });
+  await browser.close();
+  console.log(`${out}: ${images.length} image${images.length === 1 ? "" : "s"}`);
+})().catch((e) => { console.error(e.message); process.exit(1); });

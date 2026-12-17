@@ -597,6 +597,13 @@ class SummaryTests(ManagerCase):
         again = self.V.Manager(self.mgr.cfg)
         self.assertEqual((again.get(self.a.id).meta["state"], again.get(self.a.id).meta["idle_since"]), ("stopped", None))
 
+    def test_a_hand_edited_backlog_is_checked_on_load(self):
+        self.a.set(backlog=[{"id": "00000001", "text": "fine", "state": "odd"}, {"id": "../x", "text": "dropped"}],
+                   backlog_pending="nonsense", backlog_seen=["0123456789abcdef"])
+        m = self.V.Manager(self.mgr.cfg).get(self.a.id).meta
+        self.assertEqual(([(n["id"], n["state"]) for n in m["backlog"]], m["backlog_pending"]), ([("00000001", "open")], []))
+        self.assertNotIn("backlog_seen", self.a.public())
+
     def test_reset_to_clean_forgets_it(self):
         self.a.set(summary="Old work")
         self.mgr.reset_disk(self.a.id)

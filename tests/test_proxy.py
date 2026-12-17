@@ -1,12 +1,15 @@
 import ipaddress
 import json
 import os
+import select
 import socket
 import tempfile
 import threading
+import time
 import unittest
+from unittest import mock
 
-from cilly.egress_proxy import OPEN_WEB, Proxy, Refused, pump, parse_never_reach, normalize_allowlist, parse_connect, resolve_global, site_allowed
+from cilly.egress_proxy import HOLD_MAX, OPEN_WEB, Proxy, Refused, pump, parse_never_reach, normalize_allowlist, parse_connect, resolve_global, site_allowed
 
 
 def fake_resolver(table):
@@ -621,6 +624,189 @@ class ProxyEndToEnd(unittest.TestCase):
             self.assertEqual(f.read().count('"action": "deny"'), 3)
 
 
+class HoldTests(unittest.TestCase):
+    """A host that isn't on the allowlist waits for the owner. Every other refusal still comes at once."""
+    TABLE = {"wanted.example": ["140.82.112.7"], "site.org": ["140.82.112.5"], "lan.example": ["192.168.1.5"],
+             "loop.example": ["127.0.0.1"], "subnet.example": ["81.2.69.20"], "home.example": ["85.10.0.7"]}
+
+    def setUp(self):
+        tick = mock.patch("cilly.egress_proxy.HOLD_TICK", 0.05)
+        tick.start()
+        self.addCleanup(tick.stop)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.allow, self.denied, self.log = (os.path.join(self.tmp.name, n) for n in ("allow.txt", "denied.txt", "egress.log"))
+        self.write(self.allow, "site.org\n")
+        self.write(self.denied, "")
+        echo = socket.socket()
+        echo.bind(("127.0.0.1", 0))
+        echo.listen()
+        self.addCleanup(echo.close)
+
+        def answer(c):
+            c.sendall(b"echo:" + c.recv(100))
+            c.close()
+
+        def echo_loop():
+            while True:
+                try:
+                    c, _ = echo.accept()
+                except OSError:
+                    return
+                threading.Thread(target=answer, args=(c,), daemon=True).start()
+        threading.Thread(target=echo_loop, daemon=True).start()
+        self.connector = lambda family, sa: socket.create_connection(echo.getsockname())
+
+    @staticmethod
+    def write(path, text):
+        with open(path, "w") as f:
+            f.write(text)
+
+    def proxy(self, allow=(), hold=30, **kw):
+        kw.setdefault("allow_file", self.allow)
+        kw.setdefault("denied_file", self.denied)
+        p = Proxy(list(allow), {443}, self.log, resolver=fake_resolver(self.TABLE), connector=self.connector,
+                  proc_net=kw.pop("proc_net", DEFAULT_ONLY), hold=hold, **kw)
+        self.addCleanup(p._log.close)
+        return p
+
+    def open(self, p, head):
+        a, b = socket.socketpair()
+
+        def run():
+            try:
+                p.handle(b)
+            finally:
+                b.close()
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        self.addCleanup(t.join, 5)
+        self.addCleanup(a.close)
+        a.sendall(head if isinstance(head, bytes) else f"CONNECT {head} HTTP/1.1\r\n\r\n".encode())
+        return a, t
+
+    def reply(self, a, within=3):
+        a.settimeout(within)
+        return a.recv(4096)
+
+    def held(self, *conns):
+        return not select.select(conns, [], [], 0.3)[0]
+
+    def entries(self, action):
+        with open(self.log) as f:
+            return [e for e in map(json.loads, f) if e["action"] == action]
+
+    def test_proceeds_after_an_allow(self):
+        p = self.proxy()
+        a, t = self.open(p, "wanted.example:443")
+        self.assertTrue(self.held(a))
+        self.write(self.allow, "site.org\nwanted.example\n")  # how the panel's Allow, for the agent or everywhere, reaches it
+        self.assertTrue(self.reply(a).startswith(b"HTTP/1.1 200"))
+        a.sendall(b"ping")
+        a.shutdown(socket.SHUT_WR)
+        self.assertEqual(self.reply(a), b"echo:ping")
+        t.join(5)
+        deny, = self.entries("deny")
+        self.assertEqual((deny["host"], deny["code"], deny["hold"]), ("wanted.example", "host", 30))
+        self.assertEqual([e["outcome"] for e in self.entries("hold_end")], ["allowed"])
+        self.assertEqual([e["host"] for e in self.entries("allow")], ["wanted.example"])
+
+    def test_several_wake_together(self):
+        p = self.proxy()
+        conns = [self.open(p, "wanted.example:443")[0] for _ in range(3)]
+        self.assertTrue(self.held(*conns))
+        self.write(self.allow, "wanted.example\n")
+        for a in conns:
+            self.assertTrue(self.reply(a).startswith(b"HTTP/1.1 200"))
+
+    def test_refused_after_a_deny_and_not_held_again(self):
+        p = self.proxy()
+        a, _ = self.open(p, "wanted.example:443")
+        b, _ = self.open(p, "wanted.example:8443")  # another port is another card
+        self.assertTrue(self.held(a))
+        self.write(self.denied, "wanted.example:443\n")
+        self.assertIn(b"403", self.reply(a))
+        self.assertTrue(self.held(b))
+        start = time.monotonic()
+        c, _ = self.open(p, "wanted.example:443")
+        self.assertIn(b"403", self.reply(c))
+        self.assertLess(time.monotonic() - start, 2)
+        self.assertEqual([e.get("hold") for e in self.entries("deny") if e["port"] == 443], [30, None])
+        self.assertIn("denied", [e["outcome"] for e in self.entries("hold_end")])
+        self.write(self.allow, "wanted.example\nwanted.example:8443\n")  # allowing it later still works, as today
+        self.assertIn(b"200", self.reply(b))
+        d, _ = self.open(p, "wanted.example:443")
+        self.assertIn(b"200", self.reply(d))
+
+    def test_refused_when_the_time_runs_out(self):
+        p = self.proxy(hold=0.4)
+        start = time.monotonic()
+        a, _ = self.open(p, "wanted.example:443")
+        self.assertIn(b"403", self.reply(a))
+        self.assertGreaterEqual(time.monotonic() - start, 0.4)
+        self.assertEqual([e["outcome"] for e in self.entries("hold_end")], ["timeout"])
+
+    def test_the_vm_giving_up_ends_the_hold(self):
+        p = self.proxy()
+        a, t = self.open(p, "wanted.example:443")
+        self.assertTrue(self.held(a))
+        a.close()
+        t.join(3)
+        self.assertFalse(t.is_alive())
+        self.assertEqual([e["outcome"] for e in self.entries("hold_end")], ["closed"])
+
+    def assert_refused_at_once(self, p, head, code):
+        a, _ = self.open(p, head)
+        self.assertIn(b"403", self.reply(a, within=2), head)
+        e = self.entries("deny")[-1]
+        self.assertEqual(e.get("code"), code, head)
+        self.assertNotIn("hold", e, head)
+
+    def test_hard_refusals_are_not_held(self):
+        allowed = "lan.example\nloop.example\nsubnet.example\nhome.example\nsite.org\n"
+        self.write(self.allow, allowed)
+        p = self.proxy(proc_net=home_proc(self.tmp.name), never_reach=["85.10.0.0/24"])
+        self.assert_refused_at_once(p, "lan.example:443", "address")
+        self.assert_refused_at_once(p, "loop.example:443", "address")
+        self.assert_refused_at_once(p, "subnet.example:443", "local_network")
+        self.assert_refused_at_once(p, "home.example:443", "never_reach")
+        self.assert_refused_at_once(p, "site.org:22", "port")
+        self.assert_refused_at_once(p, "10.0.2.2:443", None)  # an IP literal
+        self.assert_refused_at_once(p, b"GET http://wanted.example/ HTTP/1.1\r\n\r\n", None)
+        research = self.proxy(["*"], allow_file=None)
+        self.assert_refused_at_once(research, "wanted.example:22", "open_web_port")
+        self.assertEqual(self.entries("hold_end"), [])
+
+    def test_an_allow_never_skips_the_address_checks(self):
+        p = self.proxy()
+        a, _ = self.open(p, "lan.example:443")
+        self.assertTrue(self.held(a))  # not looked up before it's allowed
+        self.write(self.allow, "lan.example\n")
+        self.assertIn(b"403", self.reply(a))
+        self.assertEqual(self.entries("deny")[-1]["code"], "address")
+        self.assertEqual([e["outcome"] for e in self.entries("hold_end")], ["refused"])
+        self.assertEqual(self.entries("allow"), [])
+
+    def test_held_connections_are_capped(self):
+        p = self.proxy()
+        conns = [self.open(p, f"wanted.example:{8000 + i}")[0] for i in range(HOLD_MAX)]
+        self.assertTrue(self.held(*conns))
+        self.assert_refused_at_once(p, "wanted.example:443", "host")
+        for a in conns:
+            a.close()
+        deadline = time.monotonic() + 5
+        while len(self.entries("hold_end")) < HOLD_MAX and time.monotonic() < deadline:
+            time.sleep(0.05)
+        b, _ = self.open(p, "wanted.example:443")
+        self.assertTrue(self.held(b))  # the places are free again
+
+    def test_no_hold_when_off_or_before_the_boot_is_done(self):
+        self.assert_refused_at_once(self.proxy(hold=0), "wanted.example:443", "host")
+        os.remove(self.denied)  # the panel writes it once the boot self-test is done
+        self.assert_refused_at_once(self.proxy(), "selftest.invalid:443", "host")
+        self.assert_refused_at_once(self.proxy(denied_file=None), "wanted.example:443", "host")
+
+
 class TokenScopeTests(unittest.TestCase):
     def test_push_held_token_cannot_dispatch_workflows(self):
         from cilly.egress_proxy import token_allowed
@@ -628,6 +814,57 @@ class TokenScopeTests(unittest.TestCase):
         self.assertFalse(token_allowed(tok, "api.github.com", "POST", "/repos/o/r/dispatches"))
         self.assertTrue(token_allowed(tok, "api.github.com", "GET", "/repos/o/r"))
 
+
+class OAuthStandInTests(unittest.TestCase):
+    """A signed-in MCP server's stand-in, as server.App._stand_ins hands it over: the proxy puts the access token
+    in for that server's host only.  Driven past the TLS layer, which tests/test_tokens.py covers."""
+    STAND, REAL = "cilly0123456789abcdef0123456789abcdef", "at-REAL-oauth-0123456789"
+
+    def setUp(self):
+        from cilly.egress_proxy import parse_tokens
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.proxy = Proxy(["api.eleven.example", "other.example"], {443}, os.path.join(self.tmp.name, "egress.log"),
+                           resolver=fake_resolver({}), proc_net=DEFAULT_ONLY)
+        self.addCleanup(self.proxy._log.close)
+        certs = {"cert": "/c.pem", "key": "/k.pem"}
+        self.tokens = parse_tokens({"hosts": {"api.eleven.example": certs, "other.example": certs},
+                                    "tokens": [{"stand_in": self.STAND, "value": self.REAL, "hosts": ["api.eleven.example"]}]})
+
+    def sent_to(self, host: str) -> str:
+        vm, vm_side = socket.socketpair()
+        site, site_side = socket.socketpair()
+        for x in (vm, vm_side, site, site_side):
+            self.addCleanup(x.close)
+            x.settimeout(5)
+        got = []
+
+        def answer():
+            head = b""
+            while b"\r\n\r\n" not in head:
+                head += site.recv(4096)
+            got.append(head.decode())
+            site.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            site.close()
+        t = threading.Thread(target=answer)
+        t.start()
+        vm.sendall(f"POST /mcp HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {self.STAND}\r\nContent-Length: 0\r\n\r\n".encode())
+        self.assertEqual(self.proxy._one_request(vm_side, site_side, host, self.tokens), "200")
+        t.join(5)
+        vm_side.close()
+        back = b""
+        while d := vm.recv(4096):
+            back += d
+        self.assertNotIn(self.REAL.encode(), back)
+        return got[0]
+
+    def test_the_stand_in_is_swapped_only_for_its_servers_host(self):
+        head = self.sent_to("api.eleven.example")
+        self.assertIn(f"Authorization: Bearer {self.REAL}", head)
+        self.assertNotIn(self.STAND, head)
+        head = self.sent_to("other.example")
+        self.assertNotIn(self.REAL, head)
+        self.assertNotIn("authorization", head.lower())  # the stand-in is dropped, never sent on
 
 if __name__ == "__main__":
     unittest.main()

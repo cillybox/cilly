@@ -1,6 +1,6 @@
 // cilly UI: projects. A project is a reusable setup for agents that work on the same thing:
 // instructions, allowed sites, repositories, defaults for new agents, a research agent,
-// files every coding agent gets read-only, and notes that agents suggest and you approve.
+// files every coding agent gets read-only, notes that agents suggest and you approve, and an overview of its agents' backlogs.
 "use strict";
 
 function projectById(pid) { return (STATE?.projects || []).find((p) => p.id === pid) || null; }
@@ -26,44 +26,125 @@ async function updateProject(pid, body, ok) {
 }
 
 const PROJECT_DRAFTS = {};  // project id -> what you typed and haven't saved, kept while you move between its screens
+// The open pull requests from agent branches (GET /api/prs, shared by every project): list is null until they've loaded
+const PROJECT_PRS = { list: null, errors: [] };
+async function loadProjectPrs() {
+  try { const r = await api("GET", "/api/prs"); PROJECT_PRS.list = r.prs; PROJECT_PRS.errors = r.errors; }
+  catch (e) { PROJECT_PRS.errors = [e.message]; }
+  if (UI.view === "project") VIEWS.project.update();
+}
+// A project's: on a repository one of its agents works on, or one of its agents' own
+function projectPrs(members) {
+  return (PROJECT_PRS.list || []).map((pr) => [pr, members.find((a) => a.pr === pr.url || (a.repo === pr.repo && a.branch === pr.branch))])
+    .filter(([pr, a]) => a || members.some((m) => m.repo === pr.repo));
+}
 
 VIEWS.project = {
   mount(main) {
     const page = el("div", { class: "page" }), inner = el("div", { class: "page-inner project-page" });
     page.append(inner); main.append(page);
     VIEWS.project.p = { inner };
+    loadProjectPrs();
   },
   update() {
     const P = VIEWS.project.p, p = projectById(UI.projectId);
     if (!P || !STATE) return;
     if (!p) { P.inner.replaceChildren(el("div", { class: "dashed-empty" }, "This project doesn't exist anymore.")); return; }
-    const members = STATE.agents_list.filter((a) => a.project === p.id);
+    const members = STATE.agents_list.filter((a) => a.project === p.id), prs = projectPrs(members);
     // a typed draft survives redraws until you save it
-    if (!changed("project", [p, members.map((a) => [a.id, a.name, statusText(a)]), isOwner(), isPhone(), STATE.repos, STATE.accounts, STATE.mcp_servers, STATE.plugins, STATE.skills, STATE.images,
+    if (!changed("project", [p, members.map((a) => [a.id, a.name, a.role, a.role_note, statusText(a), ownLine(a), a.repo, a.branch, a.pr, a.pr_ci, a.backlog]), UI.sec, prs, PROJECT_PRS.errors,
+      isOwner(), isPhone(), STATE.yolo_rounds, STATE.repos, STATE.accounts, STATE.mcp_servers, STATE.plugins, STATE.skills, STATE.images,
       STATE.agents_list.filter((a) => a.profile === "research").map((a) => [a.id, a.name])])) return;
     if (P.inner.contains(document.activeElement) && document.activeElement.matches("textarea, input:not([type=checkbox])")) { SIGS.project = null; return; }  // not while you type
     const drafts = PROJECT_DRAFTS[p.id] ||= {};
     P.inner.classList.toggle("m-proj", isPhone());
-    P.inner.replaceChildren(...(!isOwner() ? projectPageReadOnly(p, members) : isPhone() ? projectPhone(p, members, drafts) : projectPage(p, members, drafts)));
+    P.inner.replaceChildren(...(!isOwner() ? projectPageReadOnly(p, members, prs) : isPhone() ? projectPhone(p, members, drafts, prs) : projectPage(p, members, drafts, prs)));
   },
 };
 
-// The name (an inline field for the owner), the agents as chips, + New agent here and Delete project
-function projectHeader(p, members) {
-  const owner = isOwner(), title = owner ? projectTitle(p) : el("h1", { class: "page-title" }, p.name);
-  const head = el("div", { class: "row nowrap project-head" },
-    el("div", { class: "grow stack tight" }, title, projectChips(p, members)),
-    owner ? el("button", { class: "btn ghost danger-hover", onclick: () => deleteProject(p) }, "Delete project") : "");
-  return isPhone() ? el("div", { class: "stack tight" }, projectTop(() => go("agents"), "Agents"), head) : head;
+// The name (an inline field for the owner), a line of counts, a row per agent, + New agent here and the ··· menu
+function projectHeader(p, members, prs) {
+  const owner = isOwner(), phone = isPhone(), title = owner ? projectTitle(p) : el("h1", { class: "page-title" }, p.name);
+  const add = el("button", { class: "btn small" + (phone ? " wide-add" : ""), onclick: () => { NEW.project = p.id; NEW.applied = null; go("new"); } }, "+ New agent here");
+  const card = el("div", { class: "card proj-headcard" },
+    el("div", { class: "row nowrap ph-top" }, el("div", { class: "grow ph-title" }, title), phone ? "" : add, owner ? projectMenu(p, title) : ""),
+    projectSummary(p, members, prs),
+    members.length ? el("div", { class: "pa-list", id: "proj-agents" }, ...members.map(projectAgentRow))
+      : el("span", { class: "muted small" }, "No agents yet. Move one here from its ⋮ menu, or create one here."),
+    phone ? add : "");
+  return phone ? el("div", { class: "stack tight" }, projectTop(() => go("agents"), "Agents"), card) : card;
 }
 // A phone's way up: "← Agents" on the project, "← Lantern" on one of its screens
-const projectTop = (back, label, more) => el("div", { class: "row nowrap m-proj-top" },
-  el("button", { class: "link m-back-link", onclick: back }, "← " + label), el("span", { class: "grow" }), more || "");
-function projectChips(p, members) {
-  return el("div", { class: "row tight" }, ...members.map((a) => el("button", { class: "agent-chip", type: "button", title: statusText(a), onclick: () => go("agent", { agentId: a.id, tab: "chat" }) },
-    stateIcon(statusKey(a)), a.name)),
-    members.length ? "" : el("span", { class: "muted small" }, "No agents yet. Move one here from its ⋮ menu, or create one here."),
-    el("button", { class: "chip add", type: "button", onclick: () => { NEW.project = p.id; NEW.applied = null; go("new"); } }, "+ New agent here"));
+const projectTop = (back, label) => el("div", { class: "row nowrap m-proj-top" }, el("button", { class: "link m-back-link", onclick: back }, "← " + label));
+function projectMenu(p, title) {
+  const rename = () => { title.focus(); title.select(); };
+  const menu = el("button", { class: "icon-btn", title: "More", "aria-label": `Actions for ${p.name}`, "aria-haspopup": "menu", onclick: () => openPop(menu, el("div", { class: "menu", role: "menu" },
+    el("button", { class: "menu-item", role: "menuitem", onclick: () => { closePop(); rename(); } }, "Rename"),
+    el("button", { class: "menu-item danger", role: "menuitem", onclick: () => { closePop(); deleteProject(p); } }, "Delete project"))) }, "···");
+  return menu;
+}
+const liveBacklog = (p) => projectCoders(p).reduce((sum, a) => sum + backlogLive(a).length, 0);
+// "2 agents · 1 needs you · 1 open PR · 4 backlog items · 2 suggested notes": each count opens its tab or group, and a zero is left out
+function projectSummary(p, members, prs) {
+  const needs = members.filter(needsYou).length, backlog = liveBacklog(p);
+  const counts = [[members.length, plural(members.length, "agent"), null, "proj-agents"],
+    [needs, `${needs} ${needs === 1 ? "needs" : "need"} you`, null, "proj-agents", "warn"],
+    [prs.length, plural(prs.length, "open PR"), "overview", "proj-prs"],
+    [backlog, plural(backlog, "backlog item"), "backlog"],
+    [p.pending.length, plural(p.pending.length, "suggested note"), "overview", "proj-pending", "accent-fg"]].filter(([n]) => n);
+  return el("div", { class: "proj-sum" }, ...counts.flatMap(([, words, tab, id, cls = ""], i) => [i ? el("span", { class: "dot-sep", "aria-hidden": "true" }, "·") : "",
+    isOwner() ? el("button", { class: "link quiet " + cls, onclick: () => openProjectPart(p, tab, id) }, words) : el("span", { class: cls }, words)]));
+}
+function openProjectPart(p, tab, id) {
+  if (tab && tab !== (isPhone() ? UI.sec : projectTab())) go("project", { projectId: p.id, sec: tab });
+  if (id) $(id)?.scrollIntoView({ block: "start", behavior: "smooth" });
+}
+function projectAgentRow(a) {
+  const n = (a.pr || "").match(/\/pull\/(\d+)$/)?.[1], line = ownLine(a);
+  return el("div", { class: "pa-row" },
+    el("button", { class: "pa-open", type: "button", title: `Open ${a.name}`, onclick: () => go("agent", { agentId: a.id, tab: "chat" }) },
+      stateIcon(statusKey(a)),
+      el("span", { class: "grow stack0" },
+        el("span", { class: "row nowrap tight" }, el("strong", { class: "ellipsis" }, a.name), roleChip(a),
+          el("span", { class: "dim small mono ellipsis" }, a.profile === "research" ? "Open web" : a.repo || "No repository")),
+        el("span", { class: "small muted ellipsis" }, stateWords(a), line ? ` · ${line}` : ""))),
+    (n && prChip(a, n, isPhone())) || (a.profile === "research" ? "" : el("span", { class: "dim small pa-pr" }, "No PR yet")));
+}
+// Who's who: every coding agent with its role, note, project, state and PR, the role and note editable in place
+VIEWS.team = {
+  mount(main) {
+    const list = el("div", { class: "card flush pa-list ww-list" });
+    main.append(pageHead(el("div", { class: "stack0" }, el("h1", { class: "page-title" }, "Who's who"),
+      el("span", { class: "muted" }, "Your coding agents and what each one does. They read this in their notes, so they know whom to hand work to."))),
+    el("div", { class: "page" }, el("div", { class: "page-inner under-head" }, list)));
+    VIEWS.team.p = { list };
+  },
+  update() {
+    const P = VIEWS.team.p;
+    if (!P || !STATE) return;
+    const coders = STATE.agents_list.filter((a) => a.profile !== "research" && !a.archived)
+      .sort((x, y) => projectName(x.project).localeCompare(projectName(y.project)) || x.name.localeCompare(y.name));
+    if (typingIn(P.list) || !changed("team", [coders.map((a) => [a.id, a.name, a.role, a.role_note, a.project, statusText(a), a.pr, a.pr_ci]), isPhone()])) return;
+    P.list.replaceChildren(...(coders.length ? coders.map(whoRow) : [el("div", { class: "list-row muted" }, "No coding agents yet.")]));
+  },
+};
+function whoRow(a) {
+  const n = (a.pr || "").match(/\/pull\/(\d+)$/)?.[1];
+  return el("div", { class: "pa-row ww-row" },
+    el("button", { class: "pa-open", type: "button", title: `Open ${a.name}`, onclick: () => go("agent", { agentId: a.id, tab: "chat" }) },
+      stateIcon(statusKey(a)),
+      el("span", { class: "grow stack0" }, el("strong", { class: "ellipsis" }, a.name),
+        el("span", { class: "small muted ellipsis" }, projectName(a.project) || "No project", " · ", stateWords(a)))),
+    el("div", { class: "ww-role" }, ...roleInputs(a)),
+    (n && prChip(a, n, isPhone())) || el("span", { class: "dim small pa-pr" }, "No PR yet"));
+}
+// The tabs under the header on the PC, each its own screen on a phone. Which one is open is UI.sec, so Back and a reload keep it.
+const PROJECT_TABS = [["overview", "Overview"], ["notes", "Instructions and notes"], ["backlog", "Backlog"], ["files", "Files"], ["settings", "Settings"]];
+const projectTab = () => (PROJECT_TABS.some(([k]) => k === UI.sec) ? UI.sec : "overview");
+function projectTabs(p) {
+  const counts = { backlog: liveBacklog(p), files: p.files.length };
+  return el("div", { class: "tabs proj-tabs", role: "tablist" }, ...PROJECT_TABS.map(([k, label]) => el("button", { class: "tab" + (projectTab() === k ? " on" : ""), role: "tab",
+    "aria-selected": String(projectTab() === k), onclick: () => go("project", { projectId: p.id, sec: k }) }, label, k in counts ? el("span", { class: "plain-n" }, String(counts[k])) : "")));
 }
 async function deleteProject(p) {
   if (!(await confirmModal(`Delete ${p.name}?`, "Its agents stay, with their own settings, under Other agents. The project's instructions, sites, notes and files are deleted.", "Delete project", true))) return;
@@ -81,6 +162,7 @@ function projectReadParts(p) {
   return {
     instructions: { title: "Instructions", sub: "", body: [p.instructions ? el("div", { class: "q-full" }, p.instructions) : el("div", { class: "muted" }, "None yet.")] },
     notes: { title: "Notes", sub: "", body: [p.notes.length ? el("div", { class: "card flush" }, ...p.notes.map((n) => el("div", { class: "note-row" }, n.text))) : el("div", { class: "muted" }, "None yet.")] },
+    backlog: { title: "Backlog", sub: "", body: backlogOverview(p, false) },
     files: { title: "Files", sub: "Read-only at /attachments/project/ for every coding agent here.",
       body: [p.files.length ? el("div", { class: "card flush" }, ...p.files.map((f) => el("div", { class: "note-row row nowrap" },
         el("code", { class: "grow ellipsis small" }, f.name), el("span", { class: "dim small" }, fmtBytes(f.size))))) : el("div", { class: "muted" }, "None yet.")] },
@@ -92,12 +174,13 @@ function projectReadParts(p) {
       roRow("Left out of the global allowlist", list(d.skip_global || [])))] },
     research: { title: "Web research", card: true, yolo: !!(p.research_agent && p.research_auto),
       body: [roRow("Answered by", research ? research.name : none()), p.research_agent ? roRow("YOLO mode", on(!!p.research_auto)) : ""] },
+    handoffs: { title: "Handoffs", card: true, yolo: p.handoff_auto, body: [roRow("Without my review", on(!!p.handoff_auto)), handoffPaused(p)] },
     sites: { title: "Allowed sites", card: true, body: [roRow("Route", routeLabel(p.route || STATE.routes?.standard)),
       el("div", { class: "note-row" }, p.allow.length ? el("pre", { class: "ro-sites" }, p.allow.join("\n")) : el("span", { class: "muted" }, "None yet."))] },
   };
 }
-function projectPageReadOnly(p, members) {
-  return [projectHeader(p, members), el("div", { class: "muted pretty" }, "You can change a project's settings from your PC."), ...projectColumns(projectReadParts(p))];
+function projectPageReadOnly(p, members, prs) {
+  return [projectHeader(p, members, prs), el("div", { class: "muted pretty" }, "You can change a project's settings from your PC."), ...projectColumns(projectReadParts(p))];
 }
 
 // The project's name is a field: Enter or clicking away saves, Esc puts it back
@@ -134,17 +217,8 @@ function projectParts(p, drafts) {
   showDirty();
 
   // suggested notes, from the agents (~/outbox/project-notes.md); you can edit one before adding it
-  const pending = p.pending.map((n) => {
-    const t = el("textarea", { class: "note-edit", rows: 2, value: n.text, "aria-label": "Suggested note" });
-    const fit = () => { t.style.height = "auto"; t.style.height = t.scrollHeight + "px"; };  // you read all of it before you add it
-    t.addEventListener("input", fit);
-    setTimeout(fit);  // once it's on the page
-    return el("div", { class: "note-pending" },
-      el("div", { class: "row nowrap" }, el("span", { class: "accent-fg small grow" }, `From ${n.agent ? agentName(n.agent) : "an agent"}`), el("span", { class: "dim small" }, ago(n.created))), t,
-      el("div", { class: "row" }, el("span", { class: "grow" }),
-        el("button", { class: "btn small ghost", onclick: () => noteAction(p, n.id, "dismiss", {}, "Dismissed") }, "Dismiss"),
-        el("button", { class: "btn small primary", onclick: () => noteAction(p, n.id, "approve", { text: t.value }, "Added to the notes") }, "Add to notes")));
-  });
+  const pending = p.pending.map((n) => suggestion(n, "Suggested note", "Add to notes",
+    (action, body) => noteAction(p, n.id, action, body, action === "approve" ? "Added to the notes" : "Dismissed")));
   const noteIn = el("input", { class: "input bare grow", placeholder: "Add a note", maxlength: 500, "aria-label": "New note" });
   const addNote = async () => {
     if (!noteIn.value.trim()) return;
@@ -198,24 +272,24 @@ function projectParts(p, drafts) {
     acctSel.addEventListener("change", () => setD("account", acctSel.value || null));
   }
 
-  const lines = p.instructions.split("\n").filter((l) => l.trim()).length;
   return {
     pending: pending.length ? { title: "Suggested notes", sub: "Agents suggest these by writing to ~/outbox/project-notes.md. Nothing is added until you say so.", body: pending } : null,
     instructions: { title: "Instructions", sub: "What every coding agent here should know. Added to CLAUDE.md after your Claude policy.", body: [instr],
-      foot: el("div", { class: "row nowrap" }, instrNote, saveInstr), summary: lines ? plural(lines, "line") : "Empty" },
-    notes: { title: "Notes", sub: "Short facts agents learned. Running agents use them right away.", summary: String(p.notes.length),
+      foot: el("div", { class: "row nowrap" }, instrNote, saveInstr) },
+    notes: { title: "Notes", sub: "Short facts agents learned. Running agents use them right away.",
       body: [el("div", { class: "card flush" }, ...p.notes.map((n) => el("div", { class: "note-row row nowrap" }, el("span", { class: "grow pretty" }, n.text),
         el("button", { class: "btn small ghost danger-hover", onclick: () => noteAction(p, n.id, "remove", {}, "Note removed") }, "Remove"))),
       el("div", { class: "note-row row nowrap" }, noteIn, el("button", { class: "btn small", onclick: addNote }, "Add")))] },
+    backlog: { title: "Backlog", sub: "Everything on each agent's backlog, done or not. Add and change items on an agent's Backlog tab.",
+      body: backlogOverview(p, true, true) },
     files: { title: "Files", sub: "Read-only for every coding agent here.", tip: "At /attachments/project/ in each coding agent's VM. Research agents don't get them. Up to 50 files, 25 MiB each.",
-      summary: String(p.files.length),
       body: [el("div", { class: "card flush" }, ...p.files.map((f) => el("div", { class: "note-row row nowrap" },
         el("code", { class: "grow ellipsis small" }, f.name), el("span", { class: "dim small" }, fmtBytes(f.size)),
         el("button", { class: "btn small ghost danger-hover", onclick: async () => {
           try { await api("POST", `/api/projects/${p.id}/files`, { remove: f.name }); toast(`Removed ${f.name}`); await loadState(); } catch (e) { toast(e.message, true); }
         } }, "Remove"))),
       el("button", { class: "note-row add-row", type: "button", onclick: () => picker.click() }, "+ Upload files"), picker)] },
-    defaults: { title: "Defaults for new agents", card: true, summary: p.repos.length ? plural(p.repos.length, "repo") : "Not set", body: [el("div", { class: "proj-defaults" },
+    defaults: { title: "Defaults for new agents", card: true, body: [el("div", { class: "proj-defaults" },
       pdRow(optSec("Repositories", el("span", { class: "dim small" }, "Offered first when you create an agent here."),
         repos.length ? el("div", { class: "row tight" }, ...repos) : el("span", { class: "muted small" }, "Add repositories in Settings, GitHub access first."))),
       acctSel ? pdRow(optSec("GitHub account", el("div", { class: "stack tight" }, acctSel, el("span", { class: "dim small pretty" },
@@ -260,7 +334,7 @@ function projectParts(p, drafts) {
         ...globalSites(d.skip_global || [], (next) => setD("skip_global", next)))))))] },
     research: { title: "Web research", card: true, yolo: !!(p.research_agent && p.research_auto),
       tip: "Coding agents here ask this research agent. It stays in its own VM, without the project's files or instructions.",
-      summary: p.research_agent ? agentName(p.research_agent) : "None", body: [
+      body: [
       optSec("Answered by", ra),
       p.research_agent ? el("label", { class: "opt-sec row nowrap" }, el("div", { class: "grow stack0" }, el("span", {}, "YOLO mode"),
         el("span", { class: "muted small" }, "Approve questions and forward findings without your review.")),
@@ -268,50 +342,119 @@ function projectParts(p, drafts) {
         if (on && !(await confirmModal("Turn on YOLO mode?", "Questions leave the sandbox and web findings reach this project's agents without you reading them first.", "Turn on"))) return;
         setSw(b, on); updateProject(p.id, { research_auto: on });
       }, "yolo")) : ""] },
-    sites: { title: "Allowed sites", card: true, summary: String(p.allow.length),
+    handoffs: { title: "Handoffs", card: true, yolo: p.handoff_auto, body: [
+      el("label", { class: "opt-sec row nowrap" }, el("div", { class: "grow stack0" }, el("span", {}, "Agents here may hand work to each other without my review"),
+        el("span", { class: "muted small pretty" }, "Only between coding agents in this project. " + (STATE.yolo_rounds == null
+          ? "Their files are still checked. There's no round limit in Settings, so they never wait for you."
+          : `Their files are still checked, and after ${STATE.yolo_rounds} rounds in a row the next handoff waits for you.`))),
+      sw(p.handoff_auto, async (on, b) => {
+        if (on && !(await confirmModal("Let agents here hand work to each other?", "Their files and messages reach each other without you reading them first.", "Turn on"))) return;
+        setSw(b, on); updateProject(p.id, { handoff_auto: on });
+      }, "yolo")), handoffPaused(p)] },
+    sites: { title: "Allowed sites", card: true,
       tip: "On top of the global allowlist. One per line. *.example.com covers subdomains, and example.com:8080 allows just that port.",
       body: [optSec("Route", routeSelect(p.route, (v) => updateProject(p.id, { route: v }, v ? `${p.name}'s agents take ${routeLabel(v)}` : `${p.name} follows Settings`),
         `Same as Settings (${routeLabel(STATE.routes?.standard)})`, "Project route"),
       el("span", { class: "dim small pretty" }, routeNote(p.route || STATE.routes?.standard) + " An agent's own route wins.")), sites, sitesOut], foot: el("div", { class: "row nowrap" }, el("span", { class: "dim small grow" }, "Running agents use them right away."), saveSites) },
   };
 }
-const PROJECT_MAIN = ["pending", "instructions", "notes", "files", "defaults"], PROJECT_SIDE = ["research", "sites"];
-function projectColumns(parts) {
-  const title = (x) => (x.tip ? [x.title, infoTip(x.tip)] : x.title);  // a longer explanation behind an (i)
-  const section = (x) => x && projSection(title(x), x.sub, ...x.body, x.foot || "");
-  const card = (x) => el("div", { class: "card flush" + (x.yolo ? " yolo-on" : "") },
-    el("div", { class: "opt-head stack0" }, el("span", { class: "title-row" }, title(x)), x.sub ? el("span", { class: "muted small pretty" }, x.sub) : ""),
+const PROJECT_MAIN = ["pending", "instructions", "notes", "backlog", "files", "defaults"], PROJECT_SIDE = ["research", "handoffs", "sites"];
+// The round limit was reached: handoffs wait in the inbox until you message an agent here
+const handoffPaused = (p) => (p.handoff_auto && p.handoff_paused ? el("div", { class: "opt-sec warn small pretty" },
+  `Paused after ${plural(p.handoff_rounds, "round")} without review. New handoffs wait in the inbox until you message an agent here.`) : "");
+// A part as a section, or as a card with its title on top
+function projectBlock(x) {
+  if (!x) return "";
+  const title = x.tip ? [x.title, infoTip(x.tip)] : x.title;  // a longer explanation behind an (i)
+  if (!x.card) return projSection(title, x.sub, ...x.body, x.foot || "");
+  return el("div", { class: "card flush" + (x.yolo ? " yolo-on" : "") },
+    el("div", { class: "opt-head stack0" }, el("span", { class: "title-row" }, title), x.sub ? el("span", { class: "muted small pretty" }, x.sub) : ""),
     ...x.body, x.foot ? el("div", { class: "opt-sec" }, x.foot) : "");
-  return [el("div", { class: "proj-cols" }, el("div", { class: "proj-main" }, ...PROJECT_MAIN.map((k) => (parts[k]?.card ? card(parts[k]) : section(parts[k])) || "")),
-    el("div", { class: "proj-side" }, ...PROJECT_SIDE.map((k) => card(parts[k]))))];
 }
-function projectPage(p, members, drafts) { return [projectHeader(p, members), ...projectColumns(projectParts(p, drafts))]; }
-// A phone: the chips and suggested notes, then one row per part, each opening its own screen
-function projectPhone(p, members, drafts) {
-  const parts = projectParts(p, drafts), x = parts[UI.sec], top = projectTop;
-  if (x && UI.sec !== "pending") {
-    return [top(() => go("project", { projectId: p.id }), p.name),
-      el("h1", { class: "m-h1" }, x.title), x.sub || x.tip ? el("div", { class: "muted small pretty" }, [x.sub, x.tip].filter(Boolean).join(" ")) : "",  // a phone's own screen has room
-      ...(x.card ? [el("div", { class: "card flush" + (x.yolo ? " yolo-on" : "") }, ...x.body)] : x.body),
-      x.foot ? el("div", { class: "m-foot" }, x.foot) : ""];
+function projectColumns(parts, main = PROJECT_MAIN, side = PROJECT_SIDE) {
+  return [el("div", { class: "proj-cols" }, el("div", { class: "proj-main" }, ...main.map((k) => projectBlock(parts[k]))),
+    el("div", { class: "proj-side" }, ...side.map((k) => projectBlock(parts[k]))))];
+}
+// Suggested notes to approve, what the agents have open and their pull requests
+function projectOverview(p, prs, parts) {
+  const sec = (id, title, sub, more, ...body) => el("div", { class: "stack tight proj-sec", id },
+    el("div", { class: "row nowrap" }, el("div", { class: "grow stack0" }, el("span", { class: "section-title" }, title), el("span", { class: "muted small pretty" }, sub)), more), ...body);
+  const pending = projectBlock(parts.pending);
+  if (pending) pending.setAttribute("id", "proj-pending");
+  return [pending, el("div", { class: "over-cols" },
+    sec("proj-open", "Backlog", "What the agents here have open.",
+      el("button", { class: "link small", onclick: () => go("project", { projectId: p.id, sec: "backlog" }) }, "All items"), ...backlogOverview(p, true)),
+    sec("proj-prs", "Pull requests", "Open ones from the agents here.", el("button", { class: "link small", onclick: () => go("prs") }, "All PRs"), ...projectPrList(p, prs)))];
+}
+function projectPrList(p, prs) {
+  const errors = PROJECT_PRS.errors.map((e) => el("div", { class: "warn small pretty" }, prError(e)));
+  if (PROJECT_PRS.list === null) return [errors.length ? el("div", { class: "stack tight" }, ...errors) : el("div", { class: "muted" }, "Loading…")];
+  if (!prs.length) return [el("div", { class: "muted" }, "No open PRs from the agents here."), ...errors];
+  const more = (b) => el("div", { class: "note-row" }, b);
+  return [el("div", { class: "card flush" }, ...paged(`prs:${p.id}`, prs, projectPrRow, { wrap: more })), ...errors];
+}
+function projectPrRow([pr, a]) {
+  const [cls, words] = (a?.pr === pr.url && CI[a.pr_ci]) || ["off", ""];
+  return el("div", { class: "note-row row nowrap" }, el("span", { class: "st-dot " + cls, "aria-hidden": "true" }),
+    el("div", { class: "grow stack0" }, el("span", { class: "pretty" }, pr.title),
+      el("span", { class: "dim small" }, [`${pr.repo} #${pr.number}`, a?.name, pr.draft ? "Draft" : "Open", words].filter(Boolean).join(" · "))),
+    pr.url.startsWith("https://github.com/") ? el("a", { class: "btn small ghost", href: pr.url, target: "_blank", rel: "noopener noreferrer" }, "Review") : "");
+}
+function projectTabBody(p, prs, parts, tab) {
+  if (tab === "overview") return projectOverview(p, prs, parts);
+  if (tab === "notes") return [projectBlock(parts.instructions), projectBlock(parts.notes)];
+  if (tab === "backlog") return [projectBlock(parts.backlog)];
+  if (tab === "files") return [projectBlock(parts.files)];
+  return projectColumns(parts, ["defaults"], PROJECT_SIDE);
+}
+function projectPage(p, members, drafts, prs) {
+  return [projectHeader(p, members, prs), projectTabs(p), ...projectTabBody(p, prs, projectParts(p, drafts), projectTab())];
+}
+// A phone: the header, then a row per tab, each opening its own screen
+function projectPhone(p, members, drafts, prs) {
+  const tab = PROJECT_TABS.find(([k]) => k === UI.sec);
+  if (tab) {
+    return [projectTop(() => go("project", { projectId: p.id }), p.name), el("h1", { class: "m-h1" }, tab[1]),
+      ...projectTabBody(p, prs, projectParts(p, drafts), tab[0])];
   }
-  const title = projectTitle(p);
-  title.classList.add("m-h1");
-  const rename = () => { title.focus(); title.select(); };
-  const menu = el("button", { class: "icon-btn", "aria-label": `Actions for ${p.name}`, onclick: () => openPop(menu, el("div", { class: "menu" },
-    el("button", { class: "menu-item", onclick: () => { closePop(); rename(); } }, "Rename"),
-    el("button", { class: "menu-item danger", onclick: () => { closePop(); deleteProject(p); } }, "Delete project"))) }, "···");
-  const more = el("div", { class: "row nowrap" }, el("button", { class: "link", onclick: rename }, "Rename"), menu);
-  const row = (k) => el("button", { class: "m-set-row", onclick: () => go("project", { projectId: p.id, sec: k }) },
-    el("span", { class: "grow" }, parts[k].title), el("span", { class: "muted" }, parts[k].summary), el("span", { class: "chev", "aria-hidden": "true" }, "›"));
-  return [top(() => go("agents"), "Agents", more),
-    title, projectChips(p, members),
-    parts.pending ? projSection(`${parts.pending.title} · ${parts.pending.body.length}`, "", ...parts.pending.body) : "",
-    el("div", { class: "m-set-list" }, ...["instructions", "notes", "files", "defaults", "research", "sites"].map(row))];
+  const count = { overview: p.pending.length, notes: p.notes.length, backlog: liveBacklog(p), files: p.files.length };
+  const row = ([k, label]) => el("button", { class: "m-set-row", onclick: () => go("project", { projectId: p.id, sec: k }) },
+    el("span", { class: "grow" }, label), el("span", { class: "muted" }, count[k] ? String(count[k]) : ""), el("span", { class: "chev", "aria-hidden": "true" }, "›"));
+  return [projectHeader(p, members, prs), el("div", { class: "m-set-list" }, ...PROJECT_TABS.map(row))];
 }
 async function noteAction(p, nid, action, body, ok) {
   try { await api("POST", `/api/projects/${p.id}/notes/${nid}/${action}`, body); toast(ok); await Promise.all([loadState(), pollInbox()]); }
   catch (e) { toast(e.message, true); }
+}
+// Something an agent suggested, a note or a backlog item: you can edit it before adding it
+function suggestion(n, label, addLabel, act) {
+  const t = el("textarea", { class: "note-edit", rows: 2, value: n.text, "aria-label": label });
+  const fit = () => { t.style.height = "auto"; t.style.height = t.scrollHeight + "px"; };  // you read all of it before you add it
+  t.addEventListener("input", fit);
+  setTimeout(fit);  // once it's on the page
+  return el("div", { class: "note-pending" },
+    el("div", { class: "row nowrap" }, el("span", { class: "accent-fg small grow" }, `From ${n.agent ? agentName(n.agent) : "an agent"}`), el("span", { class: "dim small" }, ago(n.created))), t,
+    el("div", { class: "row" }, el("span", { class: "grow" }),
+      el("button", { class: "btn small ghost", onclick: () => act("dismiss", {}) }, "Dismiss"),
+      el("button", { class: "btn small primary", onclick: () => act("approve", { text: t.value }) }, addLabel)));
+}
+
+// The project's backlog: each coding agent's items under its name, the open ones or all of them. Items belong to an agent, so they're added on its tab.
+const projectCoders = (p) => (STATE.agents_list || []).filter((a) => a.project === p.id && a.profile !== "research");
+const BACKLOG_ORDER = { doing: 0, open: 1, check: 2, done: 3 };
+function backlogOverview(p, owner, all) {
+  const items = (a) => (all ? [...(a.backlog || [])].sort((x, y) => BACKLOG_ORDER[x.state] - BACKLOG_ORDER[y.state]) : backlogLive(a));
+  const groups = projectCoders(p).map((a) => [a, items(a)]).filter(([, xs]) => xs.length);
+  if (!groups.length) return [el("div", { class: "muted" }, all ? "No backlog items yet." : "Nothing open.")];
+  const more = (b) => el("div", { class: "note-row" }, b);
+  const meta = (a, n) => ({ doing: "Being worked on", check: `${a.name} says it did this`, done: "Done" })[n.state];
+  const row = (a, n) => el("div", { class: "note-row backlog-row" },
+    el("div", { class: "grow stack0" }, el("span", { class: "pretty" + (n.state === "done" ? " muted" : "") }, n.text), meta(a, n) ? el("span", { class: "small muted" }, meta(a, n)) : ""),
+    owner && n.state === "open" ? doNowButton(a, n) : "");
+  return groups.map(([a, xs]) => el("div", { class: "stack tight" },
+    el("div", { class: "row nowrap" }, el("strong", { class: "grow ellipsis" }, a.name),
+      el("button", { class: "link", onclick: () => go("agent", { agentId: a.id, tab: "backlog" }) }, "Open backlog")),
+    el("div", { class: "card flush" }, ...paged(`backlog:${p.id}:${a.id}${all ? ":all" : ""}`, xs, (n) => row(a, n), { wrap: more }))));
 }
 async function uploadProjectFiles(p, files) {
   for (const f of files) {

@@ -36,6 +36,9 @@ def _slots(cfg: dict) -> dict:
     for srv in cfg.get("mcp_servers", {}).values():
         for var in C.mcp_vars(srv):
             out[f"mcp:{var}"] = (cfg.setdefault("mcp_secrets", {}), var)
+    for name, srv in cfg.get("mcp_servers", {}).items():
+        if srv.get("auth") == "oauth":  # its sign-in: the tokens as JSON
+            out[f"mcp-oauth:{name}"] = (cfg.setdefault("mcp_oauth", {}), name)
     for name, r in cfg["egress"].get("routes", {}).items():
         if r.get("user") or r.get("kind") == "wireguard":  # a proxy's password, or a VPN's keys
             out[f"route:{name}"] = (r, "secret")

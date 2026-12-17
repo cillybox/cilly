@@ -15,7 +15,7 @@
 
   & body { -webkit-font-smoothing: none; font-synthesis: none; font-variant-ligatures: none; line-height: 1.3; }  /* Pixelify's fi looks like an A */
   & .sidebar { width: 300px; }
-  & .page-title, & .review-title, & .setup-title, & .m-h1, & .agent-head .name, & .m-set-page > .set-panel > .set-sub:first-child .title.big { font-weight: 400; letter-spacing: 0; text-shadow: 2px 2px 0 #000; }
+  & .page-title, & .review-title, & .setup-title, & .m-h1, & .agent-head .name, & .set-title { font-weight: 400; letter-spacing: 0; text-shadow: 2px 2px 0 #000; }
   & .msg-claude { line-height: 1.4; }
   & .md-h { font-family: var(--font-heading); font-weight: 400; }
 
@@ -61,7 +61,7 @@
   & .inbox-item { padding: 12px; margin-bottom: 6px; }
 
   /* chips, tabs, the selected row */
-  & .chip, & .pill, & .tag, & .ctx-pill, & .sandbox-badge, & .tool-line .verb { border: 1px solid var(--line-strong); }
+  & .chip, & .pill, & .tag, & .sb-chip, & .tool-line .verb { border: 1px solid var(--line-strong); }
   & .chip.on { border-color: var(--accent-line); }
   & .tab.on { box-shadow: inset 0 -2px 0 var(--accent-fg); }
   & .tab.on:focus-visible { box-shadow: inset 0 0 0 999px rgba(0, 0, 0, .22), inset 0 0 0 1px var(--accent-line), inset 0 -2px 0 var(--accent-fg); }
@@ -96,16 +96,13 @@
   & #sb-new .plus::before, & .round.send::before, & .icon-btn[aria-label="More actions"]::before, & .icon-btn.m-back::before,
   & .icon-btn[aria-label="Close"]::before, & .round[aria-label="Attach files"]::before, & .round[aria-label="Refresh"]::before,
   & .composer .x::before, & .sb-add::before, & .sb-more::before, & .fold-mark::before, & .lb-nav::before, & .hint::before, & #sb-inbox::before, & #sb-prs::before, & #sb-policy::before, & #sb-settings::before,
-  & .tool-line .verb[data-verb]::before, & .head-ss::before, & .sandbox-badge::before, & .ctx-pill::before, & .chev::before, & .m-find::before {
+  & .tool-line .verb[data-verb]::before, & .chev::before, & .m-find::before {
     content: ""; display: inline-block; flex: none; width: 16px; height: 16px; vertical-align: -3px; background: currentColor;
     -webkit-mask: var(--i) center / 16px 16px no-repeat; mask: var(--i) center / 16px 16px no-repeat;
   }
   /* an icon in front of a label */
-  & #sb-inbox::before, & #sb-prs::before, & #sb-policy::before, & #sb-settings::before, & .head-ss::before,
+  & #sb-inbox::before, & #sb-prs::before, & #sb-policy::before, & #sb-settings::before,
   & .tool-line .verb[data-verb]::before { margin-right: 8px; }
-  & .sandbox-badge .dot { display: none; }
-  & .sandbox-badge { color: var(--ok); } & .sandbox-badge.bad { color: var(--err); }
-  & .sandbox-badge > :not(.count-badge) { color: var(--fg-2); }
   & .chev { font-size: 0; }
   & #sb-new .plus::before { --i: image-set(url("icons/nav-new-agent.png") 1x, url("icons/32/nav-new-agent.png") 2x); }
   & #sb-inbox::before { --i: image-set(url("icons/nav-inbox.png") 1x, url("icons/32/nav-inbox.png") 2x); }
@@ -118,10 +115,19 @@
   & .icon-btn[aria-label="More actions"]::before { --i: image-set(url("icons/header-more.png") 1x, url("icons/32/header-more.png") 2x); }
   & .icon-btn.m-back::before { --i: image-set(url("icons/action-back.png") 1x, url("icons/32/action-back.png") 2x); }
   & .icon-btn[aria-label="Close"]::before, & .composer .x::before { --i: image-set(url("icons/action-close.png") 1x, url("icons/32/action-close.png") 2x); }
-  & .head-ss.start::before { --i: image-set(url("icons/header-start.png") 1x, url("icons/32/header-start.png") 2x); }
-  & .head-ss.stop::before { --i: image-set(url("icons/header-stop.png") 1x, url("icons/32/header-stop.png") 2x); }
-  & .sandbox-badge::before { --i: image-set(url("icons/header-sandbox.png") 1x, url("icons/32/header-sandbox.png") 2x); }
-  & .ctx-pill::before { --i: image-set(url("icons/header-context.png") 1x, url("icons/32/header-context.png") 2x); }
+  /* the agent header and tabs; the branch has no pixel icon */
+  & .ico { display: inline-block; flex: none; width: 16px; height: 16px; background: currentColor; -webkit-mask: var(--i) center / 16px 16px no-repeat; mask: var(--i) center / 16px 16px no-repeat; }
+  & .ico[data-ico="branch"] { display: none; }
+  & .ico[data-ico="chat"] { --i: image-set(url("icons/input-send.png") 1x, url("icons/32/input-send.png") 2x); }
+  & .ico[data-ico="tasks"] { --i: image-set(url("icons/state-queued.png") 1x, url("icons/32/state-queued.png") 2x); }
+  & .ico[data-ico="files"] { --i: image-set(url("icons/file-folder.png") 1x, url("icons/32/file-folder.png") 2x); }
+  & .ico[data-ico="logs"] { --i: image-set(url("icons/tool-bash.png") 1x, url("icons/32/tool-bash.png") 2x); }
+  & .ico[data-ico="sandbox"] { --i: image-set(url("icons/header-sandbox.png") 1x, url("icons/32/header-sandbox.png") 2x); }
+  & .ico[data-ico="research"] { --i: image-set(url("icons/tool-web.png") 1x, url("icons/32/tool-web.png") 2x); }
+  & .ico[data-ico="backlog"] { --i: image-set(url("icons/nav-inbox.png") 1x, url("icons/32/nav-inbox.png") 2x); }
+  & .ico[data-ico="more"] { --i: image-set(url("icons/header-more.png") 1x, url("icons/32/header-more.png") 2x); }
+  & .ico[data-ico="pr"] { --i: image-set(url("icons/nav-pull-requests.png") 1x, url("icons/32/nav-pull-requests.png") 2x); }
+  & .ico[data-ico="subagents"] { --i: image-set(url("icons/nav-agents.png") 1x, url("icons/32/nav-agents.png") 2x); }
   & .m-find svg { display: none; }  /* the phone's Go to button: the pixel magnifier the tool lines use */
   & .m-find::before { --i: image-set(url("icons/tool-search.png") 1x, url("icons/32/tool-search.png") 2x); }
   & .chev::before, & .fold-mark::before { --i: image-set(url("icons/action-chevron.png") 1x, url("icons/32/action-chevron.png") 2x); }

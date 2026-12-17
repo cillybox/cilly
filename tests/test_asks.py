@@ -19,6 +19,11 @@ def doc(**over):
     return json.dumps(dict({"version": 1, "questions": [dict(q, **over)]}))
 
 
+def review(**over):
+    r = {"title": "Sprites, second draft", "note": "Idle and walk.", "images": ["idle.png", "renders/walk v2.png"], "files": ["sheet.json"]}
+    return json.dumps({"version": 1, "review": {k: v for k, v in dict(r, **over).items() if v is not None}})
+
+
 class FormatTests(unittest.TestCase):
     def test_a_well_formed_file(self):
         text = json.dumps({"version": 1, "extra": "ignored", "questions": [
@@ -94,10 +99,66 @@ class FormatTests(unittest.TestCase):
                 self.assertIn(want, line, meta)
             self.assertNotIn("Claude", line)  # the same text works for any agent
 
+    def test_a_review_file(self):
+        got = AK.parse_ask("sprites.json", review(note="Second draft.\n\n- **Idle** is new\x1b[31m", extra="ignored"))
+        self.assertEqual(got, {"review": {"title": "Sprites, second draft", "note": "Second draft.\n\n- **Idle** is new",
+                                          "images": ["idle.png", "renders/walk v2.png"], "files": ["sheet.json"]}})
+        only_files = AK.parse_ask("a.json", json.dumps({"version": 1, "review": {"title": "The plan", "files": ["plan.md"]}}))
+        self.assertEqual(only_files["review"], {"title": "The plan", "note": "", "images": [], "files": ["plan.md"]})
+        self.assertEqual(AK.parse_ask("a.json", doc())["questions"][0]["header"], "Database")
+
+    def test_a_review_that_doesnt_fit_is_refused_with_a_reason(self):
+        cases = [
+            (review(images=[f"{i}.png" for i in range(7)]), "at most 6"), (review(files=[f"{i}.md" for i in range(7)]), "at most 6"),
+            (review(images="idle.png"), "at most 6"),
+            (review(images=["../secret.png"]), "under ~/outbox"), (review(images=["/etc/x.png"]), "under ~/outbox"),
+            (review(images=["a//b.png"]), "under ~/outbox"), (review(images=["./a.png"]), "under ~/outbox"),
+            (review(files=["notes/../../x"]), "under ~/outbox"), (review(files=["a\nb.md"]), "under ~/outbox"),
+            (review(files=["x" * 301]), "under ~/outbox"), (review(images=[5]), "under ~/outbox"),
+            (review(images=["run.sh"]), "PNG, JPEG, GIF or WebP"),
+            (review(title=None), "the title must be text"), (review(title=" \u200b"), "the title is empty"),
+            (review(title="x" * 81), "longer than 80"), (review(note="x" * 1001), "longer than 1000"), (review(note=7), "must be text"),
+            (json.dumps({"version": 1, "review": "look"}), "isn't an object"),
+            (json.dumps({"version": 1, "review": {"title": "T"}, "questions": []}), "not both"),
+        ]
+        for text, why in cases:
+            with self.assertRaises(AK.AskError, msg=text[:80]) as e:
+                AK.parse_ask("a.json", text)
+            self.assertIn(why, str(e.exception), text[:80])
+
+    def test_approve_and_redo_messages_name_the_file_and_the_image(self):
+        r = AK.parse_ask("sprites.json", review())["review"]
+        msg = lambda given, rev=r: AK.review_answer("sprites.json", rev, given)  # noqa: E731
+        head = 'Review of "Sprites, second draft" (ask sprites.json): '
+        self.assertEqual(msg({"verdict": "approve"}), head + "approve")
+        self.assertEqual(msg({"verdict": "approve", "note": " Ship it.\x1b[31m "}), head + "approve. Ship it.")
+        self.assertEqual(msg({"verdict": "redo", "image": 2, "note": "The legs are\ntoo long."}),
+                         head + "redo. About image 2 (renders/walk v2.png): The legs are\ntoo long.")
+        self.assertEqual(msg({"verdict": "redo", "image": None, "note": "Darker."}), head + "redo. About all images: Darker.")
+        one = dict(r, images=["idle.png"])
+        self.assertEqual(msg({"verdict": "redo", "note": "Darker."}, one), head + "redo. About image 1 (idle.png): Darker.")
+        self.assertEqual(msg({"verdict": "redo", "note": "Darker."}, dict(r, images=[])), head + "redo. Darker.")
+        for bad, why in (({"verdict": "redo", "note": " "}, "what should change"), ({"verdict": "maybe"}, "Approve or Redo"), ("approve", "Approve or Redo"),
+                         ({"verdict": "redo", "image": 3, "note": "x"}, "isn't there"), ({"verdict": "redo", "image": True, "note": "x"}, "isn't there"),
+                         ({"verdict": "redo", "image": 0, "note": "x"}, "isn't there"), ({"verdict": "approve", "note": "x" * 2001}, "longer than 2000"),
+                         ({"verdict": "approve", "note": ["x"]}, "must be text")):
+            with self.assertRaises(AK.AskError, msg=bad) as e:
+                msg(bad)
+            self.assertIn(why, str(e.exception), bad)
+
+    def test_the_agent_is_told_how_to_ask_for_a_review(self):
+        from cilly.server import vm_notes
+        line = next(ln for ln in vm_notes({"mode": "persistent", "repo": "me/repo"}).splitlines() if '"review"' in ln)
+        for want in ("~/ask/<name>.json", '"title"', '"note"', '"images"', '"files"', "80 characters", "1000", "up to 6", "~/outbox",
+                     "end your turn", "first image"):
+            self.assertIn(want, line)
+
     def test_a_paired_phone_may_answer(self):
         from cilly.server import device_may
+        from cilly.server import device_body_ok
         for action in ("answer", "dismiss"):
             self.assertTrue(device_may("POST", f"/api/agents/abcdef12/asks/12345678/{action}"))
+        self.assertTrue(device_body_ok("/api/agents/abcdef12/asks/12345678/answer", {"verdict": "redo", "image": 1, "note": "x"}))
 
 
 class RoundTripTests(unittest.TestCase):
@@ -236,6 +297,30 @@ class RoundTripTests(unittest.TestCase):
         self.assertFalse(any("tell" in r for r in recs))
         self.assertEqual(self.message("and again")["instructions"], "and again")
 
+    def test_the_next_message_names_the_background_jobs_a_run_ended_with(self):
+        self.app.manager._on_guest(self.ag, {"type": "cut_off", "task": "x", "jobs": ["sleep 120", "write sk-ant-oat-coding\x1b[31m down", 7]})
+        told = self.message("go on")
+        self.assertEqual(told["instructions"], "go on\n\nA note from cilly. Your last session ended while these background jobs were "
+                         "still running, and they were stopped with it:\n- sleep 120\n- write [hidden] down\nStart them again if they still matter.")
+        self.assertEqual(self.message("more")["instructions"], "more")  # said once
+
+    def test_a_message_sent_into_the_task_lets_it_ask_again(self):
+        # the task's Claude Code took a message while it ran, so it had a second turn, and a second batch
+        tid = self.message("hi")["id"]
+        good = lambda q: {"name": "a.json", "text": json.dumps({"version": 1, "questions": [  # noqa: E731
+            {"header": "Token", "question": q, "options": [{"label": "Yes"}, {"label": "No"}]}]})}
+        self.app.on_questions(self.ag, {"task": tid, "files": [good("First turn?")]})
+        self.app.on_questions(self.ag, {"task": tid, "files": [good("Still the first turn?")]})  # ignored
+        self.assertEqual([r["questions"][0]["question"] for r in self.ag.meta["asks"]], ["First turn?"])
+        self.ag.meta["tasks"].append({"id": "deadbeef", "state": "delivered", "into": tid, "instructions": "go on"})
+        self.app.on_questions(self.ag, {"task": tid, "files": [good("Second turn?")]})
+        self.app.on_questions(self.ag, {"task": tid, "files": [good("Still the second turn?")]})  # ignored
+        self.assertEqual([r["questions"][0]["question"] for r in self.ag.meta["asks"]], ["First turn?", "Second turn?"])
+        self.app.on_requests(self.ag, {"task": tid, "requests": [{"name": "one", "text": "What is X?"}]})
+        self.app.on_requests(self.ag, {"task": tid, "requests": [{"name": "two", "text": "What is Y?"}]})
+        self.app.on_requests(self.ag, {"task": tid, "requests": [{"name": "three", "text": "What is Z?"}]})  # ignored
+        self.assertEqual([r["name"] for r in self.ag.meta["requests"]], ["one", "two"])
+
     def test_a_newer_batch_makes_older_refusals_out_of_date(self):
         one, two = self.message("hi")["id"], self.message("more")["id"]  # two tasks that end without a message from you between
         self.app.on_questions(self.ag, {"task": one, "files": [{"name": "a.json", "text": "{"}]})
@@ -244,6 +329,44 @@ class RoundTripTests(unittest.TestCase):
         self.assertEqual((first["state"], second["state"]), ("refused", "open"))
         self.assertNotIn("tell", first)  # the agent asked again since, so a.json is old news
         self.assertEqual(self.message("thanks")["instructions"], "thanks")
+
+    def test_a_review_round_trip_answered_once(self):
+        from cilly.server import ApiError
+        tid = self.message("hi")["id"]
+        text = json.dumps({"version": 1, "review": {"title": "Sprites with sk-ant-oat-coding", "note": "Two drafts.",
+                                                    "images": ["idle.png", "walk.png"], "files": ["sheet.json"]}})
+        self.app.on_questions(self.ag, {"task": tid, "files": [{"name": "sprites.json", "text": text}]})
+        rec = self.ag.meta["asks"][-1]
+        self.assertEqual((rec["state"], rec["review"]["title"]), ("open", "Sprites with [hidden]"))
+        self.assertNotIn("questions", rec)
+        item = next(it for it in self.app.api_inbox({})["items"] if it["kind"] == "review")
+        self.assertEqual((item["agent"], item["id"], item["name"], item["review"]["images"]), (self.ag.id, rec["id"], "sprites.json", ["idle.png", "walk.png"]))
+        self.assertFalse([it for it in self.app.api_inbox({})["items"] if it["kind"] == "questions"])
+        with self.assertRaisesRegex(ApiError, "Say what should change"):
+            self.app.api_ask_answer(self.ag.id, rec["id"], {"verdict": "redo", "image": 2, "note": ""})
+        self.assertEqual(rec["state"], "open")
+        r = self.app.api_ask_answer(self.ag.id, rec["id"], {"verdict": "redo", "image": 2, "note": "Longer steps."})
+        self.wait(lambda: self.ag.meta["tasks"][-1]["state"] == "done", "the answer ran")
+        t = self.ag.meta["tasks"][-1]
+        self.assertEqual((t["id"], t["continue"]), (r["task"], True))
+        self.assertEqual(t["instructions"], 'Review of "Sprites with [hidden]" (ask sprites.json): redo. About image 2 (walk.png): Longer steps.')
+        self.assertEqual((rec["state"], rec["verdict"], rec["answer_task"]), ("answered", "redo", t["id"]))
+        self.assertFalse([it for it in self.app.api_inbox({})["items"] if it["kind"] == "review"])
+        with self.assertRaisesRegex(ApiError, "This review was already answered"):  # a second device is too late
+            self.app.api_ask_answer(self.ag.id, rec["id"], {"verdict": "approve"})
+
+    def test_a_review_with_only_files_is_approved(self):
+        tid = self.message("hi")["id"]
+        text = json.dumps({"version": 1, "review": {"title": "The plan", "files": ["plan.md"]}})
+        self.app.on_questions(self.ag, {"task": tid, "files": [{"name": "plan.json", "text": text},
+                                                               {"name": "bad.json", "text": json.dumps({"version": 1, "review": {"title": "x", "images": ["../a.png"]}})}]})
+        good, bad = self.ag.meta["asks"]
+        self.assertEqual((good["state"], bad["state"]), ("open", "refused"))
+        self.assertIn("under ~/outbox", bad["error"])
+        self.app.api_ask_answer(self.ag.id, good["id"], {"verdict": "approve", "note": "Go ahead."})
+        self.wait(lambda: self.ag.meta["tasks"][-1]["state"] == "done", "the answer ran")
+        self.assertEqual(self.ag.meta["tasks"][-1]["instructions"].split("\n\n")[0], 'Review of "The plan" (ask plan.json): approve. Go ahead.')
+        self.assertEqual((good["state"], good["verdict"]), ("answered", "approve"))
 
     def test_one_open_set_and_secrets_hidden(self):
         tid = self.message("hi")["id"]

@@ -3,7 +3,7 @@
 
 // ---- New agent ----
 const NEW = { model: null, profile: "coding", mode: "ephemeral", autostop: true, repo: null, name: "", text: "", attach: [], prTitle: "", cpus: null, mem: null, mcp: new Set(), image: "", route: "",
-  keep: false, keepDest: "", plugins: new Set(), skills: new Set(), project: null, applied: null, skip: [], account: null, disk: null };
+  keep: false, keepDest: "", plugins: new Set(), skills: new Set(), project: null, applied: null, skip: [], account: null, disk: null, role: "", roleNote: "" };
 // Picking a project fills in its defaults; you can still change each of them.
 function applyProjectDefaults(p) {
   const d = p.defaults, research = NEW.profile === "research";
@@ -30,7 +30,7 @@ VIEWS.new = {
     // the prompt is a task description, so Enter adds a line and the modifier creates
     P.ta = el("textarea", { rows: phone ? 3 : 5, value: NEW.text, "aria-label": "Task", placeholder: phone ? "Describe the task, or leave empty and send instructions later"
       : `Describe the task, or leave it empty and send instructions later. Enter adds a new line. ${mod}+Enter creates and starts it.` });
-    P.ta.addEventListener("input", () => { NEW.text = P.ta.value; });
+    P.ta.addEventListener("input", () => { NEW.text = P.ta.value; noteTyping(); });
     P.ta.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); create(); } });
     P.ta.addEventListener("paste", (e) => {  // a screenshot goes along with the first message
       const f = [...(e.clipboardData?.files || [])];
@@ -55,6 +55,13 @@ VIEWS.new = {
     });
     P.name = el("input", { class: "input pill-in", placeholder: "Name", maxlength: 48, value: NEW.name, "aria-label": "Name" });
     P.name.addEventListener("input", () => { NEW.name = P.name.value; });
+    P.role = el("input", { class: "input pill-in", placeholder: "Optional, such as Reviewer", maxlength: 40, value: NEW.role, "aria-label": "Role" });
+    P.role.addEventListener("input", () => { NEW.role = P.role.value; });
+    P.roleNote = el("input", { class: "input pill-in grow", placeholder: "What it does, in one line", maxlength: 200, value: NEW.roleNote, "aria-label": "What it does" });
+    P.roleNote.addEventListener("input", () => { NEW.roleNote = P.roleNote.value; });
+    P.who = el("button", { class: "card row nowrap who-card", type: "button", onclick: () => go("team") },
+      el("span", { class: "grow stack0" }, el("span", { class: "title" }, "Who's who"), P.whoLine = el("span", { class: "muted small" })),
+      el("span", { class: "chev", "aria-hidden": "true" }, "›"));
     P.create = el("button", { class: "btn primary", title: `${mod}+Enter creates and starts it. Enter adds a new line.`, onclick: create }, "Create and start",
       phone ? "" : el("span", { class: "keycap" }, mod === "⌘" ? "⌘⏎" : "Ctrl ⏎"));
     P.profileSeg = seg([["coding", "Coding"], ["research", "Research"]], NEW.profile, (v) => { NEW.profile = v; VIEWS.new.update(true); }, "light");
@@ -122,8 +129,10 @@ VIEWS.new = {
         P.researchNote,
         el("div", { class: "m-set-list" }, P.projectRow = el("label", { class: "m-set-row" }, el("span", { class: "grow" }, "Project"), P.project, el("span", { class: "chev", "aria-hidden": "true" }, "›")),
           P.repoRow, P.accountRow = el("label", { class: "m-set-row" }, el("span", { class: "grow" }, "GitHub account"), P.account, el("span", { class: "chev", "aria-hidden": "true" }, "›")),
-          el("label", { class: "m-set-row" }, el("span", { class: "grow" }, "Name"), P.name, el("span", { class: "chev spacer", "aria-hidden": "true" }, "›"))),
-        lifecycle, P.stopCard, P.options, P.checklist,
+          el("label", { class: "m-set-row" }, el("span", { class: "grow" }, "Name"), P.name, el("span", { class: "chev spacer", "aria-hidden": "true" }, "›")),
+          P.roleRow = el("label", { class: "m-set-row" }, el("span", { class: "grow" }, "Role"), P.role, el("span", { class: "chev spacer", "aria-hidden": "true" }, "›")),
+          P.noteRow = el("label", { class: "m-set-row" }, el("span", { class: "grow" }, "What it does"), P.roleNote, el("span", { class: "chev spacer", "aria-hidden": "true" }, "›"))),
+        lifecycle, P.stopCard, P.options, P.checklist, P.who,
         el("div", { class: "m-foot" }, P.create, P.hint));
       return;
     }
@@ -140,7 +149,8 @@ VIEWS.new = {
             P.projectNote = el("span", { class: "muted grow ellipsis" })),
           P.accountRow = el("div", { class: "row new-project" }, el("span", { class: "muted" }, "GitHub account"), P.account,
             P.accountNote = el("span", { class: "muted grow ellipsis" })),
-          P.researchNote, lifecycle, P.stopCard, P.checklist),  // setup left over comes last, so the choices above stay in view
+          P.roleRow = el("div", { class: "row nowrap new-project" }, el("span", { class: "muted" }, "Role"), P.role, P.roleNote),
+          P.researchNote, lifecycle, P.stopCard, P.checklist, P.who),  // setup left over comes last, so the choices above stay in view
         P.options))),
     el("div", { class: "new-foot" }, el("div", { class: "new-foot-inner" }, P.hint, P.cancel, P.create)));
   },
@@ -186,6 +196,10 @@ VIEWS.new = {
     P.disk.max = STATE.vm_defaults.max_disk_gb || 200;
     (P.repoRow || P.repo).hidden = research; P.researchNote.hidden = !research; P.injectBox.hidden = research || !isOwner(); P.autoRow.hidden = research;
     P.stopCard.hidden = P.autoRow.hidden && P.keepBox.hidden;
+    for (const r of [P.roleRow, P.noteRow]) if (r) r.hidden = research;  // roles are for coding agents, which hand work to each other
+    const coders = STATE.agents_list.filter((a) => a.profile !== "research" && !a.archived);
+    P.who.hidden = !coders.length;
+    P.whoLine.textContent = `${plural(coders.length, "coding agent")}, ${coders.filter((a) => a.role).length} with a role`;
     if (P.vmCount) P.vmCount.textContent = ` ${P.cpus.value} vCPU, ${Math.round((+P.mem.value || 0) / 1024 * 10) / 10} GiB, ${P.disk.value} GB`;
     P.extrasCount.textContent = [NEW.mcp.size + NEW.plugins.size + NEW.skills.size].map((n) => (n ? ` ${n} on` : ""))[0];
     P.prBox.hidden = research || !NEW.repo;  // only an agent with a repository opens pull requests
@@ -289,11 +303,12 @@ async function create() {
       skip_global: research ? [] : NEW.skip.filter((h) => (STATE.setup?.allow || []).includes(h)),
       skills: research ? [] : [...NEW.skills].filter((n) => n in (STATE.skills || {})),
       project: NEW.project || null, route: NEW.route || null,
+      ...(research ? {} : { role: NEW.role.trim(), role_note: NEW.roleNote.trim() }),
       account: research || P.accountRow?.hidden !== false ? null : P.account.value || null,  // only when there was one to pick
       ...(P.keepBox.hidden ? {} : { keep_outbox: NEW.keep ? NEW.keepDest.trim() : null }),
       ...(NEW.model ? { model: NEW.model.model, server: NEW.model.server || null } : {}),
     });
-    Object.assign(NEW, { text: "", name: "", prTitle: "", repo: null, attach: [] });  // the next one starts without a repository again
+    Object.assign(NEW, { text: "", name: "", prTitle: "", repo: null, attach: [], role: "", roleNote: "" });  // the next one starts without a repository again
     P.inject.clear();
     await loadState();
     go("agent", { agentId: a.id, tab: "chat" });
@@ -312,19 +327,26 @@ async function create() {
 // A key's value never goes in the config: it's pasted like any secret, and saved on this PC if you like.
 const mcpKeyName = (name) => (/^[A-Za-z]/.test(name) ? "" : "MCP_") + name.toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_+|_+$/g, "") + "_API_KEY";
 function mcpAddDialog(forLabel, onAdded) {
-  let type = "remote", wantKey = false, remember = true, keyEdited = false, pasted = null;
+  let type = "remote", wantKey = false, wantOauth = false, remember = true, keyEdited = false, pasted = null;
   const input = (ph, label, cls = "input mono") => el("input", { class: cls, placeholder: ph, spellcheck: false, autocomplete: "off", "aria-label": label });
-  const name = input("e.g. pixellab", "Name"), url = input("https://api.pixellab.ai/mcp", "URL");
+  const name = input("Such as pixellab", "Name"), url = input("https://api.pixellab.ai/mcp", "URL");
   const cmd = input("npx -y @modelcontextprotocol/server-filesystem /work", "Command");
   const keyName = input("PIXELLAB_API_KEY", "Key name"), value = input("Paste it now, or when an agent first needs it", "Key");
+  const clientId = input("Optional", "Client ID");
   const paste = el("textarea", { class: "editor", rows: 4, spellcheck: false, "aria-label": "claude mcp add command",
     placeholder: 'claude mcp add pixellab https://api.pixellab.ai/mcp -t http -H "Authorization: Bearer …"' });
   value.type = "password";
-  name.maxLength = 48; url.maxLength = 2000; keyName.maxLength = 64;  // the server refuses longer ones
+  name.maxLength = 48; url.maxLength = 2000; keyName.maxLength = 64; clientId.maxLength = 512;  // the server refuses longer ones
   const header = el("select", { class: "select", "aria-label": "Sent as" },
     el("option", { value: "bearer" }, "Authorization: Bearer"), el("option", { value: "x-api-key" }, "x-api-key"));
   const field = (label, inp, help) => el("label", { class: "field" }, el("span", { class: "label" }, label), inp, help ? el("span", { class: "dim small pretty" }, help) : "");
-  const keySw = sw(false, (on, b) => { setSw(b, on); wantKey = on; keyBox.hidden = !on; if (on && !keyName.value) suggest(); check(); });
+  const setKey = (on) => { setSw(keySw, on); wantKey = on; keyBox.hidden = !on; if (on && !keyName.value) suggest(); };
+  const setOauth = (on) => { setSw(oauthSw, on); wantOauth = on; oauthBox.hidden = !on; };
+  const keySw = sw(false, (on) => { setKey(on); if (on) setOauth(false); check(); });
+  // the third way: you sign in in your browser, and the tokens stay on this PC
+  const oauthSw = sw(false, (on) => { setOauth(on); if (on) setKey(false); check(); });
+  const oauthBox = el("div", { class: "stack", hidden: true },
+    field("Client ID", clientId, "Only if the provider gave you one. Otherwise cilly registers itself when you sign in."));
   const headerField = field("Sent as", header);
   const keyBox = el("div", { class: "stack", hidden: true },
     field("Key name", keyName, "Capitals, digits and _. The config only ever has ${NAME}."), headerField,
@@ -332,8 +354,9 @@ function mcpAddDialog(forLabel, onAdded) {
     saveSwitch((on) => { remember = on; }));
   const remote = el("div", { class: "stack" }, field("URL", url));
   const local = el("div", { class: "stack", hidden: true }, field("Command, run inside the VM", cmd, "Its package hosts must be on the allowlist for it to install. The key goes in its environment."));
+  const oauthRow = el("label", { class: "row nowrap" }, oauthSw, el("span", {}, "Sign in with the provider (OAuth)"));
   const own = el("div", { class: "stack" }, field("Name", name), remote, local,
-    el("label", { class: "row nowrap" }, keySw, el("span", {}, "It needs an API key")), keyBox);
+    el("label", { class: "row nowrap" }, keySw, el("span", {}, "It needs an API key")), keyBox, oauthRow, oauthBox);
   const pasteInfo = el("div", { class: "dim small pretty" }, "Keys in it are kept out of the config.");
   const pasteSave = el("div", { hidden: true }, saveSwitch((on) => { remember = on; }));
   const pasteBox = el("div", { class: "stack", hidden: true }, field("claude mcp add command", paste), pasteInfo, pasteSave);
@@ -378,6 +401,7 @@ function mcpAddDialog(forLabel, onAdded) {
         const argv = type === "local" ? shellSplit(cmd.value.trim()) : [];
         body = type === "remote" ? { name: name.value.trim(), url: url.value.trim() } : { name: name.value.trim(), command: argv[0], args: argv.slice(1) };
         if (wantKey) body.key = { name: keyName.value.trim(), header: header.value, value: value.value, remember: keep };
+        else if (wantOauth && type === "remote") Object.assign(body, { auth: "oauth" }, clientId.value.trim() ? { client_id: clientId.value.trim() } : {});
       }
     } catch (e) { toast(e.message, true); return; }
     add.disabled = true;
@@ -387,13 +411,14 @@ function mcpAddDialog(forLabel, onAdded) {
     close();
     await loadState();
     await onAdded(r.name, r.server);
-    toast(`Added ${r.name}.`);
+    toast(r.server?.auth === "oauth" ? `Added ${r.name}. Sign in from its row.` : `Added ${r.name}.`);
     if (r.note) toast(r.note, true);
   });
   const show = (v) => {
     type = v;
     own.hidden = v === "paste"; pasteBox.hidden = v !== "paste";
     remote.hidden = v !== "remote"; local.hidden = v !== "local"; headerField.hidden = v !== "remote";
+    oauthRow.hidden = v !== "remote"; oauthBox.hidden = v !== "remote" || !wantOauth;
     check();
   };
   const back = el("div", { class: "modal-back", onclick: (e) => { if (e.target === back) close(); } },
@@ -493,6 +518,32 @@ VIEWS.policy = {
       const vars = (s) => [...new Set([...JSON.stringify(s).matchAll(/\$\{([A-Z][A-Z0-9_]*)/g)].map((m) => m[1]))];
       const where = (s) => { try { return s.url ? new URL(s.url).host : [s.command, ...(s.args || [])].join(" "); } catch { return s.url; } };
       const setKey = async (v, n) => { if (await askSecret("mcp:" + v, `The key for ${n}.`)) await P.refreshMcp(); };
+      // Signing in happens in a new tab, at the provider.  Its answer comes back to the panel, which keeps the tokens.
+      const signIn = async (n) => {
+        let r;
+        try { r = await api("POST", `/api/mcp/${n}/sign-in`, {}); } catch (e) { toast(e.message, true); return; }
+        window.open(r.url, "_blank", "noopener,noreferrer");
+        P.waiting = n; renderMcp();
+        for (const until = Date.now() + 600000; Date.now() < until && P.waiting === n;) {
+          await new Promise((ok) => setTimeout(ok, 2000));
+          await loadState();
+          if (STATE.mcp_servers?.[n]?.oauth === "signed-in") { toast(`Signed in to ${n}.`); break; }
+        }
+        if (P.waiting === n) P.waiting = null;
+        renderMcp();
+      };
+      const signOut = async (n) => {
+        if (!(await confirmModal(`Sign out of ${n}?`, "Its tokens are deleted from this PC. Agents that have it on can't use it until you sign in again.", "Sign out", true))) return;
+        try { await api("POST", "/api/secrets", { key: `mcp-oauth:${n}`, forget: true }); toast(`Signed out of ${n}.`); } catch (e) { toast(e.message, true); }
+        await loadState(); renderMcp();
+      };
+      const signedIn = (n) => {
+        const st = STATE.mcp_servers?.[n]?.oauth || "signed-out", waiting = P.waiting === n;
+        const [word, cls] = waiting ? ["Waiting for the sign-in…", "dim"] : mcpOauthWords(st);
+        return el("span", { class: "row tight mcp-key" }, el("span", { class: "small " + cls }, word),
+          !isOwner() || waiting ? "" : st === "signed-in" ? el("button", { class: "link small", type: "button", onclick: () => signOut(n) }, "Sign out")
+            : el("button", { class: "link small", type: "button", onclick: () => signIn(n) }, "Sign in"));
+      };
       const menu = (n, anchor) => {
         const item = (label, fn, cls) => el("button", { class: "menu-item " + (cls || ""), onclick: () => { closePop(); fn(); } }, label);
         openPop(anchor, el("div", { class: "menu" }, ...vars(lib[n]).map((v) => item(`Set ${v}…`, () => setKey(v, n))),
@@ -523,6 +574,7 @@ VIEWS.policy = {
                 return el("span", { class: "row tight mcp-key" }, el("code", { class: "small" }, v), el("span", { class: "small " + (st === "missing" ? "warn" : "dim") }, st === "missing" ? "Not set" : st[0].toUpperCase() + st.slice(1)),
                   el("button", { class: "link small", type: "button", onclick: () => setKey(v, n) }, st === "missing" ? "Set key" : "Replace"));
               }),
+              s.auth === "oauth" ? signedIn(n) : "",
               el("span", { class: "dim small" }, users(n).length ? `On for ${users(n).join(", ")}` : "Not on for any agent")),
             more);
           onHold(row, () => menu(n, more));
@@ -668,7 +720,10 @@ VIEWS.policy = {
       toast(`Saved. Applied live to ${plural(r.applied_to_running_agents, "running agent")}. Others get it at their next start.`);
     } catch (e) { toast(e.message, true); }
   },
-  update() { VIEWS.policy.p?.renderBar?.(); },
+  update() {
+    VIEWS.policy.p?.renderBar?.();
+    if (changed("policyOauth", Object.values(STATE.mcp_servers || {}).map((s) => s.oauth))) VIEWS.policy.p?.renderMcp?.();  // a sign-in came back, or ran out
+  },
 };
 
 // ---- Pull requests ----
@@ -735,16 +790,62 @@ async function fetchBuild(repo, ref) {
 // ---- Settings: one tab at a time; edits in every tab are kept until Save settings ----
 const SETTINGS_TABS = [["secrets", "Secrets"], ["github", "GitHub access"], ["models", "Local models"],
   ["network", "Network"], ["images", "VM images"], ["vm", "VM limits"], ["host", "This PC"],
-  ["speech", "Speech to text"], ["devices", "Devices"], ["appearance", "Appearance"], ["advanced", "Advanced"]];
+  ["schedules", "Schedules"], ["speech", "Speech to text"], ["devices", "Devices"], ["appearance", "Appearance"], ["advanced", "Advanced"]];
 const SETTINGS_GROUPS = [["Accounts", ["secrets", "github", "models"]], ["Network and VMs", ["network", "images", "vm", "host"]],
-  ["Panel", ["speech", "devices", "appearance", "advanced"]]];  // the rail's sections on the PC, the lists on a phone
+  ["Panel", ["schedules", "speech", "devices", "appearance", "advanced"]]];  // the rail's sections on the PC, the lists on a phone
 const openSettings = (tab) => go("settings", { settingsTab: tab, sec: tab });  // a tab on the PC, its own screen on a phone
+const SEARCH_ORDER = SETTINGS_TABS.flatMap(([k]) => (k === "devices" ? [k, "notifications"] : [k]));  // Notifications is its own screen on a phone
+const railTab = (k) => (k === "notifications" ? "devices" : k);  // and part of Devices on the PC
+const settingsTabName = (k) => (k === "notifications" ? "Notifications" : SETTINGS_TABS.find(([t]) => t === k)?.[1] || k);
+// The saved fields each tab shows that have a default, for its "Changed from the default" dot
+const DEFAULT_FIELDS = {
+  github: ["identity.branch_names", "identity.branch_prefix"], models: ["model_servers"],
+  network: ["egress.allow", "egress.never_reach", "egress.routes", "egress.route", "egress.route_own", "egress.doh", "egress.keep_tokens", "egress.push_own_branches"],
+  vm: ["vm.cpus", "vm.memory_mb", "vm.max_cpus", "vm.max_memory_mb", "vm.disk_gb", "vm.max_disk_gb", "vm.idle_stop_minutes", "research.yolo_rounds"],
+  host: ["owner.share_timezone"], speech: ["speech.enabled", "speech.whisper_url", "speech.max_seconds"], appearance: ["appearance.theme"],
+};
+// A part of a tab that Search settings finds by its label and the words that explain it.  Rows don't nest.
+const setFind = (label, text, ...nodes) => Object.assign(el("div", { class: "set-find" }, ...nodes), { setting: { label, text } });
+// Every row Search settings can find, taken from the panels themselves: { tab, label, text, node }
+function settingsIndex() {
+  const panels = VIEWS.settings.p?.panels || {}, rows = [];
+  const walk = (tab, n) => { for (const k of n.children || []) if (k.setting) rows.push({ tab, ...k.setting, node: k }); else walk(tab, k); };
+  for (const tab of SEARCH_ORDER) if (panels[tab]) walk(tab, panels[tab]);
+  return rows;
+}
+function settingMatches(row, query) {  // every word somewhere in the row's tab, label or text
+  const hay = `${settingsTabName(row.tab)} ${row.label} ${row.text}`.toLowerCase();
+  return query.toLowerCase().split(/\s+/).filter(Boolean).every((w) => hay.includes(w));
+}
+// Why a tab needs you: a missing secret, a check on this PC that failed, or an edit you haven't saved
+function tabAttention(k) {
+  const P = VIEWS.settings.p, why = [];
+  if (k === "secrets" && secretList(P.secrets || {}, P.c).some((s) => s.state.missing)) why.push("A secret is missing");
+  if (k === "host" && hostProblems().length) why.push("Something this PC needs is missing");
+  if (P.dirtyTabs?.has(k)) why.push("Unsaved changes");
+  return why.join(". ");
+}
+function changedFromDefault(k) {  // what's saved, not what you're editing
+  const P = VIEWS.settings.p, d = P.defaults, fields = DEFAULT_FIELDS[k];
+  if (!d || !P.c || !fields) return false;
+  const saved = { ...P.c, model_servers: P.models?.servers ?? P.c.model_servers, appearance: { theme: STATE.appearance?.theme ?? P.c.appearance?.theme } };  // these two save right away
+  const at = (o, path) => path.split(".").reduce((x, p) => x?.[p], o) ?? null;
+  return fields.some((f) => JSON.stringify(at(saved, f)) !== JSON.stringify(at(d, f)));
+}
+function searchIcon() {
+  const s = svg("svg", { width: 15, height: 15, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": 1.8, "stroke-linecap": "round", "aria-hidden": "true" });
+  s.append(svg("circle", { cx: 10.5, cy: 10.5, r: 6.5 }), svg("path", { d: "m20 20-4.8-4.8" }));
+  return s;
+}
 VIEWS.settings = {
   mount(main) {
     VIEWS.settings.p = { panels: {}, main, dirtyTabs: new Set() };
     VIEWS.settings.layout();
     VIEWS.settings.load();
-    for (const t of ["input", "change", "click"]) main.addEventListener(t, () => setTimeout(VIEWS.settings.markDirty));  // after the handler that made the edit
+    for (const t of ["input", "change", "click"]) main.addEventListener(t, (e) => setTimeout(() => {  // after the handler that made the edit
+      VIEWS.settings.markDirty();
+      if (VIEWS.settings.p.query && e.target !== VIEWS.settings.p.search) VIEWS.settings.filter();  // a part that drew itself again shows all its rows
+    }));
   },
   // A list of the tabs on a phone, each opening its own screen, and tabs on the PC.  Crossing the
   // phone width moves the same panels into the other layout, so what you changed and haven't saved stays.
@@ -756,15 +857,53 @@ VIEWS.settings = {
       P.main.replaceChildren(el("div", { class: "page" }, P.body));
     } else {
       if (!SETTINGS_TABS.some(([k]) => k === UI.settingsTab)) UI.settingsTab = "secrets";
-      P.rail = el("div", { class: "set-rail", role: "tablist", "aria-orientation": "vertical", "aria-label": "Settings sections" });
+      P.tabs = el("div", { class: "set-rail-tabs", role: "tablist", "aria-orientation": "vertical", "aria-label": "Settings sections" });
+      SIGS.setRail = null;
+      P.rail = el("div", { class: "set-rail" }, VIEWS.settings.searchBox(), P.tabs,
+        el("div", { class: "rail-key" }, el("span", {}, el("span", { class: "tab-dot" }), "Needs your attention"),
+          el("span", {}, el("span", { class: "tab-dot changed" }), "Changed from the default")));
       P.body = el("div", { class: "set-body" }, VIEWS.settings.pending());
       P.saveText = el("span", { class: "warn small grow" });
-      P.saveNote = el("div", { class: "save-bar", hidden: true }, P.saveText, el("button", { class: "btn ghost", onclick: VIEWS.settings.load }, "Discard"),
+      P.saveNote = el("div", { class: "save-bar", hidden: true }, P.saveText, el("button", { class: "link", onclick: VIEWS.settings.load }, "Discard"),
         el("button", { class: "btn primary", onclick: VIEWS.settings.save }, "Save settings"));  // only while something is edited
       P.main.replaceChildren(el("div", { class: "set-head bare" }, el("div", { class: "set-head-inner" }, el("h1", { class: "page-title" }, "Settings"))),
-        el("div", { class: "set-cols" }, P.rail, el("div", { class: "page" }, P.body)), P.saveNote);
+        el("div", { class: "set-cols" }, P.rail, el("div", { class: "set-main" }, el("div", { class: "page" }, P.body), P.saveNote)));
     }
     if (P.c) VIEWS.settings.place();
+  },
+  searchBox() {
+    const P = VIEWS.settings.p;
+    P.search = el("input", { class: "input", type: "search", placeholder: "Search settings", "aria-label": "Search settings", spellcheck: false, autocomplete: "off", value: P.query || "" });
+    P.search.addEventListener("input", () => {
+      P.query = P.search.value;
+      if (P.secFilter !== "all" && P.secretsBox) { P.secFilter = "all"; renderSecrets(); }  // a search looks through every secret
+      P.phone ? VIEWS.settings.drawPhoneList() : VIEWS.settings.filter();
+    });
+    P.search.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault(); e.stopPropagation();
+      if (!P.search.value) { P.search.blur(); return; }
+      P.search.value = P.query = "";
+      P.phone ? VIEWS.settings.drawPhoneList() : VIEWS.settings.filter();
+    });
+    return el("label", { class: "set-search" + (P.phone ? " set-search-m" : "") }, searchIcon(), P.search, P.phone ? "" : el("kbd", { class: "set-kbd", "aria-hidden": "true" }, "/"));
+  },
+  focusSearch() {  // the / key
+    const s = VIEWS.settings.p?.search;
+    if (!s?.isConnected) return false;
+    s.focus(); s.select();
+    return true;
+  },
+  // Search settings on the PC: the rail keeps the tabs with a matching row, and the panel shows just those rows
+  filter() {
+    const P = VIEWS.settings.p;
+    if (!P?.c) return;
+    const q = P.phone ? "" : (P.query || "").trim(), rows = settingsIndex(), hits = new Set(q ? rows.filter((r) => settingMatches(r, q)) : rows);
+    for (const r of rows) r.node.hidden = !hits.has(r);
+    if (P.phone) return;  // a phone lists the matches instead
+    P.hitPanels = q ? new Set([...hits].map((r) => r.tab)) : null;
+    P.hits = q ? new Set([...hits].map((r) => railTab(r.tab))) : null;
+    VIEWS.settings.showTab(!P.hits || P.hits.has(UI.settingsTab) ? UI.settingsTab : SETTINGS_TABS.find(([k]) => P.hits.has(k))?.[0] || UI.settingsTab);
   },
   pending() {
     const P = VIEWS.settings.p;
@@ -776,7 +915,8 @@ VIEWS.settings = {
     return { github: JSON.stringify([Object.entries(P.github.chosen).map(([n, set]) => [n, [...set].sort()]), P.branches.mode, P.branches.prefix.value, P.github.idents]),
       network: JSON.stringify([P.network.allow.value, P.network.never, R.routes, R.route, R.own, R.doh, R.keep, R.pushOwn]),
       vm: JSON.stringify([P.cpus.value, P.mem.value, P.maxc.value, P.maxm.value, P.disk?.value, P.maxd?.value, P.idle.value, P.yolo.value, P.yoloAll.classList.contains("on")]),
-      speech: JSON.stringify([P.spOn.classList.contains("on"), P.spUrl.value, P.spMax.value]), advanced: P.json.value };
+      speech: JSON.stringify([P.spOn.classList.contains("on"), P.spUrl.value, P.spMax.value]), host: String(P.shareTz.classList.contains("on")),
+      advanced: P.json.value };
   },
   markDirty() {
     const P = VIEWS.settings.p;
@@ -787,13 +927,18 @@ VIEWS.settings = {
     if (P.saveNote) P.saveNote.hidden = !P.dirtyTabs.size;
     if (P.saveText) P.saveText.textContent = P.dirtyTabs.size ? `Unsaved changes in ${SETTINGS_TABS.filter(([k]) => P.dirtyTabs.has(k)).map(([, label]) => label).join(", ")}` : "";
     if (P.footNote) P.footNote.textContent = P.dirtyTabs.has(UI.sec) ? "Unsaved changes" : "";
-    if (!P.phone && P.rail && [...P.dirtyTabs].join() !== before) VIEWS.settings.renderRail();
+    if ([...P.dirtyTabs].join() !== before) VIEWS.settings.renderRail();
   },
   update() {
     const P = VIEWS.settings.p;
+    let redrawn = false;
     // This PC follows the host and a running build (it has nothing to type in)
-    if (P?.thisPc?.isConnected && changed("thisPc", [STATE.tools, STATE.host, STATE.service, STATE.build, STATE.base_image])) P.thisPc.render();
-    if (P?.look && !P.look.editing && changed("lookTab", [STATE.appearance])) P.look.render();  // changed elsewhere
+    if (P?.thisPc?.isConnected && changed("thisPc", [STATE.tools, STATE.host, STATE.service, STATE.build, STATE.base_image])) { P.thisPc.render(); redrawn = true; }
+    if (P?.look && !P.look.editing && changed("lookTab", [STATE.appearance])) { P.look.render(); redrawn = true; }  // changed elsewhere
+    P?.schedules?.render();  // agents renamed or deleted
+    if (P?.c && P.secretsWide !== secretsWide() && !typingIn(P.secretsBox)) { renderSecrets(); redrawn = true; }  // the table, or the cards on a narrow window
+    if (redrawn && P.query) VIEWS.settings.filter();
+    if (P?.tabs) VIEWS.settings.renderRail();  // a check on this PC or the theme may have changed its dots
     if (!P || P.phone === isPhone() || typingIn(P.main)) return;  // never under your hands
     if (P.phone) UI.settingsTab = UI.sec === "notifications" ? "devices" : UI.sec || UI.settingsTab;  // the tab whose screen was open
     else UI.sec = UI.settingsTab;
@@ -803,27 +948,33 @@ VIEWS.settings = {
   },
   place() {
     const P = VIEWS.settings.p;
-    if (P.phone) { VIEWS.settings.showPhone(); return; }
+    if (P.phone) { VIEWS.settings.filter(); VIEWS.settings.showPhone(); return; }  // all rows show on a phone's screens
     P.body.replaceChildren(...Object.values(P.panels));
-    VIEWS.settings.showTab(UI.settingsTab);
+    VIEWS.settings.filter();
   },
   showTab(key) {
     const P = VIEWS.settings.p;
     UI.settingsTab = key;
-    for (const [k, node] of Object.entries(P.panels)) node.hidden = k !== key && !(k === "notifications" && key === "devices");  // one tab on the PC
+    for (const [k, node] of Object.entries(P.panels)) {  // one tab on the PC, and while you search only the panels with a match
+      node.hidden = (k !== key && !(k === "notifications" && key === "devices")) || (!!P.hitPanels && !P.hitPanels.has(k));
+    }
     if (key === "github") P.github?.fetch();
     VIEWS.settings.renderRail();
     lookBar();
   },
   renderRail() {
-    if (VIEWS.settings.p.phone) return;  // a phone has the list instead
-    const P = VIEWS.settings.p, missing = secretList(P.secrets || {}, P.c).some((s) => s.state.missing);
+    const P = VIEWS.settings.p;
+    if (P.phone || !P.tabs) return;  // a phone has the list instead
+    const marks = Object.fromEntries(SETTINGS_TABS.map(([k]) => [k, [tabAttention(k), changedFromDefault(k)]]));
+    const shown = (k) => !P.hits || P.hits.has(k);
+    if (!changed("setRail", [UI.settingsTab, P.hits && [...P.hits], marks])) return;
     const item = ([k, label]) => el("button", { class: "set-item" + (k === UI.settingsTab ? " on" : ""), role: "tab",
       "aria-selected": String(k === UI.settingsTab), onclick: () => VIEWS.settings.showTab(k) },
-    el("span", { class: "grow" }, label), k === "secrets" && missing ? el("span", { class: "tab-dot", title: "A secret is missing" }) : "",
-    P.dirtyTabs?.has(k) ? el("span", { class: "tab-dot warn", title: "Unsaved changes" }) : "");
-    P.rail.replaceChildren(...SETTINGS_GROUPS.flatMap(([name, keys]) => [el("div", { class: "set-group", role: "presentation" }, name),
-      ...keys.map((k) => item(SETTINGS_TABS.find(([t]) => t === k)))]));
+    el("span", { class: "grow" }, label), marks[k][1] ? el("span", { class: "tab-dot changed", title: "Changed from the default" }) : "",
+    marks[k][0] ? el("span", { class: "tab-dot", title: marks[k][0] }) : "");
+    const groups = SETTINGS_GROUPS.flatMap(([name, keys]) => (keys.some(shown) ? [el("div", { class: "set-group", role: "presentation" }, name),
+      ...keys.filter(shown).map((k) => item(SETTINGS_TABS.find(([t]) => t === k)))] : []));
+    P.tabs.replaceChildren(...(groups.length ? groups : [el("div", { class: "set-none muted small" }, "No settings match.")]));
   },
   async load() {
     const P = VIEWS.settings.p;
@@ -832,18 +983,23 @@ VIEWS.settings = {
     if (P.body && !P.c) P.body.replaceChildren(VIEWS.settings.pending());
     try { S = await api("GET", "/api/settings"); } catch (e) { P.error = e; P.body.replaceChildren(VIEWS.settings.pending()); return; }
     const c = S.config;
-    P.c = c; P.secrets = S.secrets; P.times = S.secret_times || {}; P.tokens = S.tokens || {}; P.dohResolvers = S.doh_resolvers || {};
+    P.c = c; P.defaults = S.defaults; P.secrets = S.secrets; P.times = S.secret_times || {}; P.tokens = S.tokens || {}; P.dohResolvers = S.doh_resolvers || {};
     const num = (v, min, step) => el("input", { class: "input", type: "number", min, step: step || 1, value: v });
-    P.secretsBox = el("div", { class: "stack" });
+    P.secretsBox = el("div", { class: "set-stack" });
     P.github = githubAccess(c);
     P.branches = branchNames(c);
     P.network = networkTab(c);
     P.models = modelsTab(c);
+    SIGS.schedulesTab = null;
+    P.schedules = schedulesTab();
+    loadSchedules();
     // speech
     P.spOn = sw(c.speech.enabled, (on, b) => setSw(b, on), "large");
     P.spUrl = el("input", { class: "input mono", placeholder: "http://192.168.1.50:8080", value: c.speech.whisper_url, spellcheck: false });
     P.spMax = num(c.speech.max_seconds, 5); P.spMax.max = 600;
     const spOut = el("span", { class: "muted" });
+    P.shareTz = sw(c.owner.share_timezone, (on, b) => setSw(b, on), "large");
+    P.shareTz.setAttribute("aria-label", "Tell agents my time zone");
     // vm
     P.cpus = num(c.vm.cpus, 1); P.mem = num(c.vm.memory_mb, 512, 256); P.maxc = num(c.vm.max_cpus, 1); P.maxm = num(c.vm.max_memory_mb, 512, 256);
     P.disk = num(c.vm.disk_gb ?? 20, 20, 10); P.maxd = num(c.vm.max_disk_gb ?? 200, 20, 10);
@@ -854,56 +1010,67 @@ VIEWS.settings = {
     P.yolo = num(yr ?? 3, 1); P.yolo.max = 100; P.yolo.disabled = yr === null;
     P.yoloAll = sw(yr === null, (on, b) => { setSw(b, on); P.yolo.disabled = on; });
     P.json = el("textarea", { class: "editor", rows: 24, spellcheck: false, value: JSON.stringify(c, null, 2), "aria-label": "Full configuration" });
-    const setRow = (label, desc, control, tip) => el("div", { class: "opt-sec row set-row" }, el("div", { class: "grow stack0" }, el("span", {}, label, tip ? infoTip(tip) : ""),
-      desc ? el("span", { class: "muted small pretty" }, desc) : ""), control);  // a label and what it does on the left, its control on the right
+    const setRow = (label, desc, control, tip) => Object.assign(el("div", { class: "opt-sec row set-row" }, el("div", { class: "grow stack0" }, el("span", {}, label, tip ? infoTip(tip) : ""),
+      desc ? el("span", { class: "muted small pretty" }, desc) : ""), control), { setting: { label, text: [desc, tip].filter(Boolean).join(" ") } });  // a label and what it does on the left, its control on the right
     const field = (label, input, cls, tip) => el("label", { class: "field" + (cls ? " " + cls : "") }, el("span", { class: "label" }, label, tip ? infoTip(tip) : ""), input);
+    const rows = (...r) => el("div", { class: "set-rows" }, ...r);
     P.panels = {
       secrets: setPanel(["Secrets", infoTip((STATE.can_save_secrets ? "Pasted values are saved encrypted on this PC while Save on this PC is on, else kept in the panel's memory until it stops. "
         : "Pasted values stay in the panel's memory until it stops. Saving them on this PC needs systemd 256 or newer. ")
         + "Secrets from a command, like pass or secret-tool, are read the first time an agent needs them. Unlock now reads them all, so any password prompt comes while you're here.")],
-        "API keys and tokens agents use. Values are never shown here.", P.secretsBox),
+        "API keys and tokens agents use. Values are never shown here. Changes here are saved right away.", P.secretsBox),
       github: setPanel(["GitHub access", infoTip("The list comes from GitHub: these are the repositories the token can reach. "
-        + "Ticked ones show up when you create an agent. To add one that isn't listed, give the token access on GitHub, then refresh.")], "Pick which repositories agents may work in. Agents get the token only for the ticked ones.",
-        P.github.node, P.branches.node),
-      network: setPanel("Network", "", P.network.node),
+        + "Ticked ones show up when you create an agent. To add one that isn't listed, give the token access on GitHub, then refresh.")], GITHUB_ABOUT,
+        setFind("Repositories", GITHUB_ABOUT + " GitHub accounts, tokens and the name and email agents commit as.",
+          setCard("Repositories", "Each GitHub account, and the repositories its token reaches.", P.github.node)),
+        setFind("Branch names", BRANCH_NAMES_ABOUT + " Prefix.", setCard(["Branch names", infoTip(BRANCH_NAMES_ABOUT)], "How agents name the branches they push.", P.branches.node))),
+      network: setPanel("Network", "Which sites agents may reach, and the way their traffic leaves this PC.", P.network.node),
       models: setPanel(["Local models", infoTip("cilly runs none of these. Agents reach a server only through their egress proxy, and only while their model is on it. "
         + "Only Anthropic's Messages API gets through, and only for the model you picked, so an agent can't pull or delete models. "
-        + "The server must speak it: Ollama 0.14 or later, llama.cpp, vLLM and LM Studio do.")], "Model servers you already run, like Ollama, llama.cpp, vLLM or LM Studio. "
-        + "An agent set to one of their models uses it instead of Claude's. Changes here are saved right away.", P.models.node),
-      images: setPanel("VM images", "Agents start from these. Changes apply at an agent's next start.", imagesSection()),
+        + "The server must speak it: Ollama 0.14 or later, llama.cpp, vLLM and LM Studio do.")], MODELS_ABOUT,
+        setFind("Model servers", MODELS_ABOUT, setCard("Model servers", "Each one with its models, and whether it's online.", P.models.node))),
+      images: setPanel("VM images", "Agents start from these. Changes here are saved right away and apply at an agent's next start.", imagesSection()),
       vm: setPanel("VM limits", "Defaults for new agents, and the most any agent may ask for.",
-        el("div", { class: "card flush" },
+        setCard("Size", "A new agent gets the default. It may ask for up to the max.", rows(
           setRow("Default vCPUs", "For a new agent", P.cpus), setRow("Max vCPUs", "The most an agent may ask for", P.maxc),
           setRow("Default memory (MiB)", "For a new agent", P.mem), setRow("Max memory (MiB)", "The most an agent may ask for", P.maxm),
           setRow("Default disk (GB)", "For a new agent", P.disk, "A disk is a thin file: this PC only gives up the space an agent writes. "
             + "A bigger disk needs a VM image built with this version of cilly."),
-          setRow("Max disk (GB)", "The most an agent may ask for", P.maxd),
+          setRow("Max disk (GB)", "The most an agent may ask for", P.maxd))),
+        setCard("Agents on their own", "How long agents keep running, and how far they go, without you.", rows(
           setRow("Stop when idle", "For persistent agents without their own setting", P.idle, "Stop when idle is for persistent agents that don't have their own setting. "
-            + "Ephemeral, ephemeral + memory and research agents start with it off. Change it per agent in its ··· menu."),
+            + "Ephemeral agents, ephemeral agents with memory and research agents start with it off. Change it per agent in its ··· menu."),
           setRow("YOLO round limit", "Questions in a row an agent in YOLO mode may send without review. After that, new ones wait in the inbox until you message the agent.",
             el("div", { class: "row nowrap" }, P.yolo, el("label", { class: "row nowrap" }, P.yoloAll, el("span", {}, "No limit"))),
-            "For agents in YOLO mode, where research questions go out without your review. After this many in a row, new questions wait in the inbox until you message the agent."))),
-      host: setPanel("This PC", "What cilly needs on this PC, and starting it when you log in.", (P.thisPc = thisPcSection())),
+            "For agents in YOLO mode, where research questions go out without your review. After this many in a row, new questions wait in the inbox until you message the agent. "
+            + "Handoffs in a project that lets its agents hand work to each other without your review count the same way.")))),
+      host: setPanel("This PC", "What cilly needs on this PC, and starting it when you log in.", (P.thisPc = thisPcSection()),
+        setFind("Tell agents my time zone", TIMEZONE_ABOUT, switchCard("Tell agents my time zone", TIMEZONE_ABOUT, P.shareTz))),
+      schedules: setPanel("Schedules", SCHEDULES_ABOUT, setFind("Schedules", SCHEDULES_ABOUT,
+        setCard("Your schedules", "Each one sends a message to one agent.", P.schedules.node))),
       speech: setPanel("Speech to text", "Your own whisper.cpp server.",
-        el("div", { class: "card stack" },
-          el("label", { class: "row nowrap" }, el("div", { class: "grow stack tight" }, el("span", {}, "Show the microphone"),
-            el("span", { class: "muted small pretty" }, "Audio goes from your browser to the panel, then to the server below. Nothing is sent anywhere else.")), P.spOn),
-          el("div", { class: "set-grid" }, field("whisper-server URL", P.spUrl, "wide"), field("Max recording (seconds)", P.spMax)),
-          el("div", { class: "row" }, el("button", { class: "btn small", onclick: async () => {
-            spOut.textContent = "testing…"; spOut.className = "muted";
-            try {
-              const r = await api("POST", "/api/speech/test", { url: P.spUrl.value.trim() });
-              spOut.textContent = r.ok ? `Connected, answered in ${r.ms} ms` : r.error; spOut.className = r.ok ? "ok" : "err";
-            } catch (e) { spOut.textContent = e.message; spOut.className = "err"; }
-          } }, "Test connection"), spOut),
-          el("div", { class: "dim small pretty" }, "whisper-server has no login or HTTPS, so only reach it over a network you trust, like Tailscale, WireGuard or an SSH tunnel."))),
-      devices: setPanel(["Paired devices", infoTip(PAIRED_SHORT)], "Phones and other browsers you paired.", pairedLists(), pairedSection()),
-      notifications: setPanel(["Notifications", infoTip(NOTIFY_ABOUT)], "", deviceSection()),
-      appearance: setPanel(["Appearance", infoTip("How the panel looks, here and on your paired devices. A click on a theme changes it for all of them.")], "",
-        (P.look = appearanceSection(P.tokens)).node),
-      advanced: setPanel("Full configuration", "Everything on the other tabs, as JSON. Secret values are never included. "
-        + "When you save, values you changed on the other tabs win over edits here.", P.json,
-      el("div", { class: "muted" }, "Commands that run on this PC can only be changed in the config file.")),
+        setFind("Show the microphone", MIC_ABOUT, switchCard("Show the microphone", MIC_ABOUT, P.spOn)),
+        setFind("whisper-server", "Your own whisper.cpp server: its URL, the longest recording in seconds, and Test connection.",
+          setCard("whisper-server", "Where your recordings are turned into text.",
+            el("div", { class: "set-grid" }, field("whisper-server URL", P.spUrl, "wide"), field("Max recording (seconds)", P.spMax)),
+            el("div", { class: "row" }, el("button", { class: "btn small", onclick: async () => {
+              spOut.textContent = "testing…"; spOut.className = "muted";
+              try {
+                const r = await api("POST", "/api/speech/test", { url: P.spUrl.value.trim() });
+                spOut.textContent = r.ok ? `Connected, answered in ${r.ms} ms` : r.error; spOut.className = r.ok ? "ok" : "err";
+              } catch (e) { spOut.textContent = e.message; spOut.className = "err"; }
+            } }, "Test connection"), spOut),
+            el("div", { class: "dim small pretty" }, "whisper-server has no login or HTTPS, so only reach it over a network you trust, like Tailscale, WireGuard or an SSH tunnel.")))),
+      devices: setPanel(["Paired devices", infoTip(PAIRED_SHORT)], "Phones and other browsers you paired. Changes here are saved right away.",
+        setFind("Paired devices", "Phones and other browsers you paired. " + PAIRED_SHORT,
+          setCard("Devices", "This browser, the devices you paired and the ones waiting for you.", pairedLists(), pairedSection()))),
+      notifications: setPanel(["Notifications", infoTip(NOTIFY_ABOUT)], "Alerts when an agent finishes, fails or needs you. Changes here are saved right away.",
+        setFind("Notify me in this browser", NOTIFY_ABOUT + " When an agent finishes, fails or needs you.",
+          setCard("This browser", "Kept in this browser, so each device has its own.", deviceSection()))),
+      appearance: setPanel(["Appearance", infoTip("How the panel looks, here and on your paired devices. A click on a theme changes it for all of them.")],
+        "Themes and fonts. A click on a theme uses it right away.", (P.look = appearanceSection(P.tokens)).node),
+      advanced: setPanel("Full configuration", ADVANCED_ABOUT, setFind("Full configuration", ADVANCED_ABOUT + " JSON config file.",
+        setCard("JSON", "Commands that run on this PC can only be changed in the config file.", P.json))),
     };
     renderSecrets();
     VIEWS.settings.place();
@@ -932,20 +1099,42 @@ VIEWS.settings = {
       return;
     }
     UI.sec = null; P.footNote = null;
+    P.found = el("div", { class: "m-set-found" });
+    P.body.replaceChildren(el("h1", { class: "m-h1" }, "Settings"), VIEWS.settings.searchBox(), P.found, el("div", { class: "sb-host m-host" }, ...hostStatus()));
+    VIEWS.settings.drawPhoneList();
+  },
+  // A phone's list of screens, or while you search, the rows that match under their screen's name
+  drawPhoneList() {
+    const P = VIEWS.settings.p, q = (P.query || "").trim(), group = (name, ...rows) => [el("div", { class: "m-group" }, name), el("div", { class: "m-set-list" }, ...rows)];
+    const chev = () => el("span", { class: "chev", "aria-hidden": "true" }, "›");
+    if (q) {
+      const hits = settingsIndex().filter((r) => settingMatches(r, q));
+      P.found.replaceChildren(...(hits.length ? [...new Set(hits.map((r) => r.tab))].flatMap((tab) => group(settingsTabName(tab),
+        ...hits.filter((r) => r.tab === tab).map((r) => el("button", { class: "m-set-row", onclick: () => VIEWS.settings.openRow(r) }, el("span", { class: "grow" }, r.label), chev()))))
+        : [el("div", { class: "muted m-none" }, "No settings match.")]));
+      return;
+    }
     const s = settingsSummaries(P.c, P.secrets);
     const row = (key, label, value, cls, dot) => el("button", { class: "m-set-row", onclick: () => (key === "policy" ? go("policy") : VIEWS.settings.open(key)) },
-      dot ? el("span", { class: "dot s-failed" }) : "", el("span", { class: "grow" }, label), P.dirtyTabs?.has(key) ? el("span", { class: "warn small" }, "Unsaved") : "",
-      el("span", { class: cls || "muted" }, value), el("span", { class: "chev", "aria-hidden": "true" }, "›"));
+      dot ? el("span", { class: "dot s-failed" }) : "", el("span", { class: "grow m-set-label" }, label,
+        changedFromDefault(key) ? el("span", { class: "tab-dot changed", title: "Changed from the default", role: "img", "aria-label": "Changed from the default" }) : ""),
+      P.dirtyTabs?.has(key) ? el("span", { class: "warn small" }, "Unsaved") : "",
+      el("span", { class: cls || "muted" }, value), chev());
     const paired = el("span");  // filled in when the list of devices comes
-    P.body.replaceChildren(el("h1", { class: "m-h1" }, "Settings"),
-      el("div", { class: "m-set-list" }, row("secrets", "Secrets", s.secrets, s.missing ? "err" : "", s.missing),
+    const [accounts, network, panel] = SETTINGS_GROUPS.map(([name]) => name);
+    P.found.replaceChildren(
+      ...group(accounts, row("secrets", "Secrets", s.secrets, s.missing ? "err" : "", s.missing),
         row("github", "GitHub access", s.github), row("models", "Local models", s.models)),
-      el("div", { class: "m-set-list" }, row("network", "Network", s.network), row("images", "VM images", s.images), row("vm", "VM limits", s.vm),
+      ...group(network, row("network", "Network", s.network), row("images", "VM images", s.images), row("vm", "VM limits", s.vm),
         row("host", "This PC", s.host, hostProblems().length ? "err" : "")),
-      el("div", { class: "m-set-list" }, row("devices", "Devices", paired), row("notifications", "Notifications", s.notifications), row("speech", "Speech to text", s.speech),
-        row("appearance", "Appearance", s.appearance), row("advanced", "Advanced", "JSON")),
-      el("div", { class: "sb-host m-host" }, ...hostStatus()));
+      ...group(panel, row("devices", "Devices", paired), row("notifications", "Notifications", s.notifications), row("speech", "Speech to text", s.speech),
+        row("appearance", "Appearance", s.appearance), row("advanced", "Advanced", "JSON")));
     api("GET", "/api/devices").then((r) => { paired.textContent = `${r.devices.length} paired`; }).catch(() => {});
+  },
+  openRow(r) {  // a phone: the row's screen, scrolled to it
+    VIEWS.settings.open(r.tab);
+    const box = r.node.classList.contains("set-find") ? r.node.firstElementChild : r.node;  // display: contents has no box to scroll to
+    box?.scrollIntoView?.({ block: "center" });
   },
   async save() {
     const P = VIEWS.settings.p;
@@ -965,6 +1154,7 @@ VIEWS.settings = {
     c.vm.cpus = +P.cpus.value; c.vm.memory_mb = +P.mem.value; c.vm.max_cpus = +P.maxc.value; c.vm.max_memory_mb = +P.maxm.value;
     c.vm.disk_gb = +P.disk.value; c.vm.max_disk_gb = +P.maxd.value;
     c.vm.idle_stop_minutes = +P.idle.value;
+    c.owner = Object.assign(c.owner || {}, { share_timezone: P.shareTz.classList.contains("on") });
     c.speech = Object.assign(c.speech || {}, { enabled: P.spOn.classList.contains("on"), whisper_url: P.spUrl.value.trim(), max_seconds: +P.spMax.value });
     for (const [name, chosen] of Object.entries(P.github.chosen)) if (c.tokens[name]) c.tokens[name].repos = [...chosen].sort();
     for (const [name, id] of Object.entries(P.github.idents)) if (c.tokens[name]) c.tokens[name].identity = { name: id.name, email: id.email };
@@ -975,7 +1165,14 @@ VIEWS.settings = {
   },
 };
 const NOTIFY_ABOUT = "Shown by this browser while the panel is open in it, even in a background tab. They show the agent's state, never your message.";
-const SAVED_BY_BUTTON = new Set(["github", "network", "vm", "speech", "advanced"]);  // the rest act right away
+const GITHUB_ABOUT = "Pick which repositories agents may work in. Agents get the token only for the ticked ones.";
+const MODELS_ABOUT = "Model servers you already run, like Ollama, llama.cpp, vLLM or LM Studio. "
+  + "An agent set to one of their models uses it instead of Claude's. Changes here are saved right away.";
+const TIMEZONE_ABOUT = "Agents see your time zone and local time, so they know when a check-in suits you.";
+const SCHEDULES_ABOUT = "Messages that go to an agent at set times. Changes here are saved right away.";
+const MIC_ABOUT = "Audio goes from your browser to the panel, then to the server below. Nothing is sent anywhere else.";
+const ADVANCED_ABOUT = "Everything on the other tabs, as JSON. Secret values are never included. When you save, values you changed on the other tabs win over edits here.";
+const SAVED_BY_BUTTON = new Set(["github", "network", "vm", "host", "speech", "advanced"]);  // the rest act right away
 // The phone's Settings list: one short line per tab
 function settingsSummaries(c, secrets) {
   const list = secretList(secrets, c), missing = list.filter((x) => x.state.missing).length, locked = list.filter((x) => x.state.locked).length;
@@ -999,6 +1196,8 @@ function settingsSummaries(c, secrets) {
 const COLOR_GROUPS = [["Accent", /accent|lavender/], ["Backgrounds", /bg|surface|hover/], ["Text", /^--(fg|on-|chat-fg|sidebar-fg)/],
   ["Lines", /line|grabber/], ["Status", /^--(ok|warn|err|danger|yolo)/], ["Code", /^--(hl|ansi)-/], ["Other", /./]];
 const THEME_FIELDS = ["name", "style", "colors", "font", "heading", "prose", "mono", "size", "prose_size", "mono_size"];
+const FONTS_ABOUT = "Add WOFF2, WOFF, TTF or OTF files to use them in your themes. They stay on this PC, "
+  + "and paired devices load them from the panel. Fonts you add aren't part of cilly, so check their license allows this.";
 function savedAppearance() {
   const a = STATE.appearance;
   return { theme: a.theme, themes: Object.fromEntries(Object.entries(a.themes).filter(([, t]) => !t.builtin)
@@ -1011,7 +1210,7 @@ function fontFamily(key) {
   return `"cilly-${key}", ${a.builtin_fonts.geist.family}`;
 }
 function appearanceSection(tokens) {
-  const S = { node: el("div", { class: "stack" }), editing: LOOK.draft };  // a draft you left to look around in is still here
+  const S = { node: el("div", { class: "set-stack" }), editing: LOOK.draft };  // a draft you left to look around in is still here
   const color = (t, k) => t.colors[k] || tokens[k];
   const preview = (t) => {
     const box = el("span", { class: "theme-prev" }), side = el("span", { class: "side" }), main = el("span", { class: "main" });
@@ -1050,7 +1249,9 @@ function appearanceSection(tokens) {
           el("button", { class: "link", type: "button", onclick: () => S.edit(id) }, t.builtin ? "Customize" : "Edit"),
           t.builtin ? "" : el("button", { class: "link danger", type: "button", onclick: () => remove(id, t) }, "Delete")));
     });
-    S.node.replaceChildren(el("div", { class: "theme-grid" }, ...cards), fontsSection());
+    S.node.replaceChildren(setFind("Themes", "Colors and fonts of the panel. Customize, edit or delete a theme. "
+      + Object.values(a.themes).map((t) => t.name).join(", "), setCard("Themes", "Customize one to make your own.", el("div", { class: "theme-grid" }, ...cards))),
+    setFind("Fonts", FONTS_ABOUT, fontsSection()));
   };
   const fontsSection = () => {
     const a = STATE.appearance, file = el("input", { type: "file", hidden: true, accept: ".woff2,.woff,.ttf,.otf" });
@@ -1072,9 +1273,7 @@ function appearanceSection(tokens) {
         try { await api("POST", `/api/fonts/${f.id}/delete`, {}); await loadState(); S.render(); } catch (e) { toast(e.message, true); }
       } }, "Remove"));
     });
-    return el("div", { class: "stack" },
-      setSubTip("Fonts", "Add WOFF2, WOFF, TTF or OTF files to use them in your themes. They stay on this PC, "
-          + "and paired devices load them from the panel. Fonts you add aren't part of cilly, so check their license allows this."),
+    return setCard(["Fonts", infoTip(FONTS_ABOUT)], "Fonts you added, for your themes.",
       rows.length ? el("div", { class: "card flush" }, ...rows) : "",
       el("div", { class: "row" }, el("button", { class: "btn small", type: "button", onclick: () => file.click() }, "Add font"), file));
   };
@@ -1120,30 +1319,43 @@ function appearanceSection(tokens) {
       } catch (e) { toast(e.message, true); }
     };
     const cancel = () => { S.editing = LOOK.draft = LOOK.preview = null; applyLook(); S.render(); };
-    S.node.replaceChildren(
-      el("div", { class: "muted pretty" }, "The whole panel shows your changes as you make them, also on other pages. "
-        + "Nothing is saved until you press Save and use."),
+    S.node.replaceChildren(setCard(E.id ? `Edit ${t.name}` : "New theme", "The whole panel shows your changes as you make them, also on other pages. "
+        + "Nothing is saved until you press Save and use.",
       el("div", { class: "set-grid one" }, el("label", { class: "field" }, el("span", { class: "label" }, "Name"), name)),
       el("div", { class: "set-grid" }, pick("font", "Font"), size("size", "Text size"), pick("heading", "Heading font", true), look),
       el("div", { class: "set-grid" }, pick("prose", "Chat font", true), size("prose_size", "Chat text size"), pick("mono", "Code font"), size("mono_size", "Code text size")),
       ...[...groups].filter(([, ks]) => ks.length).map(([g, ks], i) => el("details", { class: "adv", open: i < 2 },
         el("summary", {}, g, el("span", { class: "dim" }, String(ks.length))), el("div", { class: "color-grid" }, ...ks.map(row)))),
       el("div", { class: "row" }, el("button", { class: "btn primary", type: "button", onclick: save }, "Save and use"),
-        el("button", { class: "btn", type: "button", onclick: cancel }, "Cancel")));
+        el("button", { class: "btn", type: "button", onclick: cancel }, "Cancel"))));
     show();
   };
   if (STATE.appearance) S.render();
   return S;
 }
-const setSubTip = (title, ...text) => el("div", { class: "set-sub" }, el("span", { class: "title-row" }, el("span", { class: "title" }, title), infoTip(...text)));
-function setPanel(title, sub, ...body) {
+// A settings tab: its title, one line of help, then its cards
+function setPanel(title, help, ...body) {
   return el("section", { class: "set-panel", role: "tabpanel", hidden: true },
-    el("div", { class: "set-sub" }, el("span", { class: "title big" }, title), sub ? el("span", { class: "muted pretty" }, sub) : ""), ...body);
+    el("div", { class: "set-intro" }, el("h2", { class: "set-title" }, title), el("span", { class: "muted pretty" }, help)), ...body);
+}
+function setCard(title, help, ...body) {
+  return el("section", { class: "card set-block" }, el("div", { class: "set-block-head" }, el("div", { class: "set-block-title" }, title),
+    help ? el("span", { class: "muted small pretty" }, help) : ""), ...body);
+}
+// A card that is one switch: its title and help on the left
+function switchCard(title, help, control) {
+  return el("label", { class: "card row nowrap set-switch" }, el("div", { class: "grow stack0" }, el("span", { class: "set-block-title" }, title),
+    el("span", { class: "muted small pretty" }, help)), control);
 }
 function lines(s) { return s.split("\n").map((x) => x.trim()).filter(Boolean); }
 
 // Settings → Secrets.  Statuses only: a value never comes back from the server, not even a part of it.
 function secretState(key, st) {
+  if (key.startsWith("mcp-oauth:")) {  // set by signing in, never pasted
+    const o = STATE?.mcp_servers?.[key.slice(10)]?.oauth;
+    return o === "needs-sign-in" ? { word: "Needs sign-in", cls: "warn", rank: 1, oauth: true } : st === "missing" ? { word: "Not signed in", cls: "", rank: 2, oauth: true }
+      : { word: "Signed in", cls: "ok", rank: 2, oauth: true };
+  }
   if (st === "missing") return key === "panel_token" ? { word: "Not set", cls: "muted", rank: 2 } : { word: "Missing", cls: "err", rank: 0, missing: true };
   if (st === "command (not loaded yet)") return { word: "Locked", cls: "warn", rank: 1, locked: true };
   if (st === "command failed, using pasted") return { word: "Pasted, its command failed", cls: "warn", rank: 2 };
@@ -1158,6 +1370,7 @@ function secretAbout(key, cfg) {
   if (kind === "research") return { name: a, about: "Research agents" };
   if (kind === "token") return { name: "GH_TOKEN", about: `GitHub token “${a}”` };
   if (kind === "mcp") return { name: a, about: "MCP server key" };
+  if (kind === "mcp-oauth") return { name: `Sign-in for ${a}`, about: "MCP server sign-in (OAuth). Sign in under Claude policy" };
   if (kind === "route") return cfg?.egress?.routes?.[a]?.kind === "wireguard"
     ? { name: `Keys for ${a}`, about: "WireGuard private key, then its preshared key if it has one" }
     : { name: `Password for ${a}`, about: "Route login" };
@@ -1166,28 +1379,29 @@ function secretAbout(key, cfg) {
   if (key === "panel_token") return { name: "Panel GitHub token", about: "Optional. Public repositories work without it" };
   return { name: key, about: "" };
 }
-function secretUsers(key, cfg, agents, lib) {
+// The agents that use a secret now, from their settings (the Pull requests page uses panel_token)
+function secretAgents(key, cfg, agents, lib) {
   const [kind, a] = key.split(":");
-  let users;
+  if (kind === "route") return agents.filter((x) => (x.route || inheritedRoute(x.project)) === a);
+  if (kind === "model" || kind === "model-ssh") return agents.filter((x) => x.model_server === a);
+  if (kind === "agent") return agents.filter((x) => x.profile !== "research" && (x.agent || "claude") === a);
+  if (kind === "research") return agents.filter((x) => x.profile === "research");
+  if (kind === "token") return agents.filter((x) => x.repo && (cfg?.tokens?.[a]?.repos || []).includes(x.repo));
+  if (kind === "mcp") return agents.filter((x) => (x.mcp || []).some((n) => mcpServersFor(a, lib).includes(n)));
+  if (kind === "mcp-oauth") return agents.filter((x) => (x.mcp || []).includes(a));
+  return [];
+}
+const mcpServersFor = (name, lib) => Object.entries(lib || {}).filter(([, s]) => s.secrets.includes(name)).map(([n]) => n);
+function secretUsers(key, cfg, agents, lib) {
   if (key === "panel_token") return "Used by the Pull requests page";
-  if (kind === "route") {
-    users = agents.filter((x) => (x.route || inheritedRoute(x.project)) === a);
-    return users.length ? usedBy(users) : "Not used by any agent yet";
-  }
-  if (kind === "model" || kind === "model-ssh") {
-    users = agents.filter((x) => x.model_server === a);
-    return users.length ? usedBy(users) : "Not used by any agent yet";
-  }
-  if (kind === "agent") users = agents.filter((x) => x.profile !== "research" && (x.agent || "claude") === a);
-  else if (kind === "research") users = agents.filter((x) => x.profile === "research");
-  else if (kind === "token") users = agents.filter((x) => x.repo && (cfg?.tokens?.[a]?.repos || []).includes(x.repo));
-  else if (kind === "mcp") {
-    const servers = Object.entries(lib || {}).filter(([, s]) => s.secrets.includes(a)).map(([n]) => n);
-    users = agents.filter((x) => (x.mcp || []).some((n) => servers.includes(n)));
-    const via = servers.length ? ` (MCP: ${servers.join(", ")})` : "";
-    return (users.length ? usedBy(users) : "Not used by any agent yet") + via;
-  } else users = [];
-  return users.length ? usedBy(users) : "Not used by any agent yet";
+  const users = secretAgents(key, cfg, agents, lib), servers = key.startsWith("mcp:") ? mcpServersFor(key.slice(4), lib) : key.startsWith("mcp-oauth:") ? [key.slice(10)] : [];
+  return (users.length ? usedBy(users) : "Not used by any agent yet") + (servers.length ? ` (MCP: ${servers.join(", ")})` : "");
+}
+// The same, short, for the table's Used by column
+function secretUsedBy(key, cfg, agents, lib) {
+  if (key === "panel_token") return "Pull requests page";
+  const users = secretAgents(key, cfg, agents, lib);
+  return !users.length ? "No agent yet" : users.length > 3 ? `${users.length} agents` : users.map((x) => x.name).join(", ");
 }
 const usedBy = (agents) => (agents.length > 3 ? `Used by ${agents.length} agents` : `Used by ${agents.map((x) => x.name).join(", ")}`);
 // missing, then locked, then the ones that are set
@@ -1195,47 +1409,105 @@ function secretList(statuses, cfg) {
   return Object.entries(statuses).map(([key, st]) => ({ key, st, state: secretState(key, st), ...secretAbout(key, cfg) }))
     .sort((x, y) => x.state.rank - y.state.rank || x.key.localeCompare(y.key));
 }
-function secretSummary(list) {
-  const miss = list.filter((s) => s.state.missing).length, locked = list.filter((s) => s.state.locked).length;
-  const parts = [miss ? `${miss} missing` : "", locked ? `${locked} locked until an agent needs ${locked === 1 ? "it" : "them"}` : ""].filter(Boolean);
-  return `${list.length} secret${list.length === 1 ? "" : "s"}` + (parts.length ? ": " + parts.join(", ") : ", all available");
+// What a secret is for, by its key: [kind, chip, the For column, the phone's heading, its help]
+const SECRET_KINDS = [["claude", "Claude", "Claude login", "Claude logins", "Agents sign in to Claude Code with these."],
+  ["github", "GitHub", "GitHub token", "GitHub tokens", "Agents push and open pull requests with these."],
+  ["mcp", "MCP", "MCP key", "MCP server keys", "Keys your MCP servers need."],
+  ["ssh", "SSH", "SSH key", "SSH keys", "Made by cilly for tunnels to your model servers."],
+  ["panel", "Panel", "Panel", "Panel", "What the panel itself uses."],
+  ["other", "Other", "", "Routes and model servers", "Logins for your routes and model servers."]];
+function secretKind(key) {
+  const kind = key.split(":")[0];
+  return kind === "agent" || kind === "research" ? "claude" : kind === "token" ? "github" : kind === "mcp" || kind === "mcp-oauth" ? "mcp"
+    : kind === "model-ssh" ? "ssh" : key === "panel_token" ? "panel" : "other";
 }
+function secretFor(key) {
+  if (key.startsWith("mcp-oauth:")) return "MCP sign-in";
+  return SECRET_KINDS.find(([k]) => k === secretKind(key))[2] || (key.startsWith("route:") ? "Route login" : key.startsWith("model:") ? "Model server key" : "Other");
+}
+// The table's order: missing first, then by kind, then by name
+function secretRows(statuses, cfg) {
+  const order = SECRET_KINDS.map(([k]) => k);
+  return secretList(statuses, cfg).map((s) => ({ ...s, kind: secretKind(s.key) }))
+    .sort((x, y) => !!y.state.missing - !!x.state.missing || order.indexOf(x.kind) - order.indexOf(y.kind) || x.name.localeCompare(y.name) || x.key.localeCompare(y.key));
+}
+// The state chip: its word and color
+function secretChip(s) {
+  if (s.state.oauth) return [s.state.word, s.state.cls];
+  if (s.state.missing) return ["Missing", "err"];
+  if (s.st === "missing") return ["Not set", ""];
+  if (s.state.locked) return ["Locked", "warn"];
+  return ["Set", s.state.cls];
+}
+const secretsWide = () => !isPhone() && !window.matchMedia("(max-width: 899px)").matches;  // else the cards
 function renderSecrets() {
   const P = VIEWS.settings.p;
   if (!P?.secretsBox) return;
-  const list = secretList(P.secrets, P.c), locked = list.some((s) => s.state.locked);
+  const list = secretRows(P.secrets, P.c), wide = secretsWide();
+  const missing = list.filter((s) => s.state.missing), locked = list.filter((s) => s.state.locked);
+  P.secretsWide = wide;
+  if (!wide || !(P.secFilter === "missing" ? missing.length : list.some((s) => s.kind === P.secFilter))) P.secFilter = "all";
+  const shown = list.filter((s) => P.secFilter === "all" || (P.secFilter === "missing" ? s.state.missing : s.kind === P.secFilter));
   const cmdOf = (key) => {
     const ref = key === "panel_token" ? P.c.panel_token?.secret : key.startsWith("token:") ? P.c.tokens[key.slice(6)]?.secret
       : key.startsWith("mcp:") ? P.c.mcp_secrets?.[key.slice(4)] : key.startsWith("research:") ? P.c.research.secrets?.[key.split(":")[1]]
         : key.startsWith("route:") ? P.c.egress.routes?.[key.slice(6)]?.secret
         : key.startsWith("model:") ? P.c.model_servers?.[key.slice(6)]?.secret
         : key.startsWith("model-ssh:") ? P.c.model_servers?.[key.slice(10)]?.ssh_secret
+        : key.startsWith("mcp-oauth:") ? P.c.mcp_oauth?.[key.slice(10)]
         : P.c.agents[key.split(":")[1]]?.secrets?.[key.split(":")[2]];
     return ref?.command?.[0] === "systemd-creds" ? "" : (ref?.command || []).join(" ");
   };
-  const rows = list.map((s) => {
-    const fromCmd = s.st.startsWith("command"), cmd = cmdOf(s.key);
-    const sub = [secretUsers(s.key, P.c, STATE.agents_list, STATE.mcp_servers), storedText(s.st, P.times[s.key], cmd)].filter(Boolean).join(" · ");
-    const editor = el("div", { class: "sec-edit row nowrap", hidden: true });
-    const row = el("div", { class: "sec-row" + (s.state.missing ? " missing" : "") },
-      el("div", { class: "sec-grid" }, el("span", { class: "dot " + s.state.cls }),
-        el("div", { class: "stack0" }, el("span", { class: "ellipsis", title: s.key }, el("span", { class: /^[A-Z0-9_]+$/.test(s.name) ? "mono" : "" }, s.name), el("span", { class: "dim small" }, "  " + s.about)),
-          el("span", { class: "muted small ellipsis", title: sub }, sub)),
-        el("div", { class: "row nowrap sec-acts" }, el("span", { class: "small " + s.state.cls }, s.state.word),
-          !fromCmd ? el("button", { class: "btn small ghost", onclick: () => openEditor() }, s.st === "missing" ? "Set value" : "Replace") : "",
-          s.st !== "missing" ? el("button", { class: "btn small ghost", onclick: () => forgetSecret(s, fromCmd) }, "Forget") : "")),
-      editor);
-    const openEditor = () => {
+  P.secretOpen = {};
+  // What each secret shows in a row or a card: its name, state, how it's stored, and its actions
+  const parts = (s) => {
+    const fromCmd = s.st.startsWith("command"), [word, cls] = secretChip(s), set = s.st !== "missing";
+    const stored = s.state.oauth && s.st.startsWith("pasted") ? "Kept in memory until the panel stops"
+      : (s.st === "command failed, using pasted" ? "Its command failed. " : "") + storedText(s.st, P.times[s.key], cmdOf(s.key));
+    const editor = el("div", { class: "sec-edit row nowrap" });
+    const open = () => {
       const inp = el("input", { class: "input mono grow", type: "password", autocomplete: "off", spellcheck: false, placeholder: "Paste the value", "aria-label": `Value for ${s.name}` });
-      const close = () => { inp.value = ""; editor.hidden = true; editor.replaceChildren(); };
+      const close = () => { inp.value = ""; editor.box.hidden = true; editor.replaceChildren(); };
       const save = async () => { if (inp.value.trim() && await putSecret(s.key, inp.value)) close(); };
       inp.addEventListener("keydown", (e) => { if (e.key === "Enter") save(); else if (e.key === "Escape") { e.stopPropagation(); close(); } });
       editor.replaceChildren(inp, el("button", { class: "btn small ghost", onclick: close }, "Cancel"), el("button", { class: "btn small primary", onclick: save }, "Save"));
-      editor.hidden = false;
+      editor.box.hidden = false;
       inp.focus();
     };
-    return row;
-  });
+    P.secretOpen[s.key] = open;
+    const more = el("button", { class: "icon-btn sec-more", type: "button", "aria-label": `More for ${s.name}`, title: "More",
+      onclick: () => openPop(more, el("div", { class: "menu", role: "menu" }, el("button", { class: "menu-item danger", role: "menuitem",
+        onclick: () => { closePop(); forgetSecret(s, fromCmd); } }, s.state.oauth ? "Sign out" : "Forget"))) }, "···");
+    return { editor, stored,
+      name: el("span", { class: "sec-name ellipsis" + (/^[A-Z0-9_]+$/.test(s.name) ? " mono" : ""), title: s.key }, s.name),
+      chip: el("span", { class: "tag sec-chip" + (cls ? " " + cls : "") }, el("span", { class: "dot " + (cls || "muted") }), word),
+      act: fromCmd || s.state.oauth ? "" : el("button", { class: "btn small" + (s.state.missing ? "" : " ghost"), onclick: open }, set ? "Replace" : "Set value"),
+      more: set ? more : el("span", { class: "sec-more-space" }) };
+  };
+  const row = (s) => {
+    const p = parts(s);
+    p.editor.box = el("tr", { class: "sec-edit-row", hidden: true }, el("td", { colspan: 5 }, p.editor));
+    return [Object.assign(el("tr", { class: s.state.missing ? "missing" : "" },
+      el("td", {}, el("div", { class: "stack0" }, p.name, el("span", { class: "dim small ellipsis", title: s.about }, s.about))),
+      el("td", { class: "muted" }, secretFor(s.key)),
+      el("td", {}, el("div", { class: "stack0" }, p.chip, p.stored ? el("span", { class: "dim small" }, p.stored) : "")),
+      el("td", { class: "muted small" }, secretUsedBy(s.key, P.c, STATE.agents_list, STATE.mcp_servers)),
+      el("td", { class: "sec-acts" }, el("div", { class: "row nowrap" }, p.act, p.more))), { setting: { label: s.name, text: `${s.about} ${secretFor(s.key)}` } }), p.editor.box];
+  };
+  const card = (s) => {
+    const p = parts(s);
+    p.editor.box = p.editor;
+    p.editor.hidden = true;
+    return Object.assign(el("div", { class: "card sec-card" + (s.state.missing ? " missing" : "") }, p.name,
+      el("span", { class: "muted small pretty" }, s.about), el("span", { class: "dim small pretty" }, secretUsers(s.key, P.c, STATE.agents_list, STATE.mcp_servers)),
+      p.stored ? el("span", { class: "dim small pretty" }, p.stored) : "",
+      el("div", { class: "row nowrap sec-card-acts" }, p.chip, el("span", { class: "grow" }), p.act, p.more), p.editor), { setting: { label: s.name, text: `${s.about} ${secretFor(s.key)}` } });
+  };
+  const it = (n) => (n === 1 ? "it" : "them");
+  const fix = () => {
+    if (!shown.includes(missing[0])) { P.secFilter = "missing"; renderSecrets(); }
+    P.secretOpen[missing[0].key]();
+  };
   const unlock = el("button", { class: "btn small accent", onclick: async () => {
     unlock.disabled = true; unlock.textContent = "Unlocking…";
     try {
@@ -1245,10 +1517,32 @@ function renderSecrets() {
     } catch (e) { toast(e.message, true); }
     refreshSecrets();
   } }, "Unlock now");
-  P.secretsBox.replaceChildren(
-    el("div", { class: "card flush" }, el("div", { class: "sec-summary row nowrap" }, el("span", { class: "grow muted" }, secretSummary(list)), locked ? unlock : ""), rows,
-      list.length ? "" : el("div", { class: "list-row muted" }, "No secrets yet. They show up here once a token, a route or an MCP server needs one.")),
-    saveSwitch((on) => { P.saveSecrets = on; }));
+  const chip = (k, label, n) => el("button", { class: "chip" + (P.secFilter === k ? " on" : ""), type: "button", "aria-pressed": String(P.secFilter === k),
+    onclick: () => { P.secFilter = k; renderSecrets(); } }, label, el("span", { class: "chip-n" }, String(n)));
+  const kinds = SECRET_KINDS.map(([k, label]) => [k, label, list.filter((s) => s.kind === k).length]).filter(([, , n]) => n);
+  const save = sw(P.saveSecrets !== false, (on, b) => { setSw(b, on); P.saveSecrets = on; }, "large");
+  save.setAttribute("aria-label", "Save on this PC");
+  P.secretsBox.replaceChildren(...[
+    missing.length ? el("div", { class: "card sec-strip missing row nowrap" }, el("span", { class: "dot err" }),
+      el("span", { class: "grow pretty" }, `${missing.length} missing: `, el("span", { class: "mono" }, missing.map((s) => s.name).join(", ")),
+        el("span", { class: "muted" }, `. Agents that need ${it(missing.length)} ask for ${it(missing.length)}.`)),
+      el("button", { class: "btn small primary", onclick: fix }, "Set value")) : "",
+    locked.length ? el("div", { class: "card sec-strip row nowrap" }, el("span", { class: "dot warn" }),
+      el("span", { class: "grow pretty" }, `${locked.length} locked until an agent needs ${it(locked.length)}.`), unlock) : "",
+    !list.length ? setFind("Secrets", "API keys and tokens", el("div", { class: "card muted" }, "No secrets yet. They show up here once a token, a route or an MCP server needs one."))
+      : wide ? [el("div", { class: "row tight sec-filters", role: "group", "aria-label": "Show" }, chip("all", "All", list.length), chip("missing", "Missing", missing.length),
+        ...kinds.map(([k, label, n]) => chip(k, label, n))),
+      el("div", { class: "card flush" }, el("table", { class: "sec-table" },
+        el("colgroup", {}, ...["name", "for", "state", "users", "acts"].map((c) => el("col", { class: "c-" + c }))),
+        el("thead", {}, el("tr", {}, ...["Name", "For", "State", "Used by"].map((t) => el("th", { scope: "col" }, t)), el("th", { scope: "col", "aria-label": "Actions" }))),
+        el("tbody", {}, ...shown.flatMap(row))))]
+      : SECRET_KINDS.map(([k, , , title, help]) => [k, title, help, list.filter((s) => s.kind === k)]).filter(([, , , items]) => items.length)
+        .map(([, title, help, items]) => el("section", { class: "sec-group" }, el("div", { class: "stack0" }, el("span", { class: "section-title" }, title),
+          el("span", { class: "muted small" }, help)), ...items.map(card))),
+    STATE?.can_save_secrets ? setFind("Save on this PC", "Pasted secrets are saved encrypted for this machine.",
+      switchCard("Save on this PC", "Pasted secrets are saved encrypted for this machine, so you're not asked again after a restart. "
+        + "Off keeps them in memory until the panel stops.", save)) : ""].flat(2));
+  if (P.query) VIEWS.settings.filter();
   VIEWS.settings.renderRail();
 }
 // How it's stored and when it was set (times from the host; never any part of the value)
@@ -1273,9 +1567,10 @@ async function putSecret(key, value) {
   return true;
 }
 async function forgetSecret(s, fromCmd) {
-  if (!(await confirmModal(`Forget ${s.name}?`, fromCmd ? "The value is dropped from memory. It's read from its command again the next time an agent needs it."
-    : "The value is dropped from memory, and from this PC if it was saved here. Agents that use it are asked for it again.", "Forget", true))) return;
-  try { await api("POST", "/api/secrets", { key: s.key, forget: true }); toast(`Forgot ${s.name}`); } catch (e) { toast(e.message, true); }
+  if (!(await confirmModal(s.state.oauth ? `Sign out of ${s.key.slice(10)}?` : `Forget ${s.name}?`, s.state.oauth ? "Its tokens are deleted from this PC. Agents that have it on can't use it until you sign in again."
+    : fromCmd ? "The value is dropped from memory. It's read from its command again the next time an agent needs it."
+    : "The value is dropped from memory, and from this PC if it was saved here. Agents that use it are asked for it again.", s.state.oauth ? "Sign out" : "Forget", true))) return;
+  try { await api("POST", "/api/secrets", { key: s.key, forget: true }); toast(s.state.oauth ? `Signed out of ${s.key.slice(10)}` : `Forgot ${s.name}`); } catch (e) { toast(e.message, true); }
   await refreshSecrets();
 }
 
@@ -1445,6 +1740,8 @@ function githubAccess(c) {
 }
 // Settings → GitHub access → Branch names.  Saved with Save settings.
 const branchPrefix = (v) => { const t = v.trim(); return t && !t.endsWith("/") ? t + "/" : t; };
+const BRANCH_NAMES_ABOUT = "With a name, the agent names its branch to fit the work before it's first pushed, or cilly makes one from the task. "
+  + "Branch names are public on GitHub, and stay on a pull request's page after the branch is deleted.";
 function branchNames(c) {
   const id = c.identity || {}, B = { mode: id.branch_names || "kind", node: el("div", { class: "stack" }) };
   B.prefix = el("input", { class: "input mono", value: id.branch_prefix || "cilly/", spellcheck: false, "aria-label": "Prefix" });
@@ -1463,9 +1760,7 @@ function branchNames(c) {
   };
   B.prefix.addEventListener("input", () => { render(); VIEWS.settings.markDirty?.(); });
   render();
-  B.node.append(setSubTip("Branch names", "With a name, the agent names its branch to fit the work before it's first pushed, or cilly makes one from the task. "
-      + "Branch names are public on GitHub, and stay on a pull request's page after the branch is deleted."),
-    cards, prefixRow);
+  B.node.append(cards, prefixRow);
   return B;
 }
 const placeholderEmail = (email) => /^0+\+/.test(email || "");
@@ -1500,10 +1795,10 @@ function modelSelect(cur, onChange, redraw) {
   const servers = STATE.model_servers || [], lists = MODEL_LISTS.lists;
   const local = servers.flatMap((name) => (lists?.[name]?.models || []).map((m) => [name, m]));
   const s = el("select", { class: "input", "aria-label": "Model" }, el("option", { value: "" }, "Default"),
-    el("optgroup", { label: "Cloud" }, ...MODELS.filter(([v]) => v).map(([v, label]) => el("option", { value: `c:${v}` }, label))),
+    el("optgroup", { label: "Cloud" }, ...claudeModels().filter(([v]) => v).map(([v, label]) => el("option", { value: `c:${v}` }, label))),
     servers.length ? el("optgroup", { label: "Local" }, ...local.map(([n, m]) => el("option", { value: `s:${n}:${m}` }, `${m} · ${n}`)),
       !lists ? el("option", { disabled: true }, "Asking your model servers…") : !local.length ? el("option", { disabled: true }, "None of your model servers answer") : "") : "");
-  const listed = !cur?.model || (cur.server ? local.some(([n, m]) => n === cur.server && m === cur.model) : MODELS.some(([v]) => v === cur.model));
+  const listed = !cur?.model || (cur.server ? local.some(([n, m]) => n === cur.server && m === cur.model) : claudeModels().some(([v]) => v === cur.model));
   if (!listed) s.append(el("option", { value: enc(cur) }, cur.server ? `${cur.model} · ${cur.server} (offline)` : cur.model));
   s.value = enc(cur);
   s.addEventListener("change", () => {
@@ -1731,11 +2026,11 @@ function modelsTab(c) {
 
 function networkTab(c) {
   const allow = el("textarea", { class: "editor", rows: 9, spellcheck: false, value: c.egress.allow.join("\n"), "aria-label": "Global allowlist" });
-  const count = el("span", { class: "muted pretty" });
+  const count = el("span", { class: "dim small pretty" });
   const showCount = () => { count.textContent = `${lines(allow.value).length} sites on the global allowlist. Running agents pick up changes once you save.`; };
   allow.addEventListener("input", showCount); showCount();
   const never = [...(c.egress.never_reach || [])], list = el("div", { class: "card flush" });
-  const input = el("input", { class: "input mono grow", placeholder: "an address or network, such as 203.0.113.7 or 2001:db8::/32", spellcheck: false, "aria-label": "Add to Never reach" });
+  const input = el("input", { class: "input mono grow", placeholder: "An address or network, such as 203.0.113.7 or 2001:db8::/32", spellcheck: false, "aria-label": "Add to Never reach" });
   const add = () => {
     const v = input.value.trim();
     if (!v) return;
@@ -1752,20 +2047,24 @@ function networkTab(c) {
     el("div", { class: "list-row tight" }, input, el("button", { class: "btn small", onclick: add }, "Add")));
   render();
   const R = routesSection(c);
-  return { allow, never, routes: R, node: el("div", { class: "stack" },
-    el("div", { class: "title-row" }, count, infoTip(`One per line. *.example.com covers subdomains. A site gets ${portsText(c.egress.ports)}, `
-      + "unless it names its own, like example.com:8080, which allows just that port.")), allow,
-    setSubTip("Never reach", "Always blocked, for every agent, including research agents on the open web. It beats the allowlist and any agent's own sites, "
-        + "and it's checked after the name lookup, so whatever name leads there is blocked too."),
-    list,
-    el("span", { class: "dim small pretty" }, "Add your home's public IPv4 address, your IPv6 prefix and servers you own. Your router's status page shows the first two."),
+  const neverTip = "Always blocked, for every agent, including research agents on the open web. It beats the allowlist and any agent's own sites, "
+      + "and it's checked after the name lookup, so whatever name leads there is blocked too.";
+  const neverNote = "Add your home's public IPv4 address, your IPv6 prefix and servers you own. Your router's status page shows the first two.";
+  return { allow, never, routes: R, node: el("div", { class: "set-stack" },
+    setFind("Global allowlist", "The sites every agent may reach, one per line, with subdomains and ports.",
+      setCard(["Global allowlist", infoTip(`One per line. *.example.com covers subdomains. A site gets ${portsText(c.egress.ports)}, `
+        + "unless it names its own, like example.com:8080, which allows just that port.")], "Every agent may reach these sites, one per line.", allow, count)),
+    setFind("Never reach", `${neverTip} ${neverNote} Addresses and networks.`,
+      setCard(["Never reach", infoTip(neverTip)], "Always blocked, for every agent.", list, el("span", { class: "dim small pretty" }, neverNote))),
     R.node) };
 }
 
 // Settings → Network → Routes: send agents' traffic on through a proxy or Tor.  Saved with Save settings.
+const OWN_ROUTE_ABOUT = "The GitHub API, the Debian image and image builds take the standard route too.";
+const TOKENS_ABOUT = "Where the Claude login and the GitHub token live while agents work.";
 function routesSection(c) {
   const R = { routes: JSON.parse(JSON.stringify(c.egress.routes || {})), route: c.egress.route || "", own: !!c.egress.route_own,
-    doh: c.egress.doh || "", node: el("div", { class: "stack" }), editing: null, tests: {}, testHost: "",
+    doh: c.egress.doh || "", node: el("div", { class: "set-stack" }), editing: null, tests: {}, testHost: "",
     keep: c.egress.keep_tokens !== false, pushOwn: c.egress.push_own_branches !== false };
   const field = (label, input) => el("label", { class: "field" }, el("span", { class: "label" }, label), input);
   const tor = () => {
@@ -1886,7 +2185,7 @@ function routesSection(c) {
     s.addEventListener("change", () => { R.doh = s.value === "custom" ? { url: "", ip: "" } : s.value; render(); });
     if (!custom) return [s];
     const url = el("input", { class: "input mono", value: custom.url, placeholder: "https://dns.example/dns-query", spellcheck: false, "aria-label": "Resolver URL" });
-    const ip = el("input", { class: "input mono", value: custom.ip, placeholder: "its IP address", spellcheck: false, "aria-label": "Resolver address" });
+    const ip = el("input", { class: "input mono", value: custom.ip, placeholder: "Its IP address", spellcheck: false, "aria-label": "Resolver address" });
     url.addEventListener("input", () => { custom.url = url.value.trim(); });
     ip.addEventListener("input", () => { custom.ip = ip.value.trim(); });
     return [s, el("div", { class: "set-grid" }, field("URL", url), field("Its address", ip))];
@@ -1900,9 +2199,15 @@ function routesSection(c) {
   };
   const render = () => {
     const names = Object.keys(R.routes);
-    R.node.replaceChildren(
-      setSubTip("Routes", "Send agents' traffic on through a proxy, a VPN or Tor, so sites see that address instead of yours. "
-          + "Every check above still runs first, on this PC. If a route is down, its agents reach nothing rather than going straight out."),
+    const routesTip = "Send agents' traffic on through a proxy, a VPN or Tor, so sites see that address instead of yours. "
+      + "Every check above still runs first, on this PC. If a route is down, its agents reach nothing rather than going straight out.";
+    const keepTip = "VMs get stand-ins. cilly's proxy puts the real tokens in on the way to Anthropic and GitHub, "
+      + "so an agent can use them while it works but can't take them. Each start makes its own certificate authority, "
+      + "which the VM trusts for those sites only. Applies from an agent's next start.";
+    const pushTip = "git pushes go only to branches the agent created, and to new ones named "
+      + "the way GitHub access says. A new branch never replaces one that's there. "
+      + "Agents still read every branch. To be sure main can't change, also protect it on GitHub, since the API could change it if the token allows.";
+    R.node.replaceChildren(setCard(["Routes", infoTip(routesTip)], "Where agents' traffic goes out.", setFind("Routes", `${routesTip} Standard route, SOCKS5 or HTTP proxy, WireGuard VPN, Tor, Test.`,
       el("div", { class: "set-grid one" }, field("Standard route", standard())),
       el("span", { class: "dim small pretty" }, "For every agent, unless its project or the agent picks another."),
       el("div", { class: "card flush" },
@@ -1921,21 +2226,19 @@ function routesSection(c) {
       el("div", { class: "set-grid one" }, field("Site to test with", testSite())),
       el("span", { class: "dim small pretty" }, "Test connects through a saved route to this site, as an agent would. It can be api.github.com or a site on the allowlist."),
       R.editing === "wg:" ? wgEditor(null) : R.editing !== null && R.routes[R.editing]?.kind === "wireguard" ? wgEditor(R.editing)
-        : R.editing !== null ? editor(R.editing || null) : "",
-      el("div", { class: "set-grid one" }, field("Look names up with", el("div", { class: "stack tight" }, ...dohSel()), "", "With this PC's DNS, your provider sees the names agents look up. DNS-over-HTTPS sends them through the route instead. For SOCKS5 and HTTP routes, and a VPN without its own DNS. Tor looks names up itself.")),
-      el("label", { class: "row nowrap" }, el("div", { class: "grow stack0" }, el("span", {}, "Also for cilly's own downloads"),
-        el("span", { class: "muted small pretty" }, "The GitHub API, the Debian image and image builds take the standard route too.")),
-      sw(R.own, (on, b) => { R.own = on; setSw(b, on); })),
-      el("div", { class: "set-sub" }, el("span", { class: "title" }, "Tokens"),
-        el("span", { class: "muted pretty" }, "Where the Claude login and the GitHub token live while agents work.")),
-      el("label", { class: "row nowrap" }, el("span", { class: "grow" }, "Keep tokens on this PC", infoTip("VMs get stand-ins. cilly's proxy puts the real tokens in on the way to Anthropic and GitHub, "
-          + "so an agent can use them while it works but can't take them. Each start makes its own certificate authority, "
-          + "which the VM trusts for those sites only. Applies from an agent's next start.")),
-      sw(R.keep, (on, b) => { R.keep = on; setSw(b, on); render(); })),
-      R.keep ? el("label", { class: "row nowrap" }, el("span", { class: "grow" }, "Agents push only to their own branches", infoTip("git pushes go only to branches the agent created, and to new ones named "
-          + "the way GitHub access says. A new branch never replaces one that's there. "
-          + "Agents still read every branch. To be sure main can't change, also protect it on GitHub, since the API could change it if the token allows.")),
-      sw(R.pushOwn, (on, b) => { R.pushOwn = on; setSw(b, on); })) : "");
+        : R.editing !== null ? editor(R.editing || null) : ""),
+      setFind("Also for cilly's own downloads", OWN_ROUTE_ABOUT, el("label", { class: "row nowrap" }, el("div", { class: "grow stack0" }, el("span", {}, "Also for cilly's own downloads"),
+        el("span", { class: "muted small pretty" }, OWN_ROUTE_ABOUT)),
+      sw(R.own, (on, b) => { R.own = on; setSw(b, on); })))),
+      setFind("Look names up with", "DNS-over-HTTPS through the route, or this PC's DNS.",
+        setCard("Name lookups", "Which DNS answers for agents.",
+          el("div", { class: "set-grid one" }, field("Look names up with", el("div", { class: "stack tight" }, ...dohSel()), "", "With this PC's DNS, your provider sees the names agents look up. DNS-over-HTTPS sends them through the route instead. For SOCKS5 and HTTP routes, and a VPN without its own DNS. Tor looks names up itself.")))),
+      setFind("Tokens", `${TOKENS_ABOUT} Keep tokens on this PC. ${keepTip} Agents push only to their own branches. ${pushTip}`,
+        setCard("Tokens", TOKENS_ABOUT,
+          el("label", { class: "row nowrap" }, el("span", { class: "grow" }, "Keep tokens on this PC", infoTip(keepTip)),
+            sw(R.keep, (on, b) => { R.keep = on; setSw(b, on); render(); })),
+          R.keep ? el("label", { class: "row nowrap" }, el("span", { class: "grow" }, "Agents push only to their own branches", infoTip(pushTip)),
+            sw(R.pushOwn, (on, b) => { R.pushOwn = on; setSw(b, on); })) : "")));
   };
   const P_DOH = () => VIEWS.settings.p?.dohResolvers || {};
   render();
@@ -2017,7 +2320,7 @@ function parseMcpAdd(cmd) {
 
 // Settings → This PC: the host check from setup, and starting cilly when you log in (a systemd user service).
 function thisPcSection() {
-  const box = el("div", { class: "stack" });
+  const box = el("div", { class: "set-stack" });
   const render = () => {
     const sv = STATE.service || {};
     const toggle = sw(sv.enabled, async (on, b) => {
@@ -2029,12 +2332,12 @@ function thisPcSection() {
     toggle.disabled = !sv.available;
     toggle.setAttribute("aria-label", "Start when you log in");
     const miss = hostProblems();
-    box.replaceChildren(el("div", { class: miss.length ? "warn" : "muted" }, miss.length ? `Missing: ${miss.join(", ")}.` : "Everything required is in place."),
-      ...hostChecks(render),
-      el("div", { class: "row" }, el("button", { class: "btn small", onclick: async () => { await checkHostAgain(); render(); } }, "Check again")),
-      el("label", { class: "card row nowrap" }, el("div", { class: "grow stack none" }, el("span", { class: "title" }, "Start when you log in"),
-        el("span", { class: "muted small pretty" }, !sv.available ? "Needs systemd running your session."
-          : `A systemd user service, as you. Open it with ${cli()} open, as its link changes at every start.`)), toggle));
+    const startText = !sv.available ? "Needs systemd running your session." : `A systemd user service, as you. Open it with ${cli()} open, as its link changes at every start.`;
+    box.replaceChildren(setFind("What cilly needs", "QEMU, KVM, bubblewrap and a VM image. Check again.",
+      setCard("What cilly needs", miss.length ? `Missing: ${miss.join(", ")}.` : "Everything required is in place.",
+        ...hostChecks(render),
+        el("div", { class: "row" }, el("button", { class: "btn small", onclick: async () => { await checkHostAgain(); render(); } }, "Check again")))),
+      setFind("Start when you log in", startText, switchCard("Start when you log in", startText, toggle)));
   };
   render();
   box.render = render;  // Settings' update redraws it as the state changes
@@ -2052,14 +2355,14 @@ function imageUsers(i) {
   return !names.length ? "Not used" : names.length > 3 ? `Used by ${names.length} agents` : `Used by ${names.join(", ")}`;
 }
 function imagesSection() {
-  const box = el("div", { class: "stack" }), defaults = el("div", { class: "image-cards" }), table = el("div", { class: "card flush image-table" });
+  const box = el("div", { class: "set-stack" }), defaults = el("div", { class: "image-cards" }), table = el("div", { class: "card flush image-table" });
   const progress = el("div", { class: "stack tight" }), cmd = el("div"), aboutTip = el("span");
   const src = el("input", { class: "input mono grow", spellcheck: false, "aria-label": "Debian cloud image",
     placeholder: "Leave empty to download it", value: STATE.build_source_ok ? STATE.build_source : "" });  // not one deleted since
   let preset = "full", timer = null, build = null;
   const presets = STATE.presets || {}, recipes = STATE.recipes || {};
   const chosen = new Set(presets.full?.toolchains || []), open = new Set();
-  const name = el("input", { class: "input grow", placeholder: "Plugin RE", maxlength: 40, "aria-label": "Name", spellcheck: false });
+  const name = el("input", { class: "input grow", placeholder: "Such as Plugin RE", maxlength: 40, "aria-label": "Name", spellcheck: false });
   const picker = el("div", { class: "image-picks" }), total = el("div", { class: "card image-total" });
   const hostsNote = el("span", { class: "muted small pretty" });
   const nameRow = el("label", { class: "field image-name", hidden: true }, el("span", { class: "label" }, "Name"), name);
@@ -2264,12 +2567,15 @@ function imagesSection() {
       + "Rebuild monthly for updates.")), src),
     hostsNote,
     el("div", { class: "muted" }, "You can also build it in a terminal" + (cli() === "python3 -m cilly" ? ", from the cilly folder:" : ":")), cmd);
-  box.append(defaults,
-    el("div", { class: "set-sub" }, el("div", { class: "row" }, el("span", { class: "title grow" }, "All images"), cleanBtn)), table,
-    el("div", { class: "image-legend small muted" }, el("span", {}, el("span", { class: "image-mark coding" }), "Coding default"),
-      el("span", {}, el("span", { class: "image-mark research" }), "Research default"), el("span", {}, el("span", { class: "image-mark none" }), "Not a default")),
-    el("div", { class: "set-sub image-new" }, el("div", { class: "row" }, el("span", { class: "title title-row grow" }, "New image", aboutTip), segBox)),
-    nameRow, picker, total, options, progress);
+  box.append(setFind("Default images", "The images coding agents and research agents start from.",
+    setCard("Default images", "The images coding agents and research agents start from.", defaults)),
+    setFind("All images", "The images you built, who uses them, the coding and research defaults. Rebuild, delete or clean up old ones.",
+      setCard(["All images", el("span", { class: "grow" }), cleanBtn], "Who uses each one. Rebuild, delete or clean up old ones.", table,
+        el("div", { class: "image-legend small muted" }, el("span", {}, el("span", { class: "image-mark coding" }), "Coding default"),
+          el("span", {}, el("span", { class: "image-mark research" }), "Research default"), el("span", {}, el("span", { class: "image-mark none" }), "Not a default")))),
+    setFind("New image", "Build an image with the toolchains agents need, from the Debian cloud image, here or in a terminal.",
+      setCard(["New image", aboutTip, el("span", { class: "grow" }), segBox], "Pick the toolchains agents need, then build it here or in a terminal.",
+        nameRow, picker, total, options, progress)));
   return box;
 }
 let imagesKick = null;  // shows a running build's progress once VM images is on the page (a phone shows it later)
@@ -2283,7 +2589,7 @@ function imageAge(img) {
 // signs it out at once) and the ones waiting for you, with their code.
 let PAIRED_BOX = null;
 function pairedSection() {
-  PAIRED_BOX = el("div", { class: "card flush" }, el("div", { class: "list-row muted" }, "loading…"));
+  PAIRED_BOX = el("div", { class: "stack" }, el("div", { class: "muted" }, "loading…"));
   setTimeout(refreshPaired);  // once it's on the page
   return PAIRED_BOX;
 }
@@ -2292,7 +2598,6 @@ async function refreshPaired() {
   if (!box || !box.isConnected || !isOwner()) return;
   let r;
   try { r = await api("GET", "/api/devices"); } catch (e) { box.replaceChildren(loadFailed("the devices", e, refreshPaired)); return; }
-  const when = (t) => t ? fmtTime(new Date(t * 1000).toISOString()) : "not yet";
   const deny = async (p) => {
     try { await api("POST", `/api/devices/pending/${p.id}/deny`, {}); toast("Denied"); }
     catch (e) { toast(e.message, true); }
@@ -2304,19 +2609,21 @@ async function refreshPaired() {
     refreshPaired();
   };
   const host = (STATE.remote_hosts || [])[0];
+  const forgetKey = () => { try { localStorage.removeItem(DEVICE_KEY); } catch { /* fine */ } toast("Forgotten. Next time, this device needs the link."); refreshPaired(); };
   box.replaceChildren(
-    el("div", { class: "list-row" }, el("div", { class: "grow stack0" }, el("span", {}, "This browser ", el("span", { class: "tag" }, "This device")),
-      el("span", { class: "muted small" }, deviceToken() ? "Full access. It remembers the panel's access key." : "Full access, with the link the panel printed at startup.")),
-    deviceToken() ? el("button", { class: "btn small ghost", onclick: () => { try { localStorage.removeItem(DEVICE_KEY); } catch { /* fine */ } toast("Forgotten. Next time, this device needs the link."); refreshPaired(); } }, "Forget the key") : ""),
-    ...r.pending.map((p) => el("div", { class: "list-row pair-pending" },
+    deviceCard("This browser", "Full access", CONN.ok,
+      [["Signed in", deviceToken() ? "With the panel's access key, kept in this browser" : "With the link the panel printed at startup"],
+        ["Can use", "Everything, including Settings and secrets."]],
+      deviceToken() ? el("button", { class: "btn small err-out", onclick: forgetKey }, "Forget the key on this browser") : ""),
+    el("div", { class: "section-title" }, "Other devices"),
+    ...r.devices.map((d) => deviceCard(d.name, "Paired device", null, [["Paired", capital(agoSecs(d.created))], ["Last seen", capital(agoSecs(d.last_seen))]],
+      el("button", { class: "btn small err-out", onclick: () => revoke(d) }, "Revoke"))),
+    el("div", { class: "card flush" }, ...r.pending.map((p) => el("div", { class: "list-row pair-pending" },
       el("div", { class: "grow stack0" }, el("span", {}, p.name), el("span", { class: "warn small" }, "Waiting for approval. Review it to see its code.")),
       el("button", { class: "btn small", onclick: () => deny(p) }, "Deny"), el("button", { class: "btn small primary", onclick: async () => { await pollInbox(); review(`dev:${p.id}`); } }, "Review"))),
-    ...r.devices.map((d) => el("div", { class: "list-row" },
-      el("div", { class: "grow stack0" }, el("span", {}, d.name), el("span", { class: "muted small" }, `Paired ${when(d.created)}, last used ${when(d.last_seen)}`)),
-      el("button", { class: "btn small ghost", onclick: () => revoke(d) }, "Revoke"))),
     el("div", { class: "list-row stack0 pair-help" }, el("span", {}, "Pair a new device"),
       el("span", { class: "muted small pretty" }, host ? `Open https://${host} on it and choose Pair this device. A request with a short code shows up here and in your inbox.`
-        : "Set up the HTTPS proxy from the README, then open the panel on it and choose Pair this device. A request with a short code shows up here and in your inbox.")));
+        : "Set up the HTTPS proxy from the README, then open the panel on it and choose Pair this device. A request with a short code shows up here and in your inbox."))));
 }
 const pairCode = (code) => `${String(code).slice(0, 3)} ${String(code).slice(3)}`;
 // Notifications (kept in this browser, not in the config).  Also on a paired phone's More page.

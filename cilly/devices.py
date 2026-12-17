@@ -96,7 +96,7 @@ class DeviceStore:
                             self._save()
                         except OSError:
                             pass
-                    return {"id": d["id"], "name": d["name"]}
+                    return {k: d[k] for k in ("id", "name", "created", "last_seen")}
         return None
 
     def list(self) -> dict:

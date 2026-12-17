@@ -1,15 +1,33 @@
 // cilly UI: a small Markdown renderer for agent text (Claude's replies, research findings).
 // It builds DOM nodes and only ever inserts text, so nothing in the input can become HTML.
 // Links open on a click for https://github.com/. Other http and https links first ask, showing
-// where they go, as an agent could hide data in an address. Images are never loaded (the alt text is shown).
+// where they go, as an agent could hide data in an address. Images are never loaded (the alt text is shown),
+// except an agent's own ~/outbox images in its chat, which go through the same checked route and canvas as
+// the chat thumbnails. ctx ({ agentId }) says whose chat it is, so links to its files open in the viewer.
 "use strict";
 
-function renderMarkdown(src) {
+function renderMarkdown(src, ctx) {
   const root = el("div", { class: "md" });
-  const lines = String(src ?? "").replace(/\r\n?/g, "\n").split("\n");
+  // Fences the way models write them, not only CommonMark's: "yaml```" (the language first),
+  // "```yaml key: v```" on one line, "```yaml title=x" (an info string), and "Here: ```yaml" at
+  // the end of a sentence, which becomes its own line.
+  const lines = String(src ?? "").replace(/\r\n?/g, "\n")
+    .replace(/^(\s{0,3})([\w+#.-]{1,20})(```+|~~~+)\s*$/gm, "$1$3$2")
+    .replace(/^(?!\s{0,3}(?:```|~~~))(.*?\S)[ \t]*(```+|~~~+)([\w+#.-]{0,20})[ \t]*$/gm, "$1\n$2$3").split("\n");
   let i = 0;
   const isBlank = (l) => !l.trim();
-  const fence = (l) => l.match(/^\s{0,3}(```+|~~~+)\s*([\w+#.-]*)\s*$/);
+  const fence = (l) => {
+    const m = l.match(/^\s{0,3}(```+|~~~+)(.*)$/);
+    if (!m) return null;
+    const rest = m[2].trim();
+    if (rest.includes(m[1][0])) {  // open and close on one line: ```yaml key: v```
+      const end = rest.lastIndexOf(m[1]);
+      if (end <= 0) return null;
+      const inner = rest.slice(0, end), word = inner.match(/^([\w+#.-]+)\s+(.*)$/s);
+      return Object.assign([l, m[1], word ? word[1] : ""], { body: word ? word[2] : inner });
+    }
+    return [l, m[1], (rest.match(/^[\w+#.-]+/) || [""])[0]];  // the first word is the language, the rest an info string
+  };
   const listItem = (l) => l.match(/^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/);
   const tableSep = (l) => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(l);
   const cells = (l) => l.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
@@ -20,20 +38,26 @@ function renderMarkdown(src) {
     if ((m = fence(l))) {  // fenced code block
       const close = m[1], lang = m[2], body = [];
       i++;
+      if (m.body !== undefined) { root.append(codeBlock(m.body, lang)); continue; }
       while (i < lines.length && !lines[i].trim().startsWith(close)) body.push(lines[i++]);
       i++;
       root.append(codeBlock(body.join("\n"), lang));
       continue;
     }
     if ((m = l.match(/^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/))) {
-      root.append(el("div", { class: "md-h md-h" + Math.min(m[1].length, 4) }, ...inline(m[2])));
+      root.append(el("div", { class: "md-h md-h" + Math.min(m[1].length, 4) }, ...inline(m[2], ctx)));
       i++; continue;
     }
     if (/^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(l)) { root.append(el("hr", { class: "md-hr" })); i++; continue; }
     if (/^\s{0,3}>/.test(l)) {
       const body = [];
       while (i < lines.length && /^\s{0,3}>/.test(lines[i])) body.push(lines[i++].replace(/^\s{0,3}>\s?/, ""));
-      root.append(el("blockquote", { class: "md-quote" }, renderMarkdown(body.join("\n"))));
+      const kind = body[0].match(/^\s*\[!(note|tip|warning|important)\]\s*(.*)$/i);
+      if (kind) {
+        const k = kind[1].toLowerCase();
+        root.append(el("blockquote", { class: "md-callout md-callout-" + k }, el("div", { class: "md-callout-label" }, k[0].toUpperCase() + k.slice(1)),
+          renderMarkdown([kind[2], ...body.slice(1)].join("\n"), ctx)));
+      } else root.append(el("blockquote", { class: "md-quote" }, renderMarkdown(body.join("\n"), ctx)));
       continue;
     }
     if (l.includes("|") && i + 1 < lines.length && tableSep(lines[i + 1])) {
@@ -41,8 +65,8 @@ function renderMarkdown(src) {
       i += 2;
       while (i < lines.length && lines[i].includes("|") && !isBlank(lines[i])) rows.push(cells(lines[i++]));
       root.append(el("div", { class: "md-table-wrap" }, el("table", { class: "md-table" },
-        el("thead", {}, el("tr", {}, head.map((c) => el("th", {}, el("div", { class: "md-cell" }, ...inline(c)))))),
-        el("tbody", {}, rows.slice(0, 500).map((r) => el("tr", {}, head.map((_, k) => el("td", {}, el("div", { class: "md-cell" }, ...inline(r[k] || ""))))))))));
+        el("thead", {}, el("tr", {}, head.map((c) => el("th", {}, el("div", { class: "md-cell" }, ...inline(c, ctx)))))),
+        el("tbody", {}, rows.slice(0, 500).map((r) => el("tr", {}, head.map((_, k) => el("td", {}, el("div", { class: "md-cell" }, ...cell(r[k] || "", ctx))))))))));
       continue;
     }
     if (listItem(l)) {
@@ -52,7 +76,8 @@ function renderMarkdown(src) {
     const para = [];  // paragraph: until a blank line or another block starts
     while (i < lines.length && !isBlank(lines[i]) && !fence(lines[i]) && !listItem(lines[i]) &&
            !/^\s{0,3}(#{1,6}\s|>)/.test(lines[i])) para.push(lines[i++]);
-    root.append(el("p", { class: "md-p" }, ...inline(para.join("\n"))));
+    const text = para.join("\n");
+    root.append(el("p", { class: /^[*_]{0,2}sources?:/i.test(text) ? "md-p md-source" : "md-p" }, ...inline(text, ctx)));
   }
   return root;
 
@@ -68,15 +93,24 @@ function renderMarkdown(src) {
       i++;
       while (i < lines.length && !isBlank(lines[i]) && !listItem(lines[i]) && /^\s+\S/.test(lines[i])) item.push(lines[i++].trim());
       const task = item[0].match(/^\[([ xX])\]\s+(.*)$/);
-      box.append(el("li", {}, task ? (task[1] === " " ? "☐ " : "☑ ") : "", ...inline(task ? task[2] : item.join(" "))));
+      if (task) item[0] = task[2];
+      box.append(el("li", { class: task ? "md-task" : null },
+        task ? el("input", { type: "checkbox", class: "md-check", disabled: true, checked: task[1] !== " " }) : "", ...inline(item.join(" "), ctx)));
     }
     return box;
   }
 }
 
+// A table cell that is only a verdict ("Yes", "failed.") shows as a coloured pill.
+const VERDICT = { yes: "ok", ok: "ok", passed: "ok", done: "ok", no: "err", failed: "err", missing: "err", pending: "warn" };
+function cell(text, ctx) {
+  const kind = VERDICT[text.toLowerCase().replace(/\.$/, "")];
+  return kind ? [el("span", { class: "md-pill " + kind }, text)] : inline(text, ctx);
+}
+
 function codeBlock(code, lang) {
   return el("div", { class: "md-code" },
-    el("div", { class: "md-code-head" }, el("span", { class: "grow" }, lang || "code"),
+    el("div", { class: "md-code-head" }, el("span", { class: "md-code-lang" }, lang || "code"),
       el("button", { class: "link", onclick: async (e) => {
         try { await navigator.clipboard.writeText(code); e.target.textContent = "Copied"; setTimeout(() => { e.target.textContent = "Copy"; }, 1500); }
         catch { toast("Couldn't copy. Select the text instead.", true); }
@@ -87,24 +121,49 @@ function codeBlock(code, lang) {
 // Inline spans: `code`, **bold**, *italic*, ~~strike~~, [text](url), ![alt](url), bare URLs.
 // Each span stays on one line and is length-bounded, so hostile input can't make the regex slow.
 const INLINE = /(`+)([^\n]{0,500}?[^`\n])\1(?!`)|\*\*([^\n]{1,500}?)\*\*|__([^\n]{1,500}?)__|~~([^\n]{1,500}?)~~|(?<![\w*])\*(?!\s)([^\n]{1,500}?)(?<!\s)\*(?!\w)|(?<![\w_])_(?!\s)([^\n]{1,500}?)(?<!\s)_(?!\w)|(!?)\[([^\]\n]{0,500})\]\(\s*<?([^)\s>]{1,2000})>?(?:\s+"[^"\n]{0,200}")?\s*\)|(https?:\/\/[^\s<>()]{1,2000}[^\s<>().,;:!?'"])/g;
-function inline(text) {
+function inline(text, ctx) {
   const out = [];
   let last = 0, m;
   const s = String(text ?? ""), re = new RegExp(INLINE.source, "g");  // own copy: inline() recurses
   while ((m = re.exec(s))) {
     if (m.index > last) out.push(s.slice(last, m.index));
     if (m[1]) out.push(el("code", { class: "md-ic" }, m[2]));
-    else if (m[3] || m[4]) out.push(el("strong", {}, ...inline(m[3] || m[4])));
-    else if (m[5]) out.push(el("del", {}, ...inline(m[5])));
-    else if (m[6] || m[7]) out.push(el("em", {}, ...inline(m[6] || m[7])));
-    else if (m[9] !== undefined) out.push(m[8] ? el("span", { class: "md-img" }, `[image: ${m[9] || "no description"}]`) : mdLink(m[10], m[9]));
+    else if (m[3] || m[4]) out.push(el("strong", {}, ...inline(m[3] || m[4], ctx)));
+    else if (m[5]) out.push(el("del", {}, ...inline(m[5], ctx)));
+    else if (m[6] || m[7]) out.push(el("em", {}, ...inline(m[6] || m[7], ctx)));
+    else if (m[9] !== undefined) out.push(m[8] ? mdImage(m[10], m[9], ctx) : mdLink(m[10], m[9], ctx));
     else if (m[11]) out.push(mdLink(m[11], ""));
     last = re.lastIndex;
   }
   if (last < s.length) out.push(s.slice(last));
   return out;
 }
-function mdLink(url, text) {
+// A file in the agent's VM, as the viewer's sources name it: ~/outbox/a.md, /attachments/<id>/b.png,
+// ~/scratch/c.txt, or a path in its repository (src/main.py). Null for anything else, and for ".." or .git.
+function vmFile(url, ctx) {
+  const a = ctx?.agentId && agentById(ctx.agentId);
+  if (!a || /[?#\\]|^[\w+.-]*:/.test(url)) return null;
+  const home = url.replace(/^(~|\/home\/agent)\//, "");
+  let m = home.match(/^(outbox|scratch)\/(.+)$/), f = null;
+  if (m) f = { what: m[1], path: m[2] };
+  else if ((m = url.match(/^\/attachments\/(.+)$/))) f = { what: "attachments", path: m[1] };
+  else if (a.repo && !/^[~/]/.test(url) && (url.includes("/") || /\.\w{1,8}$/.test(url))) f = { what: "repo", path: url.replace(/^\.\//, "") };
+  if (!f || f.path.endsWith("/") || f.path.split("/").some((p) => p === ".." || p === ".git")) return null;
+  if (f.what === "scratch" && (a.repo || a.profile === "research")) return null;  // the Files tab's sources
+  return { a, ...f };
+}
+function mdImage(url, alt, ctx) {
+  const f = vmFile(url, ctx);
+  if (f?.what === "outbox" && /\.(png|jpe?g|gif|webp)$/i.test(f.path)) return chatThumb(f.a, "outbox", f.path);
+  return el("span", { class: "md-img" }, `[image: ${alt || "no description"}]`);
+}
+function mdLink(url, text, ctx) {
+  const f = vmFile(url, ctx);
+  if (f) {
+    const ext = (f.path.match(/\.([A-Za-z0-9]{1,5})$/) || [, "file"])[1];
+    return el("button", { class: "link md-file", type: "button", title: `Open ${url}`, onclick: () => openFile(agentById(f.a.id) || f.a, f.what, f.path) },
+      el("span", { class: "md-file-ext" }, ext), text ? inline(text) : url);
+  }
   if (url.startsWith("https://github.com/")) return ghLink(url, text || url);
   let u = null;
   try { u = new URL(url); } catch { /* not an address */ }
@@ -141,7 +200,7 @@ for (const l of "js javascript mjs cjs ts typescript jsx tsx java kotlin kt kts 
   HL_LANG[l] = { kw: "c", line: "//", block: true, bt: !CHARS.has(l), chars: CHARS.has(l) };
 for (const l of "py python".split(" ")) HL_LANG[l] = { kw: "py", line: "#", triple: true };
 for (const l of "rb ruby".split(" ")) HL_LANG[l] = { kw: "rb", line: "#" };
-for (const l of "sh bash shell zsh console fish dockerfile makefile make".split(" ")) HL_LANG[l] = { kw: "sh", line: "#" };
+for (const l of "sh bash shell zsh console fish dockerfile makefile make".split(" ")) HL_LANG[l] = { kw: "sh", line: "#", sh: true };
 for (const l of "yaml yml toml ini conf".split(" ")) HL_LANG[l] = { kw: "yaml", line: "#" };
 HL_LANG.sql = { kw: "sql", line: "--", block: true, ci: true };
 for (const l of "css scss less".split(" ")) HL_LANG[l] = { block: true };
@@ -159,10 +218,12 @@ function hlSpec(lang) {
   if (spec.line) cmt.push(spec.line.replace(/\//g, "\\/") + R`[^\n]*`);
   str.push(spec.chars ? R`'(?:\\.|[^'\\\n])'` : R`'(?:[^'\\\n]|\\.)*'?`);
   if (spec.bt) str.push(R`\x60(?:[^\x60\\]|\\[\s\S])*\x60?`);
-  const re = new RegExp(`(${cmt.join("|") || "(?!)"})|(${str.join("|")})|` +
-    R`(\b0[xX][0-9a-fA-F_]+\b|\b\d[\d_]*(?:\.\d+)?(?:[eE][+-]?\d+)?[a-zA-Z]{0,2}\b)|([A-Za-z_$@][\w$]*)`, "g");
+  // In a shell, -LsSf and Qwen4-35B are arguments: words run through hyphens, and a number stands alone.
+  const num = spec.sh ? R`(?<![\w.-])\d+(?:\.\d+)?(?![\w.-])` : R`\b0[xX][0-9a-fA-F_]+\b|\b\d[\d_]*(?:\.\d+)?(?:[eE][+-]?\d+)?[a-zA-Z]{0,2}\b`;
+  const word = spec.sh ? R`[A-Za-z_$@][\w$-]*` : R`[A-Za-z_$@][\w$]*`;
+  const re = new RegExp(`(${cmt.join("|") || "(?!)"})|(${str.join("|")})|(${num})|(${word})`, "g");
   const words = new Set((HL_KW[spec.kw] || "").split(" ").filter(Boolean));
-  return (HL_CACHE[key] = { re, words, ci: !!spec.ci });
+  return (HL_CACHE[key] = { re, words, ci: !!spec.ci, types: !spec.sh });
 }
 function highlight(code, lang) {  // -> array of strings and spans
   const spec = hlSpec(lang), s = String(code);
@@ -178,8 +239,8 @@ function highlight(code, lang) {  // -> array of strings and spans
     else if (m[4] !== undefined) {
       const w = m[4];
       if (spec.words.has(spec.ci ? w.toLowerCase() : w)) cls = "hl-k";
-      else if (w[0] === "@") cls = "hl-t";
-      else if (/^[A-Z][a-z0-9]\w*$/.test(w)) cls = "hl-t";
+      else if (spec.types && w[0] === "@") cls = "hl-t";
+      else if (spec.types && /^[A-Z][a-z0-9]\w*$/.test(w)) cls = "hl-t";
       else if (s[re.lastIndex] === "(") cls = "hl-f";
     }
     out.push(cls ? el("span", { class: cls }, m[0]) : m[0]);

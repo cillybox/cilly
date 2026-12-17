@@ -46,12 +46,14 @@ VIEWS.agent = {
     AV.body = el("div", { class: "page" });
     AV.body.addEventListener("scroll", () => updateJump(), { passive: true });
     AV.composer = el("div", { class: "composer-wrap" });
-    main.append(el("div", { class: "agent-top" }, AV.head, AV.sub), AV.tabs, AV.banner, AV.body, AV.composer);
+    AV.main = main;
+    AV.subs = el("aside", { class: "subs-pane", "aria-label": "Subagents", hidden: true });
+    main.append(el("div", { class: "agent-top" }, AV.head, AV.sub), AV.tabs, AV.banner, AV.body, AV.composer, AV.subs);
     mountTab(a);
     pollAgent(true);
     AV.timer = setInterval(() => pollAgent(false), 1500);
   },
-  unmount() { if (AV) clearInterval(AV.timer); AV = null; },
+  unmount() { if (AV) { clearInterval(AV.timer); AV.main.classList.remove("subs-open"); } AV = null; },
   update() {
     const a = agentById(UI.agentId);
     if (!a) { go("new"); return; }
@@ -60,6 +62,7 @@ VIEWS.agent = {
     renderTabs(a);
     renderBanner(a);
     updateTab(a);
+    renderSubs(a);
   },
 };
 
@@ -89,6 +92,7 @@ function updateTab(a) {
   else if (UI.tab === "files") renderFiles(a);
   else if (UI.tab === "sandbox") renderSandbox(a);
   else if (UI.tab === "research") isResearch(a) ? renderFindings(a) : renderResearch(a);
+  else if (UI.tab === "backlog") renderBacklog(a);
 }
 
 // ---- polling: chat events, boot console, logs, deliveries/denials ----
@@ -98,12 +102,12 @@ async function pollAgent(force) {
   if (!a) return;
   AV.tick++;
   try {
-    if (UI.tab === "chat") {
+    if (UI.tab === "chat" || UI.tab === "tasks") {  // the Tasks tab shows each task's diff stats and time from it
       const ch = CHAT[id] || (CHAT[id] = { events: [], last: 0 });
       const r = await api("GET", `/api/agents/${id}/chat?after=${ch.last}`);
       const fresh = r.events.filter((e) => e.seq > ch.last);  // two polls can overlap: never add an event twice
       if (fresh.length) { ch.events.push(...fresh); ch.last = Math.max(ch.last, r.last); if (ch.events.length > 8000) ch.events.splice(0, ch.events.length - 8000); }
-      if (a.state === "booting") {
+      if (a.state === "booting" && UI.tab === "chat") {
         const c = await api("GET", `/api/agents/${id}/log?which=console&offset=-4000`);
         BOOTCON[id] = bootLines(c.text);
       }
@@ -112,6 +116,7 @@ async function pollAgent(force) {
     if (force || AV.tick % 3 === 0) {
       const [d, n] = await Promise.all([api("GET", `/api/agents/${id}/deliveries`), api("GET", `/api/agents/${id}/denials`)]);
       EXTRA[id] = { deliveries: d.deliveries, denials: n.denials };
+      noteHolds(n.denials.map((x) => ({ ...x, agent: id })));
     }
   } catch (e) { /* the agent may be gone; loadState handles that */ }
   if (AV && AV.id === id) VIEWS.agent.update();
@@ -130,13 +135,14 @@ function contextBar(c, cls) {
   fill.style.width = `${c.pct}%`;
   return el("span", { class: `ctx-bar ${cls || ""} ${c.level}` }, fill);
 }
-function contextPill(a, now) {
+// The header's second line: a thin bar and the percent, and a click shows what's left
+function contextMeter(a, now) {
   const c = contextOf(a);
   if (!c) return "";
-  const pill = el("button", { class: `ctx-pill ${c.level}`, title: c.text, "aria-label": `Context ${c.pct}% used, ${c.text}` },
-    el("span", { class: "word" }, "Context"), el("span", { class: "pct" }, `${c.pct}%`), contextBar(c));
-  pill.addEventListener("click", () => openPop(pill, contextPop(now()), { width: 300 }));
-  return pill;
+  const m = el("button", { class: `meta-btn ctx-meter ${c.level}`, type: "button", title: `Context: ${c.text}`, "aria-label": `Context ${c.pct}% used, ${c.text}` },
+    contextBar(c, "thin"), el("span", { class: "pct" }, `${c.pct}%`));
+  m.addEventListener("click", () => openPop(m, contextPop(now()), { width: 300 }));
+  return m;
 }
 function contextPop(a) {
   const c = contextOf(a) || { pct: 0, used: 0, window: 0, level: "", text: "" };
@@ -161,89 +167,132 @@ function contextPop(a) {
 
 // ---- header ----
 // What an agent waits on, from the inbox: its first item, and a few words for the header
-const WAIT_WORDS = { questions: (n) => (n > 1 ? `${n} questions` : "a question"),
+const WAIT_WORDS = { questions: (n) => (n > 1 ? `${n} questions` : "a question"), review: () => "a review",
   research: (n) => (n > 1 ? `${n} requests` : "a research request"), network: (n) => (n > 1 ? `${n} blocked sites` : "a blocked site"),
-  findings: () => "findings to review", note: (n) => (n > 1 ? `${n} project notes` : "a project note") };
+  findings: () => "findings to review", note: (n) => (n > 1 ? `${n} project notes` : "a project note"),
+  backlog: (n) => (n > 1 ? `${n} backlog items` : "a backlog item"), schedule: (n) => (n > 1 ? `${n} follow-ups` : "a follow-up"),
+  handoff: (n) => (n > 1 ? `${n} handoffs` : "a handoff") };
+const waitItems = (a) => INBOX.items.filter((it) => it.agent === a.id && !it.done);
 function waitingOn(a) {
-  const items = INBOX.items.filter((it) => it.agent === a.id), n = items.length;
+  const items = waitItems(a), n = items.length;
   if (!n) return [null, ""];
   const say = WAIT_WORDS[items[0].kind] || (() => "an item"), same = items.every((it) => it.kind === items[0].kind);
   return [items[0], same ? say(n) : `${say(1)} and ${n - 1} more`];
 }
-// The state pill leads to what it's about: the item waiting on you, the logs of a failure, or else the tasks
-function pillAction(a) {
-  const k = statusKey(a), [first] = waitingOn(a);
-  if (k === "waiting") return ["Open it", () => (!first ? openInbox() : first.kind === "questions" ? answerAsk(first) : review(first.key))];
-  if (k === "failed") return ["Open the logs", () => switchTab("logs")];
+const openItem = (it) => (it.kind === "questions" ? answerAsk(it) : it.kind === "review" ? openReview(it) : review(it.key));
+// Where the status leads besides what waits: the logs of a failure, or else the tasks
+function statusAction(a) {
+  if (statusKey(a) === "waiting" && !waitItems(a).length) return ["Open the inbox", openInbox];  // the inbox hasn't caught up yet
+  if (statusKey(a) === "failed") return ["Open the logs", () => switchTab("logs")];
   return ["Open Tasks", () => switchTab("tasks")];
 }
-function statePill(a, now) {
-  const k = statusKey(a), words = waitingOn(a)[1], full = k === "waiting" && words ? `Waiting for you: ${words}` : statusText(a);
-  const [title] = pillAction(a);
-  return el("button", { class: `pill state-pill st-${k}`, type: "button", title: `${full}. ${title}`, onclick: () => pillAction(now())[1]() },
-    stateIcon(k), el("span", { class: "full-words" }, full), el("span", { class: "short-words" }, statusShort(a)));
+const ST_DOT = { waiting: "warn", running: "ok", idle: "off", stopped: "off", failed: "err", starting: "run", stopping: "run" };
+const statusDot = (a) => el("span", { class: "st-dot " + ST_DOT[statusKey(a)], "aria-hidden": "true" });
+const ico = (name) => el("span", { class: "ico", "data-ico": name, "aria-hidden": "true" });
+const sentence = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+function statusPop(a) {
+  const item = (label, sub, fn) => el("button", { class: "menu-item", onclick: () => { closePop(); fn(); } },
+    el("span", { class: "grow stack0" }, label, sub ? el("span", { class: "sub ellipsis" }, sub) : ""));
+  const items = waitItems(a), [label, act] = statusAction(a);
+  return el("div", { class: "menu status-pop" },
+    el("div", { class: "pop-head" }, statusDot(a), el("span", { class: "grow" }, statusText(a))),
+    paged("wait:" + a.id, items, (it) => item(sentence((WAIT_WORDS[it.kind] || (() => "an item"))(1)), itemTitle(it), () => openItem(it)), { step: 8 }),
+    items.length ? el("div", { class: "sep" }) : "",
+    item(label, "", act));
 }
-function prLink(url, n) {  // "Open PR #7", or "PR #7" in a narrow header
-  const link = ghLink(url, `PR #${n}`);
-  if (link.nodeType === 1) { link.prepend(el("span", { class: "full-words" }, "Open ")); link.title = `Open PR #${n}`; }
-  return link;
+function statusButton(a, now) {
+  const k = statusKey(a), n = waitItems(a).length, words = waitingOn(a)[1];
+  const b = el("button", { class: "st-btn", type: "button", "aria-haspopup": "menu", title: k === "waiting" && words ? `Waiting for you: ${words}` : statusText(a) },
+    statusDot(a), el("span", { class: "full-words" }, statusText(a)), el("span", { class: "short-words" }, statusShort(a)),
+    k === "waiting" && n ? el("span", { class: "count-badge warn" }, String(n)) : "");
+  b.addEventListener("click", () => openPop(b, statusPop(now()), { width: 320 }));
+  return b;
+}
+// Repository and branch (a phone has room for the branch only); a click copies the branch
+function branchChip(a, phone) {
+  const where = isResearch(a) ? "open web, no repository" : a.repo ? `${a.repo}${a.branch ? " · " + a.branch : ""}` : "no repository (scratch folder)";
+  const branch = !isResearch(a) && a.repo && a.branch;
+  if (!branch) return el("span", { class: "br-chip static", title: where }, el("span", { class: "ellipsis" }, where));
+  return el("button", { class: "br-chip", type: "button", title: `${where}. Click to copy the branch.`, onclick: () => copyBranch(branch) },
+    ico("branch"), el("span", { class: "ellipsis" }, phone ? branch : where));
+}
+function sandboxChip(a, now) {
+  const ok = selftestState(a), blocked = blockedOf(a).length;
+  const what = ok === false ? "Network check failed" : isResearch(a) ? "Open web" : "Isolated";
+  const title = blocked ? `${what}, ${plural(blocked, "blocked host")}` : what;
+  const chip = el("button", { class: "sb-chip" + (ok === false ? " bad" : ""), type: "button", "aria-haspopup": "dialog", title, "aria-label": `Sandbox: ${title}` },
+    ico("sandbox"), ok === false ? el("span", {}, "Check failed") : "", blocked ? el("span", { class: "n" }, String(blocked)) : "");
+  chip.addEventListener("click", () => openPop(chip, sandboxPop(now()), { width: 320 }));
+  return chip;
+}
+// The one main action: the pull request, or else Start for a stopped agent
+function primaryAction(a, now, prn) {
+  if (prn && a.pr.startsWith("https://github.com/")) {
+    return el("a", { class: "btn small primary pr-btn", href: a.pr, target: "_blank", rel: "noopener noreferrer", title: `Open PR #${prn[1]} on GitHub` }, ico("pr"), "Open PR");
+  }
+  if (!isStopped(a)) return "";
+  const start = el("button", { class: "btn small primary" }, "Start");
+  start.addEventListener("click", () => openPop(start, startPop(now(), start), { width: 420 }));
+  return start;
+}
+// Per task, from its chat: lines added and removed (its diff cards) and how long Claude worked (its done event)
+function chatNumbers(a) {
+  const by = {};
+  for (const e of (CHAT[a.id] || { events: [] }).events) {
+    if (e.k !== "diff" && e.k !== "done") continue;
+    const x = by[e.task] || (by[e.task] = { add: 0, del: 0, diffs: 0 });
+    if (e.k === "done") x.ms = e.ms;
+    else { x.add += e.add || 0; x.del += e.del || 0; x.diffs++; }
+  }
+  return by;
+}
+// Lines added and removed by the running or last task
+function diffStats(a) {
+  const tasks = a.tasks || [], t = tasks.find((x) => x.state === "running") || tasks[tasks.length - 1], x = t && chatNumbers(a)[t.id];
+  return x?.diffs ? { add: x.add, del: x.del, now: t.state === "running" } : null;
+}
+function diffLine(d) {
+  return el("span", { class: "dstat", title: `${plural(d.add, "line")} added, ${d.del} removed, in ${d.now ? "this" : "the last"} task` },
+    el("span", { class: "add" }, `+${d.add}`), el("span", { class: "del" }, `-${d.del}`));
+}
+const CI = { passed: ["ok", "checks passed"], failed: ["err", "checks failed"], pending: ["warn", "checks running"], none: ["off", "no checks"] };
+function prChip(a, n, phone) {
+  if (!a.pr.startsWith("https://github.com/")) return "";
+  const [cls, words] = CI[a.pr_ci] || ["off", ""];
+  return el("a", { class: "pr-chip", href: a.pr, target: "_blank", rel: "noopener noreferrer", title: `PR #${n}${words ? `, ${words}` : ""}. Open it on GitHub.` },
+    el("span", { class: "st-dot " + cls, "aria-hidden": "true" }), `PR #${n}`, words && !phone ? el("span", { class: "dim" }, `· ${words}`) : "");
 }
 function renderHead(a) {
-  const ok = selftestState(a);
-  const blocked = blockedOf(a).length;
-  if (editingIn(AV.head) || !changed("head", [a.id, a.name, a.state, statusText(a), statusShort(a), waitingOn(a)[1], ownLine(a), a.repo, a.branch, a.pr, a.profile,
-    ok, blocked, a.running, isPhone(), a.context?.used, a.context?.window])) return;
-  const where = isResearch(a) ? "open web, no repository" : a.repo ? `${a.repo}${a.branch ? " · " + a.branch : ""}` : "no repository, scratch folder";
+  const ok = selftestState(a), blocked = blockedOf(a).length, diff = diffStats(a), subs = subsCount(a);
+  if (editingIn(AV.head) || !changed("head", [a.id, a.name, a.role, a.role_note, a.project, a.state, statusText(a), statusShort(a), waitItems(a).map((it) => it.key), a.repo, a.branch, a.pr, a.pr_ci,
+    a.profile, ok, blocked, a.running, isPhone(), a.context?.used, a.context?.window, diff, subs])) return;
   const prn = (a.pr || "").match(/\/pull\/(\d+)$/);
-  const badge = el("button", { class: "sandbox-badge" + (ok === false ? " bad" : ""), "aria-haspopup": "dialog", title: "Sandbox" },
-    el("span", { class: "dot " + (ok === false ? "s-failed" : ok ? "s-ready" : "s-stopped") }),
-    ok === false ? (isPhone() ? "Check failed" : "Network check failed") : isResearch(a) ? "Open web" : "Isolated",
-    blocked ? el("span", { class: "count-badge err", title: plural(blocked, "blocked request") }, String(blocked)) : "",
-    isPhone() ? "" : el("span", { class: "dim" }, foldMark(true)));
   const now = () => agentById(a.id) || a;  // the header isn't redrawn for every change: use what's current
-  const branch = !isResearch(a) && a.repo && a.branch;
-  badge.addEventListener("click", () => openPop(badge, sandboxPop(now()), { width: 320 }));
-  const stopped = isStopped(a);
-  const ss = el("button", { class: "btn small head-ss " + (stopped ? "start" : "stop") }, stopped ? "Start VM" : "Stop VM");
-  ss.disabled = a.state === "stopping";
-  ss.addEventListener("click", () => stopped ? openPop(ss, startPop(now(), ss), { width: 420 }) : stopAgent(now()));
   const more = el("button", { class: "icon-btn", title: "More", "aria-label": "More actions" }, "···");
   more.addEventListener("click", () => openPop(more, agentMenu(now()), { width: 270 }));
-  if (isPhone()) {  // one row: back, name with state and repo, badge, ···  (Start/Stop lives in ···)
+  const meta = [contextMeter(a, now), diff ? diffLine(diff) : "", subs ? subsMeta(a, subs) : "", prn ? prChip(a, prn[1], isPhone()) : ""].filter(Boolean);
+  if (isPhone()) {  // back, name, status, sandbox, ···; the line below starts with the branch
     AV.name = el("span", { class: "name ellipsis", title: a.id }, a.name);
-    AV.head.replaceChildren(
-      el("button", { class: "icon-btn m-back", "aria-label": "Back to agents", onclick: () => go("agents") }, "←"),
-      el("div", { class: "m-title grow" }, AV.name,
-        el("span", { class: "m-sub" }, phoneState(a, now),
-          el("span", { class: "muted" }, a.repo ? `· ${a.repo}` : isResearch(a) ? "· open web" : ""))),
-      badge, more);
-    AV.sub.replaceChildren(...phoneMeta(a, now, prn, branch));
+    AV.head.replaceChildren(el("button", { class: "icon-btn m-back", "aria-label": "Back to agents", onclick: () => go("agents") }, "←"),
+      AV.name, statusButton(a, now), el("span", { class: "grow" }), sandboxChip(a, now), more);
+    AV.sub.replaceChildren(...roleButton(a, now), branchChip(a, true), ...meta);
     return;
   }
   AV.name = el("button", { class: "name", type: "button", title: `Click to rename. ID ${a.id}`, onclick: () => renameInHeader(now()) }, a.name);
-  AV.head.replaceChildren(
-    AV.name,
-    statePill(a, now),
-    a.status?.stops_at ? el("button", { class: "btn small ghost", title: "Start the idle clock again", onclick: () => keepRunning(now()) }, "Restart the clock") : "",
-    prn ? prLink(a.pr, prn[1]) : "",
-    el("span", { class: "grow" }), contextPill(a, now), badge, ss, more);
-  // repository and branch only: the agent's own line is under its name in the sidebar
-  AV.sub.replaceChildren(branch ? el("button", { class: "where copy ellipsis", type: "button", title: "Click to copy the branch", onclick: () => copyBranch(branch) }, where)
-    : el("span", { class: "where ellipsis", title: where }, where));
+  AV.head.replaceChildren(AV.name, ...roleButton(a, now), branchChip(a), statusButton(a, now), el("span", { class: "grow" }), primaryAction(a, now, prn), sandboxChip(a, now), more);
+  AV.sub.replaceChildren(...meta.flatMap((n, i) => (i ? [el("span", { class: "meta-sep", "aria-hidden": "true" }), n] : [n])));
 }
-// A phone's state words lead to the same place as the desktop pill
-function phoneState(a, now) {
-  const [title] = pillAction(a);
-  return el("button", { class: "m-state", type: "button", "aria-label": `${statusText(a)}. ${title}`, onclick: () => pillAction(now())[1]() },
-    stateIcon(statusKey(a)), stateWords(a, true));
+const subsMeta = (a, text) => el("button", { class: "meta-btn subs-meta", type: "button", title: "Show the subagents", onclick: () => toggleSubs(a.id, true) }, el("span", { class: "ellipsis" }, text));
+// The role as a muted chip next to the name, when it has one. A click changes it.
+function roleButton(a, now) {
+  if (!a.role) return [];
+  const b = el("button", { class: "role-chip", type: "button", title: `${a.role_note ? a.role_note.replace(/\.?$/, ". ") : ""}Click to change the role.`, onclick: () => openPop(b, rolePop(now()), { width: 320 }) }, a.role);
+  return [b];
 }
-// The line under a phone's header: what the desktop shows as the branch, the PR link and a context warning
-function phoneMeta(a, now, prn, branch) {
-  const c = contextOf(a);
-  return [branch ? el("button", { class: "where copy ellipsis", type: "button", "aria-label": `Copy the branch ${branch}`, onclick: () => copyBranch(branch) }, branch) : "",
-    prn ? el("span", { class: "where-pr" }, ghLink(a.pr, `PR #${prn[1]}`)) : "",
-    c?.level ? el("button", { class: `tag ctx-tag ${c.level === "full" ? "err" : "warn"}`, type: "button", "aria-label": `Context ${c.pct}% used. ${c.text}`,
-      onclick: (e) => openPop(e.currentTarget, contextPop(now()), { width: 300 }) }, `Context ${c.pct}%`) : ""];
+function rolePop(a) {
+  return el("div", { class: "stack tight" }, el("h4", {}, "Role"),
+    el("span", { class: "muted small pretty" }, "Other agents read it in their notes, so they know whom to hand work to."),
+    ...roleInputs(a).map((f, i) => el("label", { class: "field" }, el("span", { class: "label" }, i ? "What it does" : "Role"), f)));
 }
 function renameInHeader(a) {
   if (!AV?.name?.isConnected) return;
@@ -257,9 +306,9 @@ async function copyBranch(branch) {
   if (await copyText(branch)) toast(`Copied ${branch}`);
   else toast(`Couldn't copy. The branch is ${branch}`, true);
 }
+const stopNote = (a) => a.mode === "persistent" ? "Its disk is kept." : a.mode === "memory" ? "Its memory is exported first, then its VM disk is deleted." : "Its VM disk is deleted.";
 async function stopAgent(a) {
-  const what = a.mode === "persistent" ? "Its disk is kept." : a.mode === "memory" ? "Its memory is exported first, then its VM disk is deleted." : "Its VM disk is deleted.";
-  if (!(await confirmModal(`Stop ${a.name}?`, what, "Stop"))) return;
+  if (!(await confirmModal(`Stop ${a.name}?`, stopNote(a), "Stop"))) return;
   agentAction(a, "stop");
 }
 async function agentAction(a, action, body) {
@@ -313,8 +362,10 @@ function globalSites(skip, onChange, repo) {
 }
 const MODE_SHORT = { ephemeral: "Ephemeral", persistent: "Persistent", memory: "Ephemeral + memory" };
 const labelOf = (list, v) => list.find(([x]) => x === v)?.[1] || v;
-const modelLabel = (a) => [a.model_server ? `${a.model} · ${a.model_server}` : a.model ? labelOf(MODELS, a.model) : "Default model",
-  a.effort ? labelOf(EFFORTS, a.effort) : ""].filter(Boolean).join(" · ");
+// a local model's name can be long (hf.co/org/repo:quant): its last part
+const modelName = (a) => a.model_server ? a.model.split("/").pop() : a.model ? labelOf(MODELS, a.model) : "Default model";
+const effortName = (a) => a.effort ? labelOf(EFFORTS, a.effort) : "Default effort";
+const modelLabel = (a) => `${a.model_server ? `${a.model} · ${a.model_server}` : modelName(a)} · ${effortName(a)}`;
 const policyLine = (a) => `${STATE.permission_mode} · v${a.policy_version || STATE.policy_version}`;
 function openSandboxTab() { closePop(); if (UI.tab !== "sandbox") switchTab("sandbox"); }
 
@@ -351,7 +402,7 @@ function blockedRow(a, d, sheet) {
   if (!canAllow(d)) {
     return el("div", { class: "blocked-row" + (sheet ? " sheet" : "") },
       el("div", { class: "grow stack tight" }, el("code", { class: "err-text" }, `${d.host}:${d.port}`), el("span", { class: "muted small" }, PORTS_NOTE)),
-      el("span", { class: "muted small nowrap" }, `${d.count}×, last at ${fmtTime(d.last)}`),
+      el("span", { class: "muted small nowrap" }, `${d.count}×, last at ${fmtTime(d.last)}`), holdTag(a.id, d),
       el("div", { class: "blocked-acts" }, el("button", { class: "btn small", onclick: () => dismissDenial({ ...d, agent: a.id }) }, "Dismiss")));
   }
   const inp = el("input", { class: "host-edit mono", value: siteFor(d), title: "Edit to a wildcard like *.example.com", spellcheck: false, "aria-label": "Site to allow" });
@@ -360,7 +411,7 @@ function blockedRow(a, d, sheet) {
       allowAction(a, "allow", { host: inp.value, scope: "global" });
   };
   return el("div", { class: "blocked-row" + (sheet ? " sheet" : "") }, inp,
-    el("span", { class: "muted small nowrap" }, `${d.count}×, last at ${fmtTime(d.last)}`),
+    el("span", { class: "muted small nowrap" }, `${d.count}×, last at ${fmtTime(d.last)}`), holdTag(a.id, d),
     el("div", { class: "blocked-acts" },
       el("button", { class: "btn small primary", onclick: () => allowAction(a, "allow", { host: inp.value, scope: "agent" }) }, `Allow for ${a.name}`),
       isOwner() ? el("button", { class: "btn small", onclick: everywhere }, "Everywhere…") : ""));
@@ -372,7 +423,7 @@ function renderSandbox(a) {
   const blocked = blockedOf(a), checks = selftestList(a);
   resetPicks(a);
   if (!changed("sandbox", [a.id, blocked, a.selftest, a.egress_extra, a.egress_skip, STATE.setup?.allow, a.mcp, projectById(a.project)?.allow, a.mode, a.has_disk, a.memory, a.image, a.base_image,
-    a.cpus, a.memory_mb, a.disk_gb, isStopped(a), a.running, STATE.vm_defaults, AV.res, AV.stOpen, a.bash_limit_minutes, a.bg_limit_minutes, a.task_limit_minutes, a.limits_ignored, AV.lim,
+    a.cpus, a.memory_mb, a.disk_gb, isStopped(a), a.running, STATE.vm_defaults, AV.res, AV.stOpen, a.bash_limit_minutes, a.bg_limit_minutes, a.task_limit_minutes, a.limits_ignored, AV.lim, a.checkin_minutes, a.checkin_ktokens,
     a.inject_source, a.repo, a.project, a.claude_md, isOwner(), STATE.mcp_servers, STATE.egress_ports, STATE.images, STATE.permission_mode, a.policy_version, STATE.policy_version, STATE.base_image, STATE.research_base_image])) {
     memUsed(a);  // changes every few seconds: updated in place, so the tab never redraws under your hands
     return;
@@ -431,7 +482,7 @@ function selftestSection(a, checks) {
 // Kept across redraws, like the instructions, so what you type survives the tab updating
 function addHostLine(a) {
   if (AV.hostIn?.aid !== a.id) {
-    const input = el("input", { class: "host-add mono", placeholder: "Add a host, e.g. *.example.com", spellcheck: false, "aria-label": "Add a host for this agent" });
+    const input = el("input", { class: "host-add mono", placeholder: "Add a host, such as *.example.com", spellcheck: false, "aria-label": "Add a host for this agent" });
     const add = async () => {
       const host = input.value.trim();
       if (!host) return;
@@ -462,10 +513,11 @@ function thisVmCard(a) {
   rows.push(resourcesRow(a));
   rows.push(limitRow(a, "bash_limit_minutes", "Bash command limit", 10, [5, 15, 30, 60, 120, 240],
     "Claude Code gives a command 2 min unless it asks for more, up to this limit."));
-  rows.push(limitRow(a, "bg_limit_minutes", "Background work limit", 10, [0, 30, 60, 120, 240],
-    "How long background commands and subagents may still run after Claude's last reply. Then Claude Code stops them."));
+  rows.push(limitRow(a, "bg_limit_minutes", "Background work limit", 720, [0, 30, 60, 120, 240, 720, 1440],
+    "How long background commands and subagents may still run after Claude's last reply. Then Claude Code stops them. The task time limit bounds it too."));
   rows.push(limitRow(a, "task_limit_minutes", "Task time limit", STATE.vm_defaults.task_timeout_minutes, [30, 60, 120, 240, 480, 720, 1440],
     "A task that runs longer is stopped."));
+  rows.push(checkinRow(a));
   const using = (STATE.images || []).find((i) => i.name === (a.mode === "persistent" && a.has_disk && a.base_image ? a.base_image
     : a.image || (isResearch(a) ? STATE.research_base_image : STATE.base_image)));
   rows.push(vmRow("VM image", imageSelect(a.image, async (v) => {
@@ -489,7 +541,7 @@ function thisVmCard(a) {
   rows.push(vmRow("Secrets", names.length ? el("div", { class: "row tight-row" }, names.map((n) => el("code", { class: "chip-code" }, n))) : el("span", { class: "muted" }, "None"),
     el("span", { class: "vm-note" }, "Sent to the VM with each task.")));
   rows.push(vmRow("Policy", el("div", { class: "row nowrap" }, el("span", { class: "grow" }, policyLine(a)),
-    isOwner() ? el("button", { class: "link", onclick: () => go("policy") }, "Edit") : el("span", { class: "muted small" }, "Edited on your PC"))));
+    isOwner() ? el("button", { class: "link", onclick: () => go("policy") }, "Edit") : el("span", { class: "muted small" }, "Changed on your PC"))));
   return el("div", { class: "vm-card" }, el("div", { class: "vm-head" }, el("span", { class: "grow sec-title" }, "This VM"), el("span", { class: "mono muted small" }, a.id)), rows);
 }
 const gib = (mb) => `${+(mb / 1024).toFixed(mb % 1024 ? 1 : 0)} GiB`;
@@ -550,6 +602,40 @@ function limitRow(a, key, label, def, list, help) {  // a[key] is what the serve
   return vmRow(el("span", { class: "vm-k" }, label, infoTip(help + " Applies from the next message you send.")),
     el("div", { class: "row nowrap" }, sel, pick !== cur ? el("button", { class: "btn small primary", onclick: save }, "Save") : ""),
     (a.limits_ignored || []).includes(key) ? el("span", { class: "vm-note" }, "The saved value is out of range, so the default applies.") : "");
+}
+// Check in after: minutes and thousand tokens of one task (null: off). The inputs are kept, so a redraw never takes one from under you.
+const checkinVal = (input) => (+input.value > 0 ? Math.round(+input.value) : null);
+function checkinRow(a) {
+  if (AV.checkin?.aid !== a.id) {
+    const box = (label, max) => el("input", { class: "input checkin-in", type: "number", min: 0, max, placeholder: "Off", "aria-label": label });
+    const c = { aid: a.id, mins: box("Minutes", 1440), ktok: box("Thousand tokens", 100000) };
+    c.save = el("button", { class: "btn small primary", onclick: async () => {
+      try {
+        await api("POST", `/api/agents/${c.aid}/limits`, { checkin_minutes: checkinVal(c.mins) ?? 0, checkin_ktokens: checkinVal(c.ktok) ?? 0 });
+        toast("Saved. It applies to the running task too.");
+      } catch (e) { toast(e.message, true); return; }
+      await loadState();
+      if (agentById(c.aid)) checkinSync(agentById(c.aid), true);
+    } }, "Save");
+    for (const i of [c.mins, c.ktok]) i.addEventListener("input", () => checkinSync(agentById(c.aid) || a));
+    AV.checkin = c;
+  }
+  const c = AV.checkin;
+  checkinSync(a);
+  return vmRow(el("span", { class: "vm-k" }, "Check in after", infoTip("Claude gets a note to tell you where it is, what is left and whether to go on. "
+    + "It comes between two steps, never in the middle of one, and again each time that much more has passed. Applies to the running task too.")),
+  el("div", { class: "row nowrap" }, c.mins, el("span", { class: "muted small nowrap" }, "min"), c.ktok, el("span", { class: "muted small nowrap" }, "k tokens"), c.save),
+  (a.limits_ignored || []).some((k) => k.startsWith("checkin")) ? el("span", { class: "vm-note" }, "The saved value is out of range, so it's off.") : "");
+}
+function checkinSync(a, saved) {  // the saved values, unless you changed one; Save shows while they differ
+  const c = AV.checkin, now = [a.checkin_minutes ?? null, a.checkin_ktokens ?? null];
+  c.shown ||= [undefined, undefined];
+  for (const [i, input] of [c.mins, c.ktok].entries())
+    if (saved || c.shown[i] === undefined || (document.activeElement !== input && checkinVal(input) === c.shown[i])) {
+      input.value = String(now[i] ?? "");
+      c.shown[i] = now[i];
+    }
+  c.save.hidden = checkinVal(c.mins) === now[0] && checkinVal(c.ktok) === now[1];
 }
 function hostFolderRow(a) {
   if (isResearch(a)) return vmRow("Host folder", el("span", { class: "muted" }, "None"), el("span", { class: "vm-note" }, "Research agents never get host folders."));
@@ -635,7 +721,7 @@ function instructionsCard(a) {
   const { ta, save, note } = AV.instr, owner = isOwner();
   if (save.disabled) ta.value = a.claude_md || "";
   ta.readOnly = !owner; save.hidden = !owner;
-  note.textContent = !owner ? "Edited on your PC." : save.disabled ? "Used from its next task." : "Unsaved changes";
+  note.textContent = !owner ? "Changed on your PC." : save.disabled ? "Used from its next task." : "Unsaved changes";
   return AV.instr.node;
 }
 // This agent's own sites, on top of the global allowlist: paste a list (URLs, bullets and
@@ -712,12 +798,10 @@ function agentMenu(a) {
   const item = (label, sub, enabled, fn, cls) => el("button", { class: "menu-item " + (cls || ""), disabled: !enabled, onclick: () => { closePop(); fn(); } },
     el("span", {}, label, sub ? el("span", { class: "sub" }, sub) : ""));
   const box = el("div", { class: "menu" });
-  if (isPhone()) {  // the header and composer have no room for these on a phone
+  if (stopped) box.append(item("Start VM…", "", true, () => openPop(AV.head, startPop(a, AV.head), { width: 420 })));
+  if (isPhone()) {  // the composer has no room for these on a phone
     const c = composerState(a.id);
-    const ctx = contextOf(a);  // the header has no room for the meter next to the state on a phone
-    box.append(item(stopped ? "Start VM…" : "Stop VM", "", a.state !== "stopping", () => stopped ? openPop(AV.head, startPop(a, AV.head)) : stopAgent(a)),
-      ctx ? item(`Context ${ctx.pct}%`, ctx.text, true, () => openPop(AV.head, contextPop(a))) : "",
-      item("Model", modelLabel(a), true, () => openPop(AV.head, modelPop(a))));
+    box.append(item("Model", modelLabel(a), true, () => openModelMenu(AV.head, a)));
     if (!isResearch(a) && a.repo) box.append(el("div", { class: "menu-item" }, el("span", { class: "grow" }, "New branch", el("span", { class: "sub" }, "for the next message")),
       sw(c.newBranch, (on, b) => { c.newBranch = on; setSw(b, on); SIGS.composer = null; updateComposer(agentById(a.id) || a); })));
     box.append(el("div", { class: "sep" }));
@@ -727,10 +811,12 @@ function agentMenu(a) {
     box.append(item("Allowed sites for this agent…", `${(a.egress_extra || []).length} on top of the global list`, true, () => egressEditor(a)));
   }
   box.append(whenIdle(a));
-  if (isPhone() && a.status?.stops_at) box.append(item("Restart the clock", statusText(a), true, () => keepRunning(a)));
+  if (a.status?.stops_at) box.append(item("Restart the clock", statusText(a), true, () => keepRunning(a)));
   box.append(item("Rename", "", true, () => renameInHeader(a)));
+  box.append(item("Role…", a.role || "None yet", true, () => openPop(AV.name || AV.head, rolePop(a), { width: 320 })));
+  if (isOwner()) box.append(item("Schedule a message…", "", true, () => scheduleDialog(null, a.id)));
   if (isOwner()) box.append(
-    item("Clear memory", a.mode !== "memory" ? "Only for ephemeral + memory agents" : !stopped ? "Stop the agent first" : "Forget stored conversations and memory",
+    item("Clear memory", a.mode !== "memory" ? "Only for ephemeral agents with memory" : !stopped ? "Stop the agent first" : "Forget stored conversations and memory",
       a.mode === "memory" && stopped, async () => {
         if (await confirmModal("Clear memory?", "Forget this agent's stored conversations and memory?", "Clear memory", true)) agentAction(a, "clear-memory");
       }),
@@ -741,11 +827,12 @@ function agentMenu(a) {
       : "Deletes the disk. The next start is fresh.",
       a.mode === "persistent" && stopped && a.has_disk && !a.move, async () => {
         if (await confirmModal("Reset to clean?", "Delete this agent's disk? Its checkout and conversation history are lost, and the next start is clean.", "Reset", true)) agentAction(a, "reset");
-      }),
-    el("div", { class: "sep" }),
-    item("Delete agent", "", true, async () => {
-      if (await confirmModal(`Delete ${a.name}?`, "A running VM is killed immediately (no memory export). Logs are kept.", "Delete", true)) agentAction(a, "delete");
-    }, "danger"));
+      }));
+  if (!stopped || isOwner()) box.append(el("div", { class: "sep" }));
+  if (!stopped) box.append(item("Stop VM", stopNote(a), a.state !== "stopping", () => stopAgent(a), "danger"));
+  if (isOwner()) box.append(item("Delete", "", true, async () => {
+    if (await confirmModal(`Delete ${a.name}?`, "A running VM is killed immediately and its memory is not exported. Logs are kept.", "Delete", true)) agentAction(a, "delete");
+  }, "danger"));
   return box;
 }
 
@@ -790,14 +877,36 @@ function moveImageDialog(a) {
 }
 
 // ---- tabs + error banner ----
+// Logs and Backlog are rarely needed: they sit behind More, which takes the name of the one that's open
+const MORE_TABS = { logs: "Logs", backlog: "Backlog" };
 function renderTabs(a) {
-  const n = researchCount(a), blocked = blockedOf(a).length;
-  if (!changed("tabs", [a.id, UI.tab, a.profile, n, blocked])) return;
-  const tabs = [["chat", "Chat"], ["tasks", "Tasks"], ["files", "Files"], ["logs", "Logs"], ["sandbox", "Sandbox"], ["research", isResearch(a) ? "Findings" : "Research"]];
-  AV.tabs.replaceChildren(...tabs.map(([k, label]) => el("button", { class: "tab" + (UI.tab === k ? " on" : ""), role: "tab", "aria-selected": String(UI.tab === k), onclick: () => switchTab(k) },
-    label, k === "research" && n ? el("span", { class: "count-badge" }, String(n)) : "",
-    k === "sandbox" && blocked ? el("span", { class: "count-badge err" }, String(blocked)) : "")));
+  const n = researchCount(a), blocked = blockedOf(a).length, tasks = (a.tasks || []).length;
+  const backlog = isResearch(a) ? 0 : waitItems(a).filter((it) => it.kind === "backlog").length;
+  if (!changed("tabs", [a.id, UI.tab, a.profile, n, blocked, tasks, backlog])) return;
+  const dot = (count, cls, what) => count ? el("span", { class: "att-dot" + cls, title: what }) : "";
+  const mark = (k) => k === "tasks" && tasks ? el("span", { class: "plain-n" }, String(tasks))
+    : k === "sandbox" ? dot(blocked, " err", plural(blocked, "blocked host"))
+    : k === "research" ? dot(n, "", `${n} waiting for you`)
+    : k === "backlog" ? dot(backlog, "", `${plural(backlog, "item")} waiting for you`) : "";
+  const tab = (k, label) => el("button", { class: "tab" + (UI.tab === k ? " on" : ""), role: "tab", "aria-selected": String(UI.tab === k), title: label, onclick: () => switchTab(k) },
+    ico(k), el("span", { class: "label" }, label), mark(k));
+  const extra = isResearch(a) ? ["logs"] : ["logs", "backlog"];
+  const cur = extra.includes(UI.tab) ? UI.tab : null;
+  const more = el("button", { class: "tab more-tab" + (cur ? " on" : ""), role: "tab", "aria-selected": String(!!cur), "aria-haspopup": "menu", title: cur ? MORE_TABS[cur] : "More tabs" },
+    ico(cur || "more"), el("span", { class: "label" }, cur ? MORE_TABS[cur] : "More"), mark("backlog"), chevron(false));
+  more.addEventListener("click", () => openPop(more, moreTabs(agentById(a.id) || a, extra, mark), { width: 260 }));
+  AV.tabs.replaceChildren(...[["chat", "Chat"], ["tasks", "Tasks"], ["files", "Files"], ["sandbox", "Sandbox"], ["research", isResearch(a) ? "Findings" : "Research"]]
+    .map(([k, label]) => tab(k, label)), more);
   AV.tabs.querySelector(".tab.on")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
+function moreTabs(a, keys, mark) {
+  const open = backlogLive(a).length;
+  const sub = { logs: "The VM's console and the runner", backlog: open ? `${plural(open, "item")} open` : "Nothing open" };
+  return el("div", { class: "menu", role: "menu" }, keys.map((k) => el("button", { class: "menu-item" + (UI.tab === k ? " on" : ""), role: "menuitem",
+    onclick: () => { closePop(); if (UI.tab !== k) switchTab(k); } },
+    ico(k), el("span", { class: "grow" }, MORE_TABS[k], el("span", { class: "sub" }, sub[k])), mark(k))),
+  el("button", { class: "menu-item" + (SUBS_OPEN.has(a.id) ? " on" : ""), role: "menuitem", onclick: () => { closePop(); toggleSubs(a.id); } },
+    ico("subagents"), el("span", { class: "grow" }, "Subagents", el("span", { class: "sub" }, subsCount(a) || "None in this task"))));
 }
 function renderBanner(a) {  // also problems while it runs, such as findings the panel had to drop
   if (!changed("banner", [a.error])) return;
@@ -856,7 +965,16 @@ function stopIcon() {
   return s;
 }
 // Ends the task's Claude Code run, not the VM: the task still commits, pushes and keeps what it did.
+// Background work still running, whether Claude's turn is over (the task record counts them) or not (the chat shows them).
+const runningJobs = (a) => {
+  const t = a.tasks.find((x) => x.state === "running");
+  return t ? Object.values(subagentsOf(chatEventsByTask(a)[t.id] || [], true).subs).filter((s) => s.state === "running") : [];
+};
+const turnOver = (a) => a.state === "busy" && !!a.tasks.find((t) => t.state === "running")?.background;
 async function interruptTask(a) {
+  const n = Math.max(runningJobs(a).length, turnOver(a) ? a.tasks.find((t) => t.state === "running").background : 0);
+  if (n && !(await confirmModal("Stop this task?",
+    `${n === 1 ? "A background job is" : `${n} background jobs are`} still running and would be stopped too. What they did so far is kept.`, "Stop"))) return;
   if (AV) AV.interrupting = true;
   SIGS.composer = null; updateComposer(agentById(a.id) || a);
   try {
@@ -878,7 +996,8 @@ async function sendNow(a, t, btn) {
   if (SENDING_NOW.has(t.id)) return;
   const ask = a.state === "busy" && !goesIn(a, t);
   if (ask && !(await confirmModal("Stop the current task and send this now?",
-    "This stops the current task, and its background work too. What it did so far is kept. Your message runs next, in the same conversation.", "Send now"))) return;
+    "This stops the current task, and its background work too. What it did so far is kept. Your message runs next, in the same conversation. "
+    + "Or cancel, and it waits for the task to end.", "Send now"))) return;
   SENDING_NOW.add(t.id);
   if (btn) { btn.disabled = true; btn.textContent = "Sending…"; }
   try {
@@ -921,7 +1040,8 @@ function renderQueued(a) {
     list.length > max ? el("button", { class: "link", onclick: () => switchTab("tasks") }, `${list.length - max} more queued`) : "");
 }
 function queuedCard(a, t, i) {
-  const when = i ? "Queued. It runs after the one above." : a.state === "booting" ? "Queued. Sends when the VM is ready." : "Queued. It runs after the current task.";
+  const when = i ? "Queued. It runs after the one above." : a.state === "booting" ? "Queued. Sends when the VM is ready."
+    : turnOver(a) && goesIn(a, t) ? "Going in now. Background work keeps running." : "Queued. It runs after the current task.";
   const n = (t.attachments || []).length;
   return el("div", { class: "queued-card" },
     el("div", { class: "grow" }, el("div", { class: "when" }, when),
@@ -958,12 +1078,12 @@ function renderChat(a) {
   const dels = ((EXTRA[a.id] || {}).deliveries || []).filter((d) => !isResearch(a) && (d.forwarded_to || []).includes(a.id));
   const resume = composerState(a.id).resume;
   const w = AV.working;  // the timer ticks in place: a redraw would pull a message out from under your finger
-  if (w?.node.isConnected) w.node.textContent = workingText(w.t, w.evs);
+  if (w?.node.isConnected) w.node.textContent = workingText(a.tasks.find((t) => t.id === w.t.id) || w.t, w.evs);
   if (!changed("chat", [a.id, a.tasks.map((t) => [t.id, t.state, t.error, t.pr, t.session]), ch.last, (a.requests || []).map((r) => [r.id, r.state]),
     (a.asks || []).map((r) => [r.id, r.state]),
     resume, Object.keys(MSG_OPEN), a.queue, isPhone(),
     a.state, a.boot_phase, a.state === "booting" ? [BOOTCON[a.id], Math.floor(Date.now() / 1000)] : 0, dels.map((d) => d.id), [...OPEN_DIFFS], [...OPEN_TOOLS],
-    (a.denied_hosts || []).length, a.running, a.boot_secs])) return;
+    (a.denied_hosts || []).length, a.running, a.boot_secs, !a.tasks.length && [a.name, a.repo, a.profile]])) return;
   const scroller = AV.body, nearBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 160 || !AV.chat.childElementCount;
   const before = ch.last;
   const by = chatEventsByTask(a), out = [];
@@ -983,7 +1103,7 @@ function renderChat(a) {
   for (const t of tasks) if (t.session) ends[t.session] = t.id;
   const current = [...tasks].reverse().find((t) => t.session)?.session;  // what "Continue conversation" continues
   const put = (key, node) => { node.dataset.ck = key; out.push(node); };
-  if (!tasks.length && a.state !== "booting") out.push(el("div", { class: "empty-chat" }, isResearch(a) ? "Ask a research question below." : "No messages yet. Write the first instructions below."));
+  if (!a.tasks.length && a.state !== "booting") out.push(firstRun(a));
   // only the newest messages are drawn; earlier ones come back a page at a time
   const keep = CHAT_TASKS[a.id] || CHAT_PAGE, hidden = Math.max(0, tasks.length - keep);
   if (hidden) out.push(el("button", { class: "show-more chat-earlier", type: "button", onclick: () => {
@@ -1010,7 +1130,7 @@ function renderChat(a) {
     // also what it shows that its records don't say: the end time's date part and the research agent's current name
     const sig = JSON.stringify([t, evs.length, evs[0]?.seq, evs.at(-1)?.seq, x.reqs.map((r) => [r.id, r.state]), x.asks,
       x.dels.map((d) => [d.id, agentName(d.research_agent)]), fmtTime(t.finished || t.created),
-      x.denied, x.resume, x.back, MSG_OPEN[t.id] !== undefined, [...OPEN_TOOLS, ...OPEN_DIFFS].filter((k) => mine.has(k.replace(/^[-ta]?/, ""))),
+      x.denied, x.resume, x.back, MSG_OPEN[t.id] !== undefined, [...OPEN_TOOLS, ...OPEN_DIFFS].filter((k) => mine.has(k.replace(/^[-tar]?/, ""))),
       isPhone(), a.state === "booting", a.running && ["ready", "busy"].includes(a.state)]);
     const had = AV.blocks?.get(t.id);
     const b = had?.sig === sig ? had : { sig, node: el("div", { class: "chat-task", "data-ck": "t" + t.id }, taskBlock(a, t, x)) };
@@ -1044,6 +1164,32 @@ function bootTimesText(a) {
   const t = Array.isArray(a.boot_times) ? a.boot_times.filter((x) => Array.isArray(x) && typeof x[0] === "string" && typeof x[1] === "number") : [];
   return t.length ? t.map(([what, secs]) => `${what} ${secs.toFixed(1)} s`).join(" · ") : "";
 }
+// A fresh agent's chat: what to ask it, with a few starting points that fill the message box
+const SUGGESTIONS = {
+  repo: [["Fix a TODO", "Find one TODO in the code and fix it, with a test."],
+    ["Add tests", "Add tests for the parts that have none, starting with the riskiest."],
+    ["Explain this repo", "Explain how this repo is put together: the main parts, how they talk, and where to start reading."]],
+  scratch: [["Set up a scratch project", "Set up a small project in ~/scratch with a README and a test, and tell me how to run it: "],
+    ["Try a tool", "Install this tool, try it on a small example and tell me what it's good for: "],
+    ["Explain what you can do here", "Explain what you can do in this VM: the tools you have, what you can reach and where your files go."]],
+  research: [["Compare two libraries", "Compare these two libraries for my use, with sources: "],
+    ["Summarise the docs of…", "Summarise the docs of "], ["Find recent news on…", "Find recent news on "]],
+};
+const suggestionsFor = (a) => SUGGESTIONS[isResearch(a) ? "research" : a.repo ? "repo" : "scratch"];
+function firstRun(a) {
+  const where = isResearch(a) ? "It reads the open web, in its own VM. It has no repository."
+    : a.repo ? `It works on its own branch of ${a.repo}, in its own VM.` : "It works in a scratch folder, in its own VM.";
+  return el("div", { class: "first-run" },
+    el("div", { class: "fr-title" }, `What should ${a.name} work on?`),
+    el("div", { class: "muted small pretty" }, where),
+    el("div", { class: "fr-sugs" }, suggestionsFor(a).map(([label, text]) =>
+      el("button", { class: "chip sug", type: "button", onclick: () => fillDraft(a, text) }, label))));
+}
+function fillDraft(a, text) {  // into the box, not sent: you finish it first
+  const c = composerState(a.id);
+  c.draft = c.draft.trim() ? `${c.draft}\n\n${text}` : text;
+  if (AV?.c && UI.agentId === a.id) { AV.c.ta.value = c.draft; AV.c.ta.dispatchEvent(new Event("input")); AV.c.ta.focus(); }
+}
 function startedLineAt(a, tasks) {  // "Started in 6 s" goes before the first message that ran or waits after this boot, -1 for none
   if (!a.running || a.state === "booting" || typeof a.boot_secs !== "number") return -1;
   const i = tasks.findIndex((t) => t.state === "queued" || new Date(t.started || t.created) / 1000 >= Math.floor(a.boot_started));  // task times are whole seconds
@@ -1060,6 +1206,7 @@ function taskBlock(a, t, x) {  // your message, what the agent did and how it en
   if (t.attachments?.length && t.state !== "cancelled") put("f" + t.id, toolLine("Attached", `/attachments/ (${t.attachments.length} file${t.attachments.length > 1 ? "s" : ""}, read-only)`, ""));
   const evs = x.evs, { subs, results } = subagentsOf(evs, t.state === "running");
   let done = null;
+  const ended = new Map();  // background jobs that finished after Claude's turn: a card each, below the turn
   // each image goes right after the step that made it (a tool line that names the file), else above the end line
   const imgAfter = {}, imgLeft = [];
   for (const p of t.images || []) {
@@ -1069,7 +1216,7 @@ function taskBlock(a, t, x) {  // your message, what the agent did and how it en
   }
   for (const e of evs) {
     if (e.parent && subs[e.parent]) continue;  // shown inside its agent's card
-    if (e.k === "text") out.push(claudeText(e));
+    if (e.k === "text") out.push(claudeText(e, a));
     else if (e.k === "you") put("y" + e.seq, el("div", { class: "msg-you" },
       messageBubble(a, a.tasks.find((r) => r.id === e.msg) || { id: e.msg, instructions: e.text })));
     else if (e.k === "status") put("e" + e.seq, el("div", { class: "status-line" }, e.text));
@@ -1078,15 +1225,17 @@ function taskBlock(a, t, x) {  // your message, what the agent did and how it en
     if (e.k === "tool" && imgAfter[e.id]) put("i" + e.seq, el("div", { class: "chat-images" }, imgAfter[e.id].map((p) => chatThumb(a, "outbox", p))));
     else if (e.k === "diff") out.push(diffCard(e));
     else if (e.k === "done") done = e;
+    else if (e.k === "sub" && done && e.state !== "running" && subs[e.id]?.bg) { ended.delete(e.id); ended.set(e.id, subs[e.id]); }
   }
+  const endedCards = () => { for (const s of ended.values()) put("b" + s.id, resultCard(a, s, results)); };
   for (const r of x.reqs) put("r" + r.id, el("div", { class: "req-card" },
     el("div", { class: "top" }, el("span", { class: "accent-fg" }, "Research request"), el("span", { class: "muted" }, r.name),
       el("span", { class: "grow" }), el("span", { class: "tag " + ({ delivered: "ok", pending: "warn", failed: "err" }[r.state] || "") }, r.state)),
     el("div", { class: "q" + (r.state === "pending" ? " clamp2" : "") }, r.text.slice(0, 2000))));  // asked below too, so a pending one stays short
-  for (const r of x.asks) put("a" + r.id, askCard(r));
+  for (const r of x.asks) put("a" + r.id, r.review ? reviewCard(a, r) : askCard(r));
   for (const d of x.dels) put("d" + d.id, el("div", { class: "meta-line" }, `Findings ${d.id} from ${agentName(d.research_agent)} delivered to /inbox/${d.id}`));
   for (const d of x.denied) put(`x${d.host}:${d.port}`, el("div", { class: "meta-line err" }, `You denied network access to ${d.host}${d.port === 443 ? "" : ":" + d.port}`));
-  if (t.state === "running") put("w" + t.id, workingLine(t, evs));
+  if (t.state === "running") { endedCards(); put("w" + t.id, workingLine(t, evs)); }
   else if (t.state === "queued") put("q" + t.id, el("div", { class: "meta-line" }, a.state === "booting" ? "Queued. Sends when the VM is ready." : "Queued. It runs after the current task."));
   else if (t.state === "cancelled") put("q" + t.id, el("div", { class: "meta-line" }, "Cancelled"));
   else {
@@ -1103,6 +1252,7 @@ function taskBlock(a, t, x) {  // your message, what the agent did and how it en
       x.resume ? el("span", { class: "accent-fg" }, "← your next message goes into this conversation") :
       x.back ? el("button", { class: "link", title: "Send your next message into this earlier conversation instead of the current one",
         onclick: () => { composerState(a.id).resume = t.id; SIGS.composer = null; SIGS.chat = null; VIEWS.agent.update(); AV?.c?.ta.focus(); } }, "Back to this conversation") : ""));
+    endedCards();
     if (errorBelow(t)) put("x" + t.id, el("div", { class: "note-box err" }, t.error));
   }
   return out;
@@ -1116,7 +1266,7 @@ function placeChildren(box, nodes) {  // like replaceChildren, but a node alread
     else box.insertBefore(n, at);
   }
 }
-const claudeText = (e) => el("div", { class: "msg-claude", "data-ck": "e" + e.seq }, renderMarkdown(e.text));
+const claudeText = (e, a) => el("div", { class: "msg-claude", "data-ck": "e" + e.seq }, renderMarkdown(e.text, a && { agentId: a.id }));
 // Where you are reading, so a redraw puts it back: the scroll of each code view (a tool's output, a diff,
 // a code block), a text selection, and the message at the top of the view.  Everything is keyed by the
 // chat node it's in (data-ck), never by position on the page.
@@ -1214,7 +1364,10 @@ function subagentsOf(evs, taskRunning) {
     if (e.k === "tool" && (isAgentTool(e) || e.bg)) subs[e.id] = { id: e.id, call: e, kids: [], since: e.ts, ...(subs[e.id] || {}) };
     else if (e.k === "sub") {  // also a command that Claude Code moved to the background itself: it keeps its call
       const s = subs[e.id] || (subs[e.id] = { id: e.id, call: calls[e.id], kids: [], since: calls[e.id]?.ts ?? e.ts });
-      Object.assign(s, { ...e, call: s.call, kids: s.kids, since: s.since }); s.reported = true;
+      const { summary, ...rest } = e;
+      Object.assign(s, { ...rest, call: s.call, kids: s.kids, since: s.since }); s.reported = true;
+      if (e.state !== "running") s.summary = summary;
+      else if (summary) s.progress = summary;  // what it is doing now, never its result
     }
   }
   for (const e of evs) if (e.parent && subs[e.parent] && e.k !== "sub") subs[e.parent].kids.push(e);
@@ -1262,60 +1415,218 @@ function agentCard(s, results, live) {
   const body = [];
   if (!open && s.state === "running" && s.now) body.push(el("div", { class: "agent-now ellipsis" }, "→ " + s.now));
   if (open) {
-    if (s.call?.detail) body.push(el("div", { class: "agent-prompt" }, s.call.detail));
-    for (const k of s.kids) {
-      if (k.k === "text") body.push(claudeText(k));
-      else if (k.k === "tool") body.push(toolRow(k, results[k.id], live && !results[k.id]));
-      else if (k.k === "diff") body.push(diffCard(k));
-    }
-    if (!s.kids.length && !s.isAgent && s.call) body.push(toolRow(s.call, s.result, false));
+    body.push(...agentSteps(s, results, live));
     const res = s.summary || (s.isAgent && s.result && !s.bg ? s.result.out || s.result.summary : "");
     if (res) body.push(el("div", { class: "agent-result" }, el("div", { class: "label" }, "Result"), renderMarkdown(res)));
   }
   return el("div", { class: "agent-card " + s.state, "data-key": key, "data-ck": key }, head, ...body);  // not "e…": its own tool row has that
 }
+function agentSteps(s, results, live) {  // its prompt and what it did
+  const out = [];
+  if (s.call?.detail) out.push(el("div", { class: "agent-prompt" }, s.call.detail));
+  for (const k of s.kids) {
+    if (k.k === "text") out.push(claudeText(k));
+    else if (k.k === "tool") out.push(toolRow(k, results[k.id], live && !results[k.id]));
+    else if (k.k === "diff") out.push(diffCard(k));
+  }
+  if (!s.kids.length && !s.isAgent && s.call) out.push(toolRow(s.call, s.result, false));
+  return out;
+}
+// A background job that ended after Claude's turn was over: what came of it, and a way to hand it back to Claude.
+const ENDED = { completed: "finished", failed: "failed", stopped: "stopped" };
+function resultCard(a, s, results) {
+  const key = "r" + s.id, open = OPEN_TOOLS.has(key), failed = s.state === "failed";
+  const secs = s.ms ? Math.round(s.ms / 1000) : s.since && s.ts ? Math.max(0, Math.round((new Date(s.ts) - new Date(s.since)) / 1000)) : null;
+  const meta = [s.isAgent ? s.type : "", s.desc, secs != null ? fmtSecs(secs) : "", s.tokens ? `${fmtTokens(s.tokens)} tokens` : ""].filter(Boolean);
+  const out = s.summary || (s.isAgent ? "" : s.result?.out || s.result?.summary || "");
+  const what = s.isAgent ? "background job" : "background command";
+  const ask = failed ? `The ${what} ${s.desc} failed: fix it` : `Continue with the result of ${s.desc}`;
+  const more = s.isAgent ? ["Show steps", "Hide steps"] : ["Show full output", "Hide full output"];
+  return el("div", { class: "bg-event" + (failed ? " failed" : "") },
+    el("div", { class: "bg-event-head" }, stateIcon(failed ? "failed" : "idle"),
+      el("span", { class: "bg-what" }, `${s.isAgent ? "Background job" : "Background command"} ${ENDED[s.state] || s.state}`),
+      el("span", { class: "grow ellipsis muted", title: s.desc }, meta.join(" · ")),
+      el("span", { class: "tag" }, "Automated"), el("span", { class: "dim" }, fmtTime(s.ts))),
+    out ? s.isAgent ? el("div", { class: "bg-event-body msg-claude" }, renderMarkdown(out)) : el("pre", { class: "bg-event-out" }, out) : "",
+    open ? el("div", { class: "bg-event-steps" }, agentSteps(s, results, false)) : "",
+    el("div", { class: "bg-event-foot" },
+      el("button", { class: "btn small", type: "button", onclick: () => prefill(a, ask) }, failed ? "Ask Claude to fix it" : "Ask Claude to continue"),
+      el("button", { class: "btn small ghost", type: "button", "aria-expanded": String(open), onclick: () => {
+        if (!s.isAgent && s.call) { if (open) OPEN_TOOLS.delete("t" + s.call.seq); else OPEN_TOOLS.add("t" + s.call.seq); }  // its output, without a second click
+        toggleOpen(key);
+      } }, more[open ? 1 : 0])));
+}
+function prefill(a, text) {  // into the message box, after anything you already typed there
+  const c = composerState(a.id);
+  c.draft = c.draft.trim() ? `${c.draft.trimEnd()}\n\n${text}` : text;
+  if (AV?.c && UI.agentId === a.id) { AV.c.ta.value = c.draft; AV.c.ta.dispatchEvent(new Event("input")); AV.c.ta.focus(); }
+}
 // Above the message box while anything runs alongside Claude: subagents and background commands.
-// One line with their names; open, it shows what each is doing and for how long.
+// One line with their names; open, a tree of what each is doing, with the subagents each one started below it.
 const RUNNING_OPEN = new Set();  // agents whose strip you opened
 const clock = (secs) => secs < 3600 ? `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}`
   : `${Math.floor(secs / 3600)}:${String(Math.floor(secs % 3600 / 60)).padStart(2, "0")}:${String(secs % 60).padStart(2, "0")}`;
 const runningFor = (since) => since ? clock(Math.max(0, Math.round((Date.now() - new Date(since)) / 1000))) : "";
-function runningLabel(list) {
-  const agents = list.filter((s) => s.isAgent).length, cmds = list.length - agents;
-  const what = [agents ? `${agents} subagent${agents > 1 ? "s" : ""}` : "", cmds ? `${cmds} background command${cmds > 1 ? "s" : ""}` : ""];
-  return `${what.filter(Boolean).join(" and ")} running: ${list.map((s) => s.isAgent ? s.type || s.desc : s.desc).join(", ")}`;
-}
-function renderRunning(a) {
+function runningTree(a) {
   const t = a.tasks.find((x) => x.state === "running");
-  const list = t ? Object.values(subagentsOf(chatEventsByTask(a)[t.id] || [], true).subs).filter((s) => s.state === "running") : [];
-  const open = RUNNING_OPEN.has(a.id);
-  for (const [node, since] of AV.c.runningTimes || []) node.textContent = runningFor(since);  // ticks in place
-  if (!changed("running", [a.id, open, list.map((s) => [s.id, s.now, s.desc, s.type, s.since])])) return;
-  AV.c.running.hidden = !list.length;
-  AV.c.runningTimes = [];
-  if (!list.length) { AV.c.running.replaceChildren(); return; }
-  const toggle = () => { if (open) RUNNING_OPEN.delete(a.id); else RUNNING_OPEN.add(a.id); renderRunning(agentById(a.id) || a); };
-  const row = (s) => {
-    const time = el("span", { class: "mono dim" }, runningFor(s.since));
-    AV.c.runningTimes.push([time, s.since]);
-    return el("button", { class: "running-row", title: "Show it in the chat", onclick: () => {
-      const key = "a" + (s.call?.seq ?? s.id);
-      OPEN_TOOLS.add(key); SIGS.chat = null; renderChat(agentById(UI.agentId));
-      AV.chat.querySelector(`[data-key="${CSS.escape(key)}"]`)?.scrollIntoView({ block: "center", behavior: SMOOTH });
-    } }, el("span", { class: "mono muted" }, s.type || (s.isAgent ? "agent" : "shell")), el("span", { class: "ellipsis" }, s.desc),
-      el("span", { class: "grow ellipsis dim" }, s.now), s.bg && s.isAgent ? el("span", { class: "dim" }, "background") : "", time);
+  return t ? nestedRows(subagentsOf(chatEventsByTask(a)[t.id] || [], true).subs, () => true) : [];
+}
+const parentOf = (subs, s) => s.call?.parent && s.call.parent !== s.id && subs[s.call.parent] ? s.call.parent : null;
+// The running jobs in display order, { s, depth, last, n } with n the jobs nested below it, and the
+// nested jobs that pass shown(). Runners that send no parent ids give a flat list.
+function nestedRows(subs, shown) {
+  const kids = {}, rows = [], seen = new Set();
+  for (const s of Object.values(subs)) { const p = parentOf(subs, s); if (p) (kids[p] ||= []).push(s); }
+  const walk = (s, depth, last, top) => {
+    const row = { s, depth, last, n: 0, top: top || s };
+    seen.add(s.id); rows.push(row);
+    const own = (kids[s.id] || []).filter((k) => !seen.has(k.id) && shown(k));  // the ids come from the VM: never loop
+    own.forEach((k, i) => { if (!seen.has(k.id)) row.n += 1 + walk(k, depth + 1, i === own.length - 1, row.top).n; });
+    return row;
   };
+  for (const s of Object.values(subs)) if (s.state === "running" && !seen.has(s.id) && subs[parentOf(subs, s)]?.state !== "running") walk(s, 0, false);
+  return rows;
+}
+function runningLabel(rows) {  // "Explore, ./gradlew test and Writer running (+3 nested)"
+  const top = rows.filter((r) => !r.depth), nested = rows.length - top.length;
+  const names = top.map((r) => r.s.isAgent ? r.s.type || r.s.desc : r.s.desc);
+  const what = isPhone() ? `${top.length}` : names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : names[0];
+  return `${what} running` + (nested ? ` (+${nested} nested)` : "");
+}
+const DOT = { completed: "done", failed: "failed", stopped: "stopped", running: "running" };
+function renderRunning(a) {
+  const rows = runningTree(a), open = RUNNING_OPEN.has(a.id);
+  for (const [node, since] of AV.c.runningTimes || []) node.textContent = runningFor(since);  // ticks in place
+  if (!changed("running", [a.id, open, isPhone(), SUBS_OPEN.has(a.id), rows.map(({ s, depth, n }) => [s.id, s.state, s.now, s.desc, s.type, s.since, s.tokens, s.ms, s.summary, depth, n])])) return;
+  AV.c.running.hidden = !rows.length;
+  AV.c.runningTimes = [];
+  if (!rows.length) { AV.c.running.replaceChildren(); return; }
+  const toggle = () => { if (open) RUNNING_OPEN.delete(a.id); else RUNNING_OPEN.add(a.id); renderRunning(agentById(a.id) || a); };
+  const tokens = rows.reduce((sum, r) => sum + (r.s.tokens || 0), 0);
+  const row = ({ s, depth, last, n, top }) => {
+    const time = el("span", { class: "mono dim tree-num" }, s.state === "running" ? runningFor(s.since) : s.ms ? clock(Math.round(s.ms / 1000)) : "");
+    if (s.state === "running") AV.c.runningTimes.push([time, s.since]);
+    const now = s.state === "running" ? s.now : [SUB_LABEL[s.state] ? SUB_LABEL[s.state][0].toUpperCase() + SUB_LABEL[s.state].slice(1) : s.state, s.summary].filter(Boolean).join(": ");
+    const node = el("button", { class: "running-row tree-row" + (depth ? " child" : ""), title: "Show it in the chat", onclick: () => showInChat(top) }, depth ? el("span", { class: "tree-branch", "aria-hidden": "true" }, last ? "└" : "├") : "",
+      el("span", { class: "sdot " + (DOT[s.state] || ""), title: SUB_LABEL[s.state] || s.state }),
+      el("span", { class: "mono muted tree-type" }, s.type || (s.isAgent ? "agent" : "shell")),
+      el("span", { class: "ellipsis tree-desc", title: s.desc }, s.desc),
+      n ? el("span", { class: "tree-count", title: `${n} nested` }, `+${n}`) : "",
+      el("span", { class: "grow ellipsis dim mono tree-now" }, now),
+      el("span", { class: "dim mono tree-num" }, s.tokens ? fmtTokens(s.tokens) : ""), time);
+    if (depth > 1) node.style.paddingLeft = `${10 + (depth - 1) * 16}px`;
+    return node;
+  };
+  // Claude Code can't stop one background job from outside, so this ends the task's run, which asks first
+  const pane = isPhone() ? "" : el("button", { class: "btn small subs-btn", type: "button", "aria-pressed": String(SUBS_OPEN.has(a.id)),
+    onclick: (ev) => { ev.stopPropagation(); toggleSubs(a.id); } }, "Subagents");
+  const stop = el("button", { class: "btn small stop-all", type: "button", title: "Stops this task and all its background work. What they did so far is kept.",
+    onclick: (ev) => { ev.stopPropagation(); interruptTask(agentById(a.id) || a); } }, stopIcon(), isPhone() ? "Stop" : "Stop task and background work");
   AV.c.running.replaceChildren(
-    el("button", { class: "running-head", "aria-expanded": String(open), onclick: toggle }, stateIcon("running"),
-      el("span", { class: "grow ellipsis" }, runningLabel(list)), el("span", { class: "dim" }, open ? "▲" : "▼")),
-    open ? el("div", { class: "running-rows" }, list.map(row)) : "");
+    el("div", { class: "running-head tree-head", onclick: toggle },
+      el("button", { class: "running-toggle", type: "button", "aria-expanded": String(open) }, stateIcon("running"),
+        el("span", { class: "grow ellipsis" }, runningLabel(rows)), tokens && !isPhone() ? el("span", { class: "dim mono tree-total" }, `${fmtTokens(tokens)} tokens`) : ""),
+      pane, stop, el("span", { class: "dim", "aria-hidden": "true" }, open ? "▲" : "▼")),
+    open ? el("div", { class: "running-rows tree-rows" }, rows.map(row)) : "");
+}
+function showInChat(top) {  // a nested job shows inside its top job's card
+  if (UI.tab !== "chat") switchTab("chat");
+  const key = "a" + (top.call?.seq ?? top.id);
+  OPEN_TOOLS.add(key); SIGS.chat = null; renderChat(agentById(UI.agentId));
+  AV.chat.querySelector(`[data-key="${CSS.escape(key)}"]`)?.scrollIntoView({ block: "center", behavior: SMOOTH });
+}
+
+// The Subagents pane: what each subagent and background command of the running or last task is doing,
+// or what came of it. A drawer beside the chat, a screen of its own on a phone.
+const SUBS_OPEN = new Set();  // agents whose pane you opened
+function toggleSubs(id, open = !SUBS_OPEN.has(id)) {
+  if (open) SUBS_OPEN.add(id); else SUBS_OPEN.delete(id);
+  const a = agentById(id);
+  if (AV?.id === id && a) { renderSubs(a); renderRunning(a); }
+  if (open) syncBack();
+}
+function paneTask(a) {
+  const tasks = a.tasks || [];
+  return tasks.find((t) => t.state === "running") || [...tasks].reverse().find((t) => !["queued", "cancelled", "delivered"].includes(t.state));
+}
+function paneSubs(a) {  // { active: rows, done: newest first, subs }
+  const t = paneTask(a);
+  const subs = t ? subagentsOf(chatEventsByTask(a)[t.id] || [], t.state === "running").subs : {};
+  const endedAt = (s) => s.ts || s.result?.ts || t.finished || s.since || "";
+  const done = Object.values(subs).filter((s) => s.state !== "running").map((s) => ({ s, at: endedAt(s) }))
+    .sort((x, y) => (x.at < y.at ? 1 : x.at > y.at ? -1 : 0));
+  return { active: nestedRows(subs, (k) => k.state === "running"), done, subs };
+}
+function subsCount(a) {
+  const { active, done } = paneSubs(a);
+  return active.length + done.length ? `${active.length} working · ${done.length} done` : "";
+}
+const MARKS = 8;
+function markColor(s) {  // the same subagent keeps its color from one redraw to the next
+  let h = 0;
+  for (const c of `${s.desc}\n${s.type}`) h = (h * 31 + c.codePointAt(0)) >>> 0;
+  return h % MARKS;
+}
+const subMark = (s) => el("span", { class: `sub-mark mk${markColor(s)} ${s.state}`, "aria-hidden": "true" }, s.state === "running" ? stateIcon("running") : "");
+const cut = (text, n) => text.length > n ? text.slice(0, n - 1).trimEnd() + "…" : text;
+const firstLine = (text) => String(text || "").split("\n").map((l) => l.trim()).find(Boolean) || "";
+function subName(s) {
+  const name = s.isAgent ? s.desc : s.call?.target || s.desc;
+  return el("span", { class: "subs-name" }, el("span", { class: "ellipsis", title: name }, cut(name, 40)),
+    el("span", { class: "subs-type mono" }, s.type || (s.isAgent ? "agent" : "shell")));
+}
+function subActivity(s) {
+  if (!s.isAgent) return "running";
+  return s.progress || (s.last ? `Last tool: ${s.last}` : "Starting");
+}
+const SUB_WORD = { failed: "Failed", stopped: "Stopped" };
+function renderSubs(a) {
+  const open = SUBS_OPEN.has(a.id);
+  for (const [node, since] of AV.subsTimes || []) node.textContent = runningFor(since);  // ticks in place
+  AV.main.classList.toggle("subs-open", open);
+  const { active, done, subs } = open ? paneSubs(a) : { active: [], done: [] };
+  if (!changed("subs", [a.id, open, isPhone(), active.map(({ s, depth }) => [s.id, s.desc, s.type, s.progress, s.last, s.since, depth]),
+    done.map(({ s, at }) => [s.id, s.state, s.desc, s.type, s.summary, s.result?.ts, at])])) return;
+  AV.subs.hidden = !open;
+  AV.subsTimes = [];
+  if (!open) { AV.subs.replaceChildren(); return; }
+  const topOf = (s) => {
+    const seen = new Set();
+    for (let p; (p = parentOf(subs, s)) && !seen.has(p); s = subs[p]) seen.add(s.id);
+    return s;
+  };
+  const show = (s) => () => { if (isPhone()) toggleSubs(a.id, false); showInChat(topOf(s)); };
+  const row = ({ s, depth }) => {
+    const time = el("span", { class: "subs-when mono dim" }, runningFor(s.since));
+    AV.subsTimes.push([time, s.since]);
+    const node = el("button", { class: "subs-row" + (depth ? " nested" : ""), type: "button", onclick: show(s), title: "Show it in the chat" },
+      subMark(s), el("span", { class: "subs-text" }, el("span", { class: "subs-top" }, subName(s), time),
+        el("span", { class: "subs-line ellipsis" }, subActivity(s))));
+    if (depth > 1) node.style.paddingLeft = `${8 + depth * 18}px`;
+    return node;
+  };
+  const doneRow = ({ s, at }) => el("button", { class: "subs-row", type: "button", onclick: show(s), title: "Show it in the chat" },
+    subMark(s), el("span", { class: "subs-text" },
+      el("span", { class: "subs-top" }, subName(s), SUB_WORD[s.state] ? el("span", { class: "subs-word " + s.state }, SUB_WORD[s.state]) : "",
+        el("span", { class: "subs-when dim" }, at ? ago(at) : "")),
+      el("span", { class: "subs-line ellipsis" }, firstLine(s.summary || s.result?.summary || s.result?.out))));
+  const close = isPhone()
+    ? el("button", { class: "icon-btn m-back", type: "button", "aria-label": "Back", onclick: () => toggleSubs(a.id, false) }, "←")
+    : el("button", { class: "icon-btn", type: "button", "aria-label": "Close", title: "Close", onclick: () => toggleSubs(a.id, false) }, "×");
+  const list = active.length + done.length ? [
+    active.length ? [el("div", { class: "subs-head" }, `Active · ${active.length}`), ...paged(`subs-a:${a.id}`, active, row, { step: 4 })] : "",
+    done.length ? [el("div", { class: "subs-head" }, `Done · ${done.length}`), ...paged(`subs-d:${a.id}`, done, doneRow, { step: 8 })] : ""]
+    : [el("div", { class: "subs-empty muted pretty" }, "No subagents in this task yet. Claude starts them for parallel work.")];
+  AV.subs.replaceChildren(el("div", { class: "subs-title" }, isPhone() ? close : "", el("span", { class: "grow" }, "Subagents"), isPhone() ? "" : close),
+    el("div", { class: "subs-list" }, ...list.flat()));
 }
 
 function fmtSecs(s) { return s < 60 ? `${s} s` : s < 3600 ? `${Math.floor(s / 60)} min ${s % 60} s` : `${Math.floor(s / 3600)} h ${Math.floor(s % 3600 / 60)} min`; }
 function workingText(t, evs) {  // so a long step (a build, compacting) doesn't look stuck
   const secs = (iso) => Math.max(0, Math.round((Date.now() - new Date(iso)) / 1000));
   const since = secs(t.started || t.created), quiet = evs.length ? secs(evs[evs.length - 1].ts) : since;
-  return `Working for ${fmtSecs(since)}` + (quiet >= 30 && evs.length ? `, last update ${fmtSecs(quiet)} ago` : "");
+  return `Working for ${fmtSecs(since)}` + (quiet >= 30 && evs.length ? `, last update ${fmtSecs(quiet)} ago` : "")
+    + (t.tokens ? ` · ${fmtTokens(t.tokens.in + t.tokens.out)} tokens` : "");
 }
 function workingLine(t, evs) {
   const node = el("span", { class: "muted" }, workingText(t, evs));
@@ -1345,7 +1656,7 @@ function composer(a) {
   const ta = el("textarea", { rows: 1, placeholder: composerHint(a), "aria-label": "Message", value: c.draft, spellcheck: true });
   const grow = () => { ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, window.innerHeight * 0.4) + "px"; };
   // a box no longer on the page (dictation that ended after you left) only keeps its draft
-  ta.addEventListener("input", () => { c.draft = ta.value; if (AV?.c?.ta !== ta) return; grow(); updateComposer(agentById(a.id)); });
+  ta.addEventListener("input", () => { c.draft = ta.value; noteTyping(); if (AV?.c?.ta !== ta) return; grow(); updateComposer(agentById(a.id)); });
   ta.addEventListener("keydown", (e) => {
     if (enterSends(e)) { e.preventDefault(); sendMessage(); }
   });
@@ -1366,14 +1677,14 @@ function composer(a) {
   const voiceChanged = () => { if (AV?.c?.ta !== ta) return; SIGS.composer = null; updateComposer(agentById(a.id)); };
   AV.c = { ta, box, attachRow: el("div", { class: "attach-row" }), chips: el("div", { class: "chips" }), send: el("span"),
            mic: micButton(ta, voiceChanged, "agent:" + a.id), resumeRow: el("div", { class: "resume-row" }), asks: el("div", { class: "asks" }),
-           running: el("div", { class: "running-strip" }), queued: el("div", { class: "queued-cards", hidden: true }),
+           running: el("div", { class: "running-strip" }), queued: el("div", { class: "queued-cards", hidden: true }), firstRow: el("div", { class: "fr-row", hidden: true }),
            jump: el("button", { class: "jump", hidden: true, "aria-label": "Jump to the latest message", onclick: jumpDown }, "↓") };
   // two groups, so the buttons stay together on the right however many chips there are
   box.append(AV.c.resumeRow, AV.c.attachRow, ta, el("div", { class: "bottom" }, AV.c.chips, el("div", { class: "acts" },
     el("button", { class: "round", title: "Attach files (read-only in the VM)", "aria-label": "Attach files", onclick: () => files.click() }, "+"), files,
     AV.c.mic, AV.c.send)));
   setTimeout(grow);
-  return [AV.c.jump, AV.c.asks, AV.c.running, AV.c.queued, box, AV.c.caption = el("div", { class: "caption", hidden: true })];
+  return [AV.c.jump, AV.c.asks, AV.c.running, AV.c.queued, AV.c.firstRow, box, AV.c.caption = el("div", { class: "caption", hidden: true })];
 }
 // What this agent is waiting on you for (blocked sites, research questions), right above
 // the message box. Same rules as the inbox: Allow means this agent only, and a long
@@ -1389,13 +1700,14 @@ function renderAsks(a) {
     if (net && (it.fixable === false || !canAllow(it))) {
       return el("div", { class: "ask net" }, el("span", { class: "tag err" }, "Blocked"),
         el("span", { class: "grow ellipsis", title: itemSummary(it) }, `${a.name} tried to reach ${it.host}:${it.port}. ${it.fixable === false ? it.reason || "" : PORTS_NOTE}`),
-        acts(el("button", { class: "btn small", onclick: () => dismissDenial(it) }, "Dismiss")));
+        holdTag(a.id, it), acts(el("button", { class: "btn small", onclick: () => dismissDenial(it) }, "Dismiss")));
     }
     return el("div", { class: "ask " + (net ? "net" : "req") },
       el("span", { class: "tag " + (net ? "err" : "accent") }, net ? "Blocked" : "Research"),
       el("span", { class: "grow ellipsis", title: net ? itemSummary(it) : it.text.slice(0, 600) },
         net ? `${a.name} tried to reach ${it.host}${it.port === 443 ? "" : ":" + it.port}` + (it.count > 1 ? ` (${it.count}×)` : "")
           : `Wants to ask “${itemTitle(it)}”`),
+      net ? holdTag(a.id, it) : "",
       acts(el("button", { class: "btn small", onclick: () => net ? dismissDenial(it) : dismissRequest(it) }, "Deny"),
         net ? el("button", { class: "btn small primary", title: `Allow ${siteFor(it)} for ${a.name} only`, onclick: () => allowHost(it, siteFor(it), "agent") }, allowLabel(it))
           : short ? el("button", { class: "btn small primary", onclick: () => approveRequest(it) }, "Approve")
@@ -1475,8 +1787,10 @@ function updateComposer(a) {
   const canBranch = !isResearch(a) && !!a.repo;
   // an ephemeral VM that isn't running starts fresh: nothing of the earlier conversation is left to continue
   const fresh = a.mode === "ephemeral" && stopped;
+  const first = !a.tasks.length;  // a fresh agent: where it works and with what, in one row
   AV.c.ta.placeholder = recording ? "Listening…" : composerHint(a);
-  if (changed("composer", [a.id, a.state, a.mode, a.auto_stop, c.attach.map((f) => f.name + f.size), c.cont, c.resume, c.newBranch, canBranch, (a.mcp || []).length, !!c.draft.trim(), AV.sending, AV.interrupting, STATE.speech, a.model, a.effort, isPhone(), recording, talking])) {
+  if (changed("composer", [a.id, a.state, a.mode, a.auto_stop, c.attach.map((f) => f.name + f.size), c.cont, c.resume, c.newBranch, canBranch, (a.mcp || []).length, !!c.draft.trim(), AV.sending, AV.interrupting, STATE.speech, a.model, a.effort, isPhone(), recording, talking,
+    first && [a.project, projectName(a.project), a.profile]])) {
     const from = c.resume && a.tasks.find((t) => t.id === c.resume);
     if (c.resume && !from) c.resume = null;
     AV.c.resumeRow.replaceChildren(...(from ? [el("span", { class: "accent-fg" }, "↩"),
@@ -1487,37 +1801,58 @@ function updateComposer(a) {
     AV.c.attachRow.hidden = !c.attach.length;
     let convChip;
     const chip = (label, on, fn, title) => el("button", { class: "chip" + (on ? " on" : ""), type: "button", title: title || "", onclick: fn }, label);
-    // a local model's name can be long (hf.co/org/repo:quant): its last part, cut short if need be, and all of it on hover
-    const short = a.model_server ? modelLabel({ ...a, model: a.model.split("/").pop() }) : modelLabel(a);
     const modelChip = el("button", { class: "chip model-chip" + (a.model || a.effort ? " on" : ""), type: "button",
-      title: `Model and effort for the next message: ${modelLabel(a)}`, onclick: () => openPop(modelChip, modelPop(a), { width: 370, above: true, align: "left" }) },
-      el("span", { class: "ellipsis" }, short), " ", foldMark(true));
+      title: `Model and effort for the next message: ${modelLabel(a)}`, onclick: () => openModelMenu(modelChip, a, { width: 300, above: true, align: "left" }) },
+      el("span", { class: "ellipsis" }, modelName(a), el("span", { class: "mc-effort" }, ` · ${effortName(a)}`)), " ", foldMark(true));
     const tools = (a.mcp || []).length + (a.plugins || []).length + (a.skills || []).length;
     const mcpChip = chip(tools ? `MCP (${tools})` : "MCP", tools > 0, () => openPop(mcpChip, mcpPop(a), { width: 400, above: true, align: "left" }),
       "MCP servers, plugins and skills");
     const pr = el("input", { class: "input pill-in", placeholder: "PR title (optional)", maxlength: 200, value: c.prTitle });
     pr.addEventListener("input", () => { c.prTitle = pr.value; });
-    AV.c.chips.replaceChildren(
+    const mcp = Object.keys(STATE.mcp_servers || {}).length ? mcpChip : "";
+    const branchChip = canBranch ? chip("New branch", c.newBranch, () => { c.newBranch = !c.newBranch; SIGS.composer = null; updateComposer(a); }) : "";
+    const prIn = canBranch && c.newBranch ? pr : "";
+    const row = first ? [projectChip(a), branchChip, modelChip, sandboxRowChip(a), mcp] : [];
+    AV.c.firstRow.replaceChildren(...(isPhone() ? row : []));  // a phone's box is too narrow: the row sits above it and scrolls sideways
+    AV.c.firstRow.hidden = !(first && isPhone());
+    if (first) AV.c.chips.replaceChildren(...(isPhone() ? [] : row), prIn);
+    else AV.c.chips.replaceChildren(
       fresh ? el("span", { class: "chip static", title: "The VM starts fresh, so the earlier conversation is gone" }, "New conversation")
         // teal only when it isn't the current conversation, like the model chip off its default
         : (convChip = chip([c.resume ? "Earlier conversation" : c.cont ? (isPhone() ? "Continue" : "Continue conversation") : "New conversation", " ", foldMark(true)],
           !c.cont || !!c.resume, () => openPop(convChip, convPop(a), { width: 400, above: true, align: "left" }), "Which conversation your next message goes into")),
       isPhone() ? "" : modelChip,  // on a phone, Model and New branch are in ···
-      Object.keys(STATE.mcp_servers || {}).length ? mcpChip : "",
-      canBranch && !isPhone() ? chip("New branch", c.newBranch, () => { c.newBranch = !c.newBranch; SIGS.composer = null; updateComposer(a); }) : "",
-      canBranch && c.newBranch ? pr : "");
+      mcp, isPhone() ? "" : branchChip, prIn);
     const has = !!c.draft.trim() || c.attach.length > 0;  // a file alone is a message too
-    const label = stopped ? "Start and send ↑" : ["busy", "booting"].includes(a.state) ? "Queue ↑" : null;
+    // Claude's turn is over and only background work runs: a plain message goes straight in, like a normal send
+    const run = a.tasks.find((t) => t.state === "running");
+    const goesNow = turnOver(a) && !c.attach.length && c.cont && !c.resume && !c.newBranch
+      && (a.model || null) === (run.model || null) && (a.effort || null) === (run.effort || null);
+    const label = stopped ? "Start and send ↑" : goesNow ? null : ["busy", "booting"].includes(a.state) ? "Queue ↑" : null;
     // while a task runs, an empty box offers to stop it; once you type, or while you talk, the button queues your message
     const stop = a.state === "busy" && !has && !c.attach.length && !talking;
     const send = stop ? el("button", { class: "round send stop", title: "Stop this task", "aria-label": "Stop this task", onclick: () => interruptTask(a) }, stopIcon())
-      : label ? el("button", { class: "send-pill", onclick: sendMessage }, label) : el("button", { class: "round send", title: onTouch() ? "Send" : "Send (Enter)", "aria-label": "Send", onclick: sendMessage }, "↑");
+      : label ? el("button", { class: "send-pill", onclick: sendMessage }, label)
+      : el("button", { class: "round send", title: goesNow ? "Claude reads it now. Background work keeps running." : onTouch() ? "Send" : "Send (Enter)", "aria-label": "Send", onclick: sendMessage }, "↑");
     send.disabled = stop ? !!AV.interrupting : !has || AV.sending || a.state === "stopping";
     AV.c.send.replaceChildren(send);
     AV.c.mic.hidden = !STATE.speech?.enabled;
     AV.c.caption.textContent = composerCaption(recording, c.attach.length);
     AV.c.caption.hidden = !AV.c.caption.textContent;
   }
+}
+// The first-run row's project and sandbox chips open the sidebar's Move to project list and the header's sandbox popover
+function projectChip(a) {
+  const now = () => agentById(a.id) || a;
+  const b = el("button", { class: "chip", type: "button", title: "Move it to a project" },
+    el("span", { class: "ellipsis" }, projectName(a.project) || "No project"), " ", foldMark(true));
+  b.addEventListener("click", () => openPop(b, agentListMenu(now(), () => renameInHeader(now()), true), { width: 230, above: true, align: "left" }));
+  return b;
+}
+function sandboxRowChip(a) {
+  const b = el("button", { class: "chip ok-chip", type: "button", title: "Sandbox" }, isResearch(a) ? "Open web" : "Isolated");
+  b.addEventListener("click", () => openPop(b, sandboxPop(agentById(a.id) || a), { width: 320, above: true, align: "left" }));
+  return b;
 }
 // Only what matters for this message: where your voice goes, or where your files end up
 function composerCaption(recording, files) {
@@ -1573,9 +1908,16 @@ function fileToBase64(f) {
 function fileBody(f) {
   return /\.(md|markdown)$/i.test(f.path) ? el("div", { class: "card-body" }, renderMarkdown(f.content)) : el("pre", { class: "block flat" }, f.content);
 }
-const MODELS = [["", "Default", "What your plan gets"], ["opus", "Opus", "Most capable"], ["fable", "Fable", "If your plan includes it"],
-  ["sonnet", "Sonnet", "Fast and capable"], ["haiku", "Haiku", "Fastest"]];
-const EFFORTS = [["", "Default"], ["low", "Low"], ["medium", "Medium"], ["high", "High"], ["xhigh", "X-high"], ["max", "Max"]];
+// the aliases follow Claude Code's newest of each, so the versions here need updating when it moves on
+const MODELS = [["", "Default", "What your plan gets"], ["opus", "Opus 5.5", "Most capable"], ["fable", "Fable 5.2", "If your plan includes it"],
+  ["sonnet", "Sonnet 5.5", "Fast and capable"], ["haiku", "Haiku 5.5", "Fastest"]];
+const EFFORTS = [["", "Default"], ["low", "Low"], ["medium", "Medium"], ["high", "High"], ["xhigh", "Extra"], ["max", "Max"]];
+// Claude's models that the policy's availableModels lets agents use: all of them when it has none
+function claudeModels() {
+  const only = STATE?.available_models;
+  if (!only) return MODELS;
+  return [...MODELS.filter(([v]) => !v || only.includes(v)), ...only.filter((m) => !MODELS.some(([v]) => v === m)).map((m) => [m, m, ""])];
+}
 // Which conversation the next message goes into: the current one, a new one, or an earlier one.
 // Continued tasks share Claude's session id, so a conversation is the tasks with the same one.
 function conversationsOf(a) {
@@ -1658,25 +2000,23 @@ async function keepRunning(a) {
   catch (e) { toast(e.message, true); }
   SIGS.head = null; await loadState();
 }
-const foldedInModelPop = new Set();  // kept until the page reloads, so a section you folded stays folded
-function modelSection(key, head, ...body) {
-  const box = el("div", { class: "stack tight" }, ...body);
-  const mark = el("span", { class: "mp-fold" });
-  const toggle = el("button", { class: "mp-head", onclick: () => {
-    if (!foldedInModelPop.delete(key)) foldedInModelPop.add(key);
-    show();
-  } }, head, mark);
-  const show = () => {
-    const open = !foldedInModelPop.has(key);
-    box.hidden = !open;
-    toggle.setAttribute("aria-expanded", String(open));
-    mark.replaceChildren(foldMark(open));
-  };
-  show();
-  return el("div", { class: "stack tight" }, toggle, box);
+function openModelMenu(anchor, a, opts) {
+  const m = modelMenu(a);
+  const key = (e) => { if (m.key(e)) { e.preventDefault(); e.stopPropagation(); } };
+  let grow = null;
+  const onClose = () => { document.removeEventListener("keydown", key, true); grow?.disconnect(); };
+  if (!openPop(anchor, m.node, { ...opts, onClose })) return;
+  document.addEventListener("keydown", key, true);
+  // your models come in after it opened: it grows up from the chip instead of over it
+  if (opts?.above && !isPhone() && typeof ResizeObserver !== "undefined") {
+    const bottom = m.node.getBoundingClientRect().bottom;
+    grow = new ResizeObserver(() => { m.node.style.top = Math.max(8, bottom - m.node.offsetHeight) + "px"; });
+    grow.observe(m.node);
+  }
 }
-function modelPop(a) {
-  const local = !!a.model_server, claudeModel = local ? "" : (a.model || "");
+// Models with number keys, then Effort, which opens beside it (in place on a phone), then a model id of your own
+function modelMenu(a) {
+  const local = !!a.model_server, claudeModel = local ? "" : (a.model || ""), listed = claudeModels();
   const pick = async (v, server) => {
     if (!server && !(await leavingLocal(a))) return;
     try {
@@ -1685,35 +2025,64 @@ function modelPop(a) {
     } catch (e) { toast(e.message, true); return; }
     closePop(); await loadState();
   };
-  const row = (on, name, onclick, ...rest) => el("button", { class: "menu-item mp-row" + (on ? " on" : ""), onclick },
-    el("span", { class: "mp-name" }, name), ...rest, el("span", { class: "mp-check" }, on ? "✓" : ""));
-  // a model id of your own, behind a link: rarely needed
-  const custom = el("input", { class: "input mono grow", placeholder: "a model id, e.g. claude-opus-5-5", spellcheck: false,
-    value: local || MODELS.some(([v]) => v === claudeModel) ? "" : claudeModel });
+  const picks = [];  // what the number keys pick, in the order shown
+  const row = (on, name, onclick, title, ...rest) => {
+    picks.push(onclick);
+    return el("button", { class: "menu-item mp-row" + (on ? " on" : ""), title: title || null, onclick },
+      el("span", { class: "mp-name ellipsis" }, name), ...rest,
+      on ? el("span", { class: "mp-check" }, "✓") : el("span", { class: "mp-key" }, picks.length <= 9 ? String(picks.length) : ""));
+  };
+  const custom = el("input", { class: "input mono grow", placeholder: "A model id, such as claude-opus-5-5", spellcheck: false,
+    value: local || listed.some(([v]) => v === claudeModel) ? "" : claudeModel });
   custom.addEventListener("keydown", (e) => { if (e.key === "Enter") pick(custom.value.trim()); });
-  const other = el("div", { class: "row nowrap", hidden: !custom.value }, custom, el("button", { class: "btn small", onclick: () => pick(custom.value.trim()) }, "Use"));
-  const effort = seg(EFFORTS, a.effort || "", async (v) => {
-    try { await api("POST", `/api/agents/${a.id}/model`, { effort: v || null }); toast(v ? `${v[0].toUpperCase() + v.slice(1)} effort from the next message` : "Back to the default effort"); }
+  const other = el("div", { class: "row nowrap mp-custom", hidden: !custom.value }, custom, el("button", { class: "btn small", onclick: () => pick(custom.value.trim()) }, "Use"));
+  const setEffort = async (v) => {
+    closePop();
+    try { await api("POST", `/api/agents/${a.id}/model`, { effort: v || null }); toast(v ? `${labelOf(EFFORTS, v)} effort from the next message` : "Back to the default effort"); }
     catch (e) { toast(e.message, true); }
     await loadState();
-  }, "small wrap");
+  };
+  const sub = el("div", { class: "mp-sub", hidden: true },
+    el("button", { class: "menu-item mp-back", onclick: () => showSub(false) }, "‹ Effort"),
+    el("div", { class: "mp-about" }, "Higher effort means more thorough answers, but they take longer and cost more."),
+    ...EFFORTS.map(([v, label]) => el("button", { class: "menu-item mp-row" + ((a.effort || "") === v ? " on" : ""), onclick: () => setEffort(v) },
+      el("span", { class: "mp-name" }, label),
+      v === "medium" ? el("span", { class: "mp-tag" }, "Recommended") : v === "max" ? el("span", { class: "mp-warn" }, "Uses many more tokens") : "",
+      el("span", { class: "grow" }), el("span", { class: "mp-check" }, (a.effort || "") === v ? "✓" : ""))),
+    local ? el("div", { class: "muted small hint" }, "Claude Code sends high unless you pick one. Test in Settings → Local models says which ones your model takes.") : "");
+  const effortRow = el("button", { class: "menu-item mp-effort", "aria-expanded": "false", onclick: () => showSub(sub.hidden) },
+    el("span", { class: "grow" }, "Effort"), el("span", { class: "mp-val" }, labelOf(EFFORTS, a.effort || "")), el("span", { class: "mp-chev", "aria-hidden": "true" }, "›"));
   const servers = STATE.model_servers || [];
-  return el("div", { class: "stack tight model-pop" },
-    el("div", { class: "row tight" }, el("strong", { class: "mp-title" }, "Model"), el("span", { class: "muted" }, a.name)),
-    modelSection("cloud", el("span", { class: "mp-sec label grow" }, "Cloud"),
-      ...MODELS.map(([v, label, desc]) => row(!local && claudeModel === v, label, () => pick(v), el("span", { class: "muted small grow ellipsis" }, desc))),
-      other.hidden ? el("button", { class: "link small mp-other", onclick: (e) => { other.hidden = false; e.target.remove(); custom.focus(); } }, "Other model id…") : "",
-      other),
+  const main = el("div", { class: "stack0 mp-main" },
+    ...listed.map(([v, label, desc]) => row(!local && claudeModel === v, v ? label : "Default model", () => pick(v), desc)),
     servers.length ? localModels(a, servers, row, pick) : isOwner() ? el("button", { class: "link small mp-other", onclick: () => { closePop(); openSettings("models"); } },
       "Use a model you run yourself: add its server in Settings → Local models") : "",
+    el("div", { class: "sep" }), effortRow, el("div", { class: "sep" }),
+    // a model id of your own is rarely needed, and the policy's list leaves no room for one
+    STATE.available_models ? "" : el("button", { class: "menu-item", onclick: () => { other.hidden = !other.hidden; if (!other.hidden) custom.focus(); } }, "More models…"),
+    other,
     // Claude Code loads MCP tools only when needed on Claude's models, but sends all of them with every message on yours
     local && (a.mcp || []).length ? el("div", { class: "note-box warn small pretty" },
       `On your own models, every MCP server sends all its tools with every message (${a.mcp.join(", ")}). `
       + "One with many tools can fill the context by itself. Turn off the ones this agent doesn't need under MCP.") : "",
-    el("div", { class: "sep" }),
-    modelSection("effort", el("span", { class: "row tight grow" }, el("strong", {}, "Effort"), el("span", { class: "muted small" }, "how much it thinks first")), effort,
-      local ? el("div", { class: "muted small hint" }, "Claude Code sends high unless you pick one. Test in Settings → Local models says which ones your model takes.") : ""),
     el("div", { class: "muted small hint" }, "Applies from the next message. A running task keeps its model."));
+  const node = el("div", { class: "model-pop" }, main, sub);
+  // beside the menu on a desktop, on the left when the right has no room; in its place in a phone's sheet
+  function showSub(open) {
+    sub.hidden = !open;
+    main.hidden = open && isPhone();
+    effortRow.setAttribute("aria-expanded", String(open));
+    const r = open && !isPhone() ? node.getBoundingClientRect?.() : null;
+    if (r) sub.classList.toggle("flip", r.right + 330 > window.innerWidth);
+  }
+  const key = (e) => {
+    if (!sub.hidden && (e.key === "Escape" || e.key === "ArrowLeft")) { showSub(false); return true; }
+    if (!sub.hidden || !/^[1-9]$/.test(e.key) || e.ctrlKey || e.metaKey || e.altKey || typingField(e.target)) return false;
+    const fn = picks[e.key - 1];
+    fn?.();
+    return !!fn;
+  };
+  return { node, key };
 }
 // From a local model to Claude's: continuing the conversation sends all of it, and what the agent read
 // in your files with it, to Anthropic.  Asked once, when the conversation the next message goes into
@@ -1732,7 +2101,7 @@ async function leavingLocal(a) {
   return how !== null;
 }
 // The models of your model servers, asked when the menu opens (the panel keeps the list a minute).
-// One "Local" group, each model with its server's name. A server that's offline is left out, unless
+// One "Your models" group, each model with its server's name. A server that's offline is left out, unless
 // the agent's model is on it.
 function localModels(a, servers, row, pick) {
   const box = el("div", { class: "stack tight" }, el("span", { class: "muted small" }, "Asking your model servers…"));
@@ -1740,13 +2109,13 @@ function localModels(a, servers, row, pick) {
     const rows = servers.flatMap((name) => {
       const got = r.servers?.[name] || { models: [], error: "not in Settings any more" }, small = got.small || {};
       if (got.error) {
-        return a.model_server === name ? [row(true, a.model, () => {}, el("span", { class: "dim small grow" }, name), el("span", { class: "err small", title: `Can't list its models: ${got.error}` }, "Offline"))] : [];
+        return a.model_server === name ? [row(true, a.model, () => {}, a.model, el("span", { class: "dim small grow" }, name), el("span", { class: "err small", title: `Can't list its models: ${got.error}` }, "Offline"))] : [];
       }
-      return got.models.map((m) => row(a.model_server === name && a.model === m, m, () => pick(m, name), el("span", { class: "dim small grow" }, name),
+      return got.models.map((m) => row(a.model_server === name && a.model === m, m, () => pick(m, name), m, el("span", { class: "dim small grow" }, name),
         small[m] ? el("span", { class: "warn small", title: "Too little for an agent. See Settings → Local models." }, `${Math.round(small[m] / 1024)}k context`) : ""));
     });
-    box.replaceChildren(modelSection("local", el("span", { class: "mp-sec label grow" }, "Local"),
-      rows.length ? el("div", { class: "stack0 model-list" }, ...rows) : el("span", { class: "muted small" }, "None of your model servers answer right now.")));
+    box.replaceChildren(el("div", { class: "mp-sec" }, "Your models"),
+      rows.length ? el("div", { class: "stack0 model-list" }, ...rows) : el("span", { class: "muted small" }, "None of your model servers answer right now."));
   }).catch((e) => box.replaceChildren(el("span", { class: "err" }, e.message)));
   return box;
 }
@@ -1806,6 +2175,8 @@ async function acceptPluginCommand(name, sha256) {
   await loadState();
 }
 // the same switches in the MCP popover by the message box and on the Sandbox tab
+// A server that signs in with OAuth: its state, as [words, class].  The tokens never leave the PC.
+const mcpOauthWords = (st) => (st === "signed-in" ? ["Signed in · refreshes itself", "ok"] : st === "needs-sign-in" ? ["Needs sign-in", "warn"] : ["Not signed in", "warn"]);
 function mcpControls(a, after = () => {}) {
   const lib = STATE.mcp_servers || {}, box = [];
   if (isResearch(a)) box.push(el("div", { class: "note-box warn" }, "This agent browses the open web, so any MCP key you give it is exposed to that risk."));
@@ -1815,7 +2186,8 @@ function mcpControls(a, after = () => {}) {
     const on = (a.mcp || []).includes(n);
     const st = el("span", { class: "muted" });
     statusBox[n] = st;
-    if (!isOwner() && info.secrets.length) st.textContent = "Keys are set on your PC";
+    if (info.oauth) [st.textContent, st.className] = mcpOauthWords(info.oauth);
+    else if (!isOwner() && info.secrets.length) st.textContent = "Keys are set on your PC";
     box.push(el("div", { class: "row nowrap" },
       el("div", { class: "grow stack tight" }, el("strong", {}, n),
         el("span", { class: "muted" }, [info.type + (info.hosts.length ? " to " + info.hosts.join(", ") : ""), info.secrets.length ? "needs " + info.secrets.join(", ") : ""].filter(Boolean).join(", ")), st),
@@ -1827,6 +2199,7 @@ function mcpControls(a, after = () => {}) {
   settings.then((s) => {
     if (!s) return;
     for (const [n, info] of Object.entries(lib)) {
+      if (info.oauth) continue;
       const missing = info.secrets.filter((v) => (s.secrets["mcp:" + v] || "missing").includes("missing"));
       statusBox[n].textContent = !info.secrets.length ? "" : missing.length ? `Will ask for ${missing.join(", ")}` : `${info.secrets.join(", ")} set`;
       statusBox[n].className = !missing.length ? "ok" : "warn";
@@ -1913,49 +2286,139 @@ async function moveUp(a, t) {
   catch (e) { toast(e.message, true); }
   await loadState();
 }
-function taskRow(a, t, first) {
-  const open = TASK_OPEN.has(t.id), [label, cls] = taskStatus(t);
-  const text = open && MSG_OPEN[t.id] !== undefined ? MSG_OPEN[t.id] : t.instructions;
-  const long = t.full_message || text.length > 180 || text.split("\n").length > 3;
+function taskChip(t) {  // [words, class] for the chip on its card
+  if (t.state === "queued") return ["Queued", ""];
+  if (t.state === "running") return ["Running", "run"];
+  if (t.state === "cancelled") return ["Cancelled", ""];
+  if (t.state === "delivered") return ["Delivered", t.lost ? "warn" : "ok"];
+  if (t.time_limit_stop) return ["Not sent", "warn"];
+  if (t.state === "interrupted" && !t.timed_out && t.agent_rc !== -9) return ["Stopped", t.by_you ? "" : "warn"];
+  if (t.timed_out || t.agent_rc === -9) return ["Stopped", "warn"];
+  if (t.state === "done" && !t.error && !t.agent_rc) return ["Done", "ok"];
+  return ["Failed", "err"];
+}
+const TAG_OF = { ok: "ok", err: "err", warn: "warn", run: "accent" };
+function taskTags(t) {  // [words, class, tooltip]
+  return [t.backlog && ["Backlog", "accent", "From the backlog's Do now"], t.schedule && [`Scheduled: ${t.schedule}`, "lavender"],
+    t.from_agent && [`From ${agentName(t.from_agent)}`, ""], t.state === "delivered" && ["Sent into a task", "", `Sent into task ${t.into} while it ran`]].filter(Boolean);
+}
+// A Do now message shows the item's own text, without what the panel wrapped around it
+function taskText(t, text) {
+  if (!t.backlog) return text;
+  const head = `Backlog item ${t.backlog}: `;
+  return (text.startsWith(head) ? text.slice(head.length) : text).replace(`\n\nWhen it's done, write ${t.backlog} as one line to ~/outbox/backlog-done.md.`, "");
+}
+const TITLE_MAX = 120;
+function taskTitle(text) {  // its first sentence, or its first line
+  const line = text.split("\n").find((l) => l.trim())?.trim() || "";
+  const first = (line.match(/^.*?[.?!](?=\s|$)/) || [line])[0];
+  return first.length > TITLE_MAX ? first.slice(0, TITLE_MAX - 1).trimEnd() + "…" : first;
+}
+function taskSecs(t, ms) {
+  if (t.started && t.finished) return Math.max(0, Math.round((Date.parse(t.finished) - Date.parse(t.started)) / 1000));
+  return ms > 0 ? Math.round(ms / 1000) : null;
+}
+const fmtLength = (s) => (s < 60 ? `${s} s` : s < 3600 ? `${Math.floor(s / 60)} min`
+  : `${Math.floor(s / 3600)} h` + (Math.floor(s % 3600 / 60) ? ` ${Math.floor(s % 3600 / 60)} min` : ""));
+function taskPr(a, t, phone) {
+  const n = t.pr.match(/\/pull\/(\d+)$/), words = n ? `PR #${n[1]}` : "PR";
+  if (!t.pr.startsWith("https://github.com/")) return el("span", {}, words);
+  const ci = t.pr === a.pr ? CI[a.pr_ci] || ["off", ""] : null;  // checks are known for the agent's current PR only
+  return el("a", { class: "pr-chip", href: t.pr, target: "_blank", rel: "noopener noreferrer", title: `${words}${ci?.[1] ? `, ${ci[1]}` : ""}. Open it on GitHub.` },
+    ci ? el("span", { class: "st-dot " + ci[0], "aria-hidden": "true" }) : "", words, ci?.[1] && !phone ? el("span", { class: "dim" }, ci[1]) : "");
+}
+const runsAgain = (t) => !["queued", "running"].includes(t.state) && !t.attach;
+const showsLog = (t) => ["err", "warn"].includes(taskChip(t)[1]);
+const inChat = (t) => !!t.attach || (t.state === "delivered" ? !!t.into : !["queued", "cancelled"].includes(t.state));
+// The chat draws the newest messages only: all of them, when the task is further back
+function openInChat(a, t) {
+  const key = "t" + (t.state === "delivered" ? t.into : t.id);
+  const node = () => AV?.chat?.querySelector(`[data-ck="${CSS.escape(key)}"]`);
+  switchTab("chat");
+  if (!node()) { CHAT_TASKS[a.id] = a.tasks.length; SIGS.chat = null; renderChat(agentById(a.id) || a); }
+  node()?.scrollIntoView({ block: "start" });
+}
+function taskMenu(a, t, first) {
+  const item = (label, fn, cls = "", enabled = true) => el("button", { class: "menu-item " + cls, role: "menuitem", disabled: !enabled,
+    onclick: () => { closePop(); fn(); } }, label);
+  const items = [];
+  if (t.state === "queued") {
+    if (!t.attach) items.push(item("Send now", () => sendNow(a, t)));
+    items.push(item("Move up", () => moveUp(a, t), "", !first), item("Remove from queue", () => removeQueued(a, t), "danger"));
+  }
+  if (runsAgain(t)) items.push(item("Run again", () => runAgain(a, t)));
+  if (inChat(t)) items.push(item("Open in chat", () => openInChat(a, t)));
+  if (showsLog(t)) items.push(item("Show log", () => switchTab("logs")));
+  return items.length ? el("div", { class: "menu", role: "menu" }, ...items) : null;
+}
+function taskRow(a, t, first, nums = {}) {
+  const open = TASK_OPEN.has(t.id), [label, cls] = taskChip(t), phone = isPhone();
+  const whole = taskText(t, open && MSG_OPEN[t.id] !== undefined ? MSG_OPEN[t.id] : t.instructions);
+  const title = taskTitle(whole), long = !!t.full_message || title !== whole.trim();
   const toggle = async () => {
     if (!open) { try { await wholeText(a, t); } catch (e) { toast(e.message, true); return; } }
     if (open) TASK_OPEN.delete(t.id); else TASK_OPEN.add(t.id);
     SIGS.tasks = null; renderTasks(agentById(a.id) || a);
   };
-  const prn = (t.pr || "").match(/\/pull\/(\d+)$/);
-  return el("div", { class: "task-row" }, el("span", { class: "when" }, (t.created || "").slice(11, 16)),
-    el("div", { class: "stack tight task-body" },
-      el("div", { class: "task-text" + (open ? "" : " clamp") }, text),
-      el("div", { class: "task-meta" },
-        el("span", { class: cls + " task-state" }, label),
-        t.attachments?.length ? el("span", { class: "muted ellipsis" }, "Attached " + t.attachments.join(", ")) : "",
-        t.branch && a.branch && t.branch !== a.branch ? el("span", { class: "mono muted" }, t.branch) : "",
-        t.pr ? ghLink(t.pr, prn ? `PR #${prn[1]}` : "PR") : "",
-        long ? el("button", { class: "link", "aria-expanded": String(open), onclick: toggle }, open ? "Show less" : "Show more") : "",
-        el("span", { class: "grow" }),
-        t.state === "queued" ? el("span", { class: "task-acts" },
-          isOwner() ? el("button", { class: "link quiet", disabled: first, onclick: () => moveUp(a, t) }, "Move up") : "",
-          el("button", { class: "link quiet danger-hover", onclick: () => removeQueued(a, t) }, "Remove"))
-        : t.state !== "running" && !t.attach ? el("button", { class: "link quiet", onclick: () => runAgain(a, t) }, "Run again") : "")));
+  const why = label === "Failed" ? failReason(t) : cls === "warn" || label === "Stopped" ? taskStatus(t)[0] : "";
+  const when = (t.created || "").slice(11, 16), n = nums[t.id] || {}, secs = taskSecs(t, n.ms), files = t.attachments || [];
+  const tags = taskTags(t).map(([words, c, tip]) => el("span", { class: "tag task-tag " + c, title: tip || "" }, words));
+  const more = taskMenu(a, t, first) ? el("button", { class: "icon-btn task-more", type: "button", title: "More", "aria-label": `Actions for the task at ${when}`, "aria-haspopup": "menu" }, "···") : "";
+  if (more) more.addEventListener("click", () => {
+    const now = agentById(a.id) || a;
+    openPop(more, taskMenu(now, now.tasks.find((x) => x.id === t.id) || t, first), { width: 220 });
+  });
+  return el("div", { class: "tc" + (phone ? " m" : "") },
+    el("div", { class: "tc-top" },
+      open ? el("div", { class: "task-text grow" }, whole)
+        : long ? el("button", { class: "task-title", type: "button", "aria-expanded": "false", onclick: toggle }, title) : el("span", { class: "task-title" }, title),
+      phone ? "" : tags, el("span", { class: "grow" }),
+      el("span", { class: "tag task-chip " + (TAG_OF[cls] || "") }, cls === "run" ? stateIcon("running") : el("span", { class: "st-dot " + cls, "aria-hidden": "true" }), label),
+      phone ? more : ""),
+    why ? el("div", { class: "small pretty tc-why " + (cls || "muted") + (open ? "" : " clamp2") }, why) : "",
+    el("div", { class: "tc-meta" },
+      el("span", { class: "mono" }, when), phone ? tags : "",
+      secs !== null ? el("span", {}, fmtLength(secs)) : "",
+      t.tokens ? el("span", {}, `${fmtTokens(t.tokens.in + t.tokens.out)} tokens`) : "",
+      t.checkins ? el("span", {}, `${t.checkins} check-in${t.checkins === 1 ? "" : "s"}`) : "",
+      n.diffs ? el("span", { class: "dstat", title: `${plural(n.add, "line")} added, ${n.del} removed` },
+        el("span", { class: "add" }, `+${n.add}`), el("span", { class: "del" }, `-${n.del}`)) : "",
+      t.pr ? taskPr(a, t, phone) : "",
+      files.length ? el("span", { class: "ellipsis", title: files.join(", ") }, plural(files.length, "attached file")) : "",
+      t.branch && a.branch && t.branch !== a.branch ? el("span", { class: "mono ellipsis" }, t.branch) : "",
+      el("span", { class: "grow" }),
+      long ? el("button", { class: "link quiet", "aria-expanded": String(open), onclick: toggle }, open ? "Show less" : "Show more") : "",
+      !phone && showsLog(t) ? el("button", { class: "btn small ghost", onclick: () => switchTab("logs") }, "Show log") : "",
+      !phone && runsAgain(t) ? el("button", { class: "btn small ghost task-again", onclick: () => runAgain(a, t) }, "Run again") : "",
+      phone ? "" : more));
 }
-function taskGroup(title, sub, rows) {
-  return el("section", { class: "task-group" }, el("div", { class: "sec-head" }, el("span", { class: "sec-title" }, title), sub ? el("span", { class: "sec-sub" }, sub) : ""),
-    el("div", { class: "task-list" }, rows));
+function taskGroup(title, sub, cards, tip) {
+  return el("section", { class: "task-group" },
+    el("div", { class: "task-day" }, el("span", {}, title, tip || ""), el("span", { class: "rule" }), sub ? el("span", { class: "dim small" }, sub) : ""),
+    el("div", { class: "task-cards" }, cards));
+}
+let TASK_FILTER = "all";
+const TASK_FILTERS = [["all", "All", () => true], ["failed", "Failed", (t) => ["err", "warn"].includes(taskChip(t)[1])],
+  ["scheduled", "Scheduled", (t) => !!t.schedule], ["delivered", "Delivered", (t) => t.state === "delivered"]];
+const timesTip = (a) => infoTip(a.repo && a.branch ? `Times are in UTC. Tasks run on ${a.branch} unless the task says otherwise.` : "Times are in UTC.");
+function taskFilters(a) {  // on a phone the (i) goes next to the first heading: the chips fill the line
+  return el("div", { class: "task-filters" },
+    TASK_FILTERS.map(([key, label, keep]) => el("button", { class: "chip" + (TASK_FILTER === key ? " on" : ""), type: "button", "aria-pressed": String(TASK_FILTER === key),
+      onclick: () => { TASK_FILTER = key; renderTasks(agentById(a.id) || a); } }, label, el("span", { class: "chip-n" }, String(a.tasks.filter(keep).length)))),
+    isPhone() ? "" : [el("span", { class: "grow" }), el("span", { class: "dim small nowrap" }, "Times in UTC", timesTip(a))]);
 }
 function renderTasks(a) {
-  const today = new Date().toISOString().slice(0, 10);
-  if (!changed("tasks", [a.id, a.tasks, a.queue, a.branch, a.repo, isOwner(), [...TASK_OPEN], today])) return;
+  const today = new Date().toISOString().slice(0, 10), nums = chatNumbers(a);
+  if (!changed("tasks", [a.id, a.tasks, a.queue, a.branch, a.repo, a.pr, a.pr_ci, isOwner(), isPhone(), [...TASK_OPEN], TASK_FILTER, nums, today])) return;
   if (!a.tasks.length) { AV.pane.replaceChildren(el("div", { class: "dashed-empty" }, "No tasks yet. Send a message in Chat to start one.")); return; }
-  const { running, queued, days } = taskGroups(a), parts = [];
-  parts.push(el("div", { class: "note-line" }, a.repo && a.branch ? `Times in UTC. Branch ${a.branch} unless noted.` : "Times in UTC."));
-  if (running.length) parts.push(taskGroup("Running", running[0].started ? `since ${running[0].started.slice(11, 16)}` : "", running.map((t) => taskRow(a, t))));
+  const [, label, keep] = TASK_FILTERS.find((f) => f[0] === TASK_FILTER) || TASK_FILTERS[0];
+  const shown = a.tasks.filter(keep), { running, queued, days } = taskGroups({ ...a, tasks: shown }), parts = [taskFilters(a)];
+  const card = (t, i) => taskRow(a, t, i === 0, nums), tip = () => (isPhone() && parts.length === 1 ? timesTip(a) : "");
+  if (!shown.length) parts.push(el("div", { class: "dashed-empty" }, `No ${label.toLowerCase()} tasks.`));
+  if (running.length) parts.push(taskGroup("Running", running[0].started ? `since ${running[0].started.slice(11, 16)}` : "", running.map((t) => card(t)), tip()));
   if (queued.length) parts.push(taskGroup("Up next", `${queued.length} message${queued.length === 1 ? " runs" : "s run"} in this order after the current task`,
-    queued.map((t, i) => taskRow(a, t, i === 0))));
-  for (const d of days) {
-    const nKilled = d.tasks.filter((t) => t.agent_rc === -9 || t.timed_out).length;
-    parts.push(taskGroup(dayLabel(d.day), `${d.tasks.length} task${d.tasks.length === 1 ? "" : "s"}` + (nKilled ? `, ${nKilled} killed` : ""),
-      paged(`tasks:${a.id}:${d.day}`, d.tasks, (t) => taskRow(a, t), { step: 20 })));
-  }
+    queued.map(card), tip()));
+  for (const d of days) parts.push(taskGroup(dayLabel(d.day), plural(d.tasks.length, "task"), paged(`tasks:${a.id}:${d.day}`, d.tasks, (t) => card(t), { step: 20 }), tip()));
   AV.pane.replaceChildren(...parts);
 }
 
@@ -1980,7 +2443,7 @@ const EXPORT_WHAT = { repo: "The repository checkout, without .git,", scratch: "
 function renderFiles(a) {
   const up = a.running && ["ready", "busy"].includes(a.state);
   if (changed("files", [a.id, a.profile, a.repo, up, STATE.repos, isPhone()])) {
-    const exp = !isOwner() ? el("span", { class: "muted small nowrap" }, "Export: only on your PC")
+    const exp = !isOwner() ? el("span", { class: "muted small nowrap" }, "Export is for your PC")
       : el("button", { class: "btn small primary", "aria-haspopup": "dialog", onclick: () => openPop(exp, exportPop(agentById(a.id) || a), { width: 360 }) },
         isPhone() ? "Export" : "Export…");
     const attach = el("button", { class: "btn small accent", onclick: () => up ? attachDialog(agentById(a.id) || a, attach) : toast("Start the agent first. The files are inside its VM.", true) },
@@ -1989,7 +2452,7 @@ function renderFiles(a) {
       isPhone() ? el("span", { class: "grow muted" }, "No repository yet. Attach one to put these files on a branch.")
         : el("div", { class: "grow stack none-gap" }, el("span", {}, "No repository yet"),
           el("span", { class: "muted" }, "These files live in ~/scratch. Attach a repository to put them on a branch with a draft PR. The conversation carries on.")),
-      attach) : ""));
+      attach) : "", isOwner() ? (anchor, item) => openPop(anchor, exportPop(agentById(a.id) || a, item), { width: 360 }) : null));
   }
   if (!changed("exports", [a.id, a.exports])) return;
   for (const e of a.exports || []) {  // say once when an export you watched finishes, and what was left out
@@ -1997,17 +2460,17 @@ function renderFiles(a) {
     EXPORTS_SEEN[e.id] = e.state;
   }
 }
-// Copies what the browser shows (its source) into a new folder on this PC
-function exportPop(a) {
-  const up = a.running && ["ready", "busy"].includes(a.state), what = FB.what;
-  const parts = [el("div", { class: "stack none-gap" }, el("span", { class: "title" }, "Copy to this machine"),
+// Copies what the browser shows (its source), or one file or folder of it (item), into a new folder on this PC
+function exportPop(a, item) {
+  const up = a.running && ["ready", "busy"].includes(a.state), what = item ? item.what : FB.what;
+  const parts = [item ? exportTitle(a, item) : el("div", { class: "stack none-gap" }, el("span", { class: "title" }, "Copy to this machine"),
     el("span", { class: "muted small" }, `${EXPORT_WHAT[what]} into a new subfolder.`))];
   if (isOwner()) {
     const dest = el("input", { class: "input mono", placeholder: "/home/you/agent-exports", value: AV.dest || a.export_dest || "", spellcheck: false, "aria-label": "Host folder" });
     dest.addEventListener("input", () => { AV.dest = dest.value; });
     const go_ = el("button", { class: "btn primary", disabled: !up, onclick: async () => {
       try {
-        const r = await api("POST", `/api/agents/${a.id}/export`, { what, dest: dest.value.trim() });
+        const r = await api("POST", `/api/agents/${a.id}/export`, { what, dest: dest.value.trim(), ...(item ? { path: item.path } : {}) });
         EXPORTS_SEEN[r.export.id] = "running";  // a quick export may be done before the next refresh
         toast("Export started");
         closePop();
@@ -2017,7 +2480,7 @@ function exportPop(a) {
     parts.push(dest, el("div", { class: "small pretty " + (up ? "muted" : "warn") }, up
       ? "Copies into a new subfolder. Nothing is overwritten, links are dropped and nothing is marked executable. The files are agent-made: look before you run any of them."
       : "Start the agent to export. The files are inside its VM."), go_);
-    if (["ephemeral", "memory"].includes(a.mode) && !isResearch(a)) {  // its disk goes when it stops
+    if (!item && ["ephemeral", "memory"].includes(a.mode) && !isResearch(a)) {  // its disk goes when it stops
       const keep = sw(!!a.keep_outbox, async (on, b) => {
         try {
           await api("POST", `/api/agents/${a.id}/keep-outbox`, { dest: on ? dest.value.trim() : null });
@@ -2035,11 +2498,23 @@ function exportPop(a) {
   if (list.length) parts.push(el("div", { class: "muted small" }, "Recent exports"), el("div", { class: "list-card" },
     paged("exports:" + a.id, list, (e) => el("div", { class: "export-row" },
       el("div", { class: "row nowrap" }, el("span", { class: { running: "s-booting", done: "s-ready", failed: "s-failed" }[e.state] }, e.state === "running" ? "copying" : e.state),
-        el("span", { class: "muted small grow ellipsis" }, `${fmtTime(e.created)} · ${e.what}`),
+        el("span", { class: "muted small grow ellipsis", title: exportSource(e) }, `${fmtTime(e.created)} · ${exportSource(e)}`),
         el("span", { class: "muted small nowrap" }, e.files !== undefined ? `${plural(e.files, "file")}, ${fmtBytes(e.bytes)}` : "")),
       el("span", { class: "mono small fg-3 ellipsis", title: e.path || e.dest }, e.path || e.dest),
       e.error ? el("span", { class: "err small" }, e.error) : "", e.left_out ? el("span", { class: "warn small" }, leftOut(e.left_out)) : ""), { step: 5 })));
   return el("div", { class: "stack tight export-pop" }, parts);
+}
+const exportSource = (e) => e.what + (e.subpath ? "/" + e.subpath : "");
+// "Export outbox/renders (14 files, 38 MB)": a folder's size only when the listing knows all of it (no subfolders)
+function exportTitle(a, item) {
+  const label = `Export ${exportSource({ what: item.what, subpath: item.path })}`;
+  const t = el("span", { class: "title ellipsis", title: label }, item.kind === "file" ? `${label} (${fmtBytes(item.size)})` : label);
+  if (item.kind === "dir") api("GET", `/api/agents/${a.id}/files?what=${item.what}&path=${encodeURIComponent(item.path)}`).then((r) => {
+    const files = r.entries.filter((e) => e.kind === "file");
+    if (!r.truncated && !r.entries.some((e) => e.kind === "dir"))
+      t.textContent = `${label} (${plural(files.length, "file")}, ${fmtBytes(files.reduce((n, e) => n + e.size, 0))})`;
+  }).catch(() => {});
+  return t;
 }
 // Pick an empty repository the token can push to. GitHub says which ones are (from your PC);
 // a paired phone gets the configured list unchecked, and the panel checks the pick either way.
@@ -2072,7 +2547,7 @@ function attachDialog(a, anchor) {
       el("div", { class: "muted small pretty" }, "The scratch files go onto a new branch on top of the default branch, with a draft PR. Use an empty repository with a README.")),
     rows,
     el("div", { class: "modal-pad muted small" }, "Don't see it? Give the bot token access on GitHub, then ",
-      isOwner() ? el("button", { class: "link", onclick: () => { close(); openSettings("github"); } }, "refresh in Settings → GitHub access") : "refresh in Settings → GitHub access on your PC", "."),
+      isOwner() ? el("button", { class: "link", onclick: () => { close(); openSettings("github"); } }, "refresh in Settings → GitHub access") : "refresh the list in Settings → GitHub access on your PC", "."),
     el("div", { class: "modal-pad" }, title),
     el("div", { class: "actions modal-foot" }, el("button", { class: "btn ghost", onclick: close }, "Cancel"), go_)];
   if (sheet) openPop(anchor, el("div", { class: "stack tight attach-sheet", role: "dialog", "aria-label": `Attach a repository to ${a.name}` }, parts));
@@ -2187,9 +2662,9 @@ function renderResearch(a) {
   const researchers = STATE.agents_list.filter(isResearch);
   const ex = EXTRA[a.id] || { deliveries: [] };
   if (!changed("research", [a.id, a.research_agent, a.research_auto, a.requests, ex.deliveries, researchers.map((x) => [x.id, x.name]), AV.viewer,
-    a.yolo_rounds, a.yolo_paused, STATE.yolo_rounds, AV.reqView])) return;
+    a.yolo_rounds, a.yolo_paused, STATE.yolo_rounds, AV.reqView, (a.handoffs || []).map((h) => [h.id, h.state, h.auto, agentName(h.to)])])) return;
   const f = document.activeElement, typing = f && f === AV.round?.input;
-  const sel = el("select", { class: "select", "aria-label": "Answered by" }, el("option", { value: "" }, "(none)"), researchers.map((r) => el("option", { value: r.id }, r.name)));
+  const sel = el("select", { class: "select", "aria-label": "Answered by" }, el("option", { value: "" }, "None"), researchers.map((r) => el("option", { value: r.id }, r.name)));
   sel.value = a.research_agent || "";
   const save = (auto) => api("POST", `/api/agents/${a.id}/link`, { research_agent: sel.value || null, auto })
     .then(loadState).catch((e) => toast(e.message, true));
@@ -2227,6 +2702,8 @@ function renderResearch(a) {
         el("span", { class: "grow" }), el("span", { class: "muted" }, ago(r.created))),
       el("div", { class: "pretty" }, r.text.slice(0, 4000)), r.error ? el("div", { class: "err" }, r.error) : "", acts.childElementCount ? acts : "");
   }, { step: 10 }));
+  if (a.handoffs?.length) main.push(el("span", { class: "sec-title" }, "Handoffs"),
+    ...paged(`handoffs:${a.id}`, [...a.handoffs].reverse(), (h) => handoffRow(a, h), { step: 10 }));
   const side = [el("span", { class: "sec-title" }, "Settings"), el("div", { class: "card set-card" + (a.research_auto ? " yolo-on" : "") },
     el("div", { class: "set-row stack-row" }, el("div", { class: "stack none-gap" }, el("span", { class: "title" }, "Answered by"),
       el("span", { class: "desc" }, a.research_agent ? "Web questions from this agent are answered by a separate open-web VM." : researchers.length ? "Pick a research agent to let this agent ask for web research." : "Create a research agent (New agent → Research) to let this agent ask for web research.")), sel),
@@ -2236,6 +2713,87 @@ function renderResearch(a) {
   AV.pane.replaceChildren(el("div", { class: "two-cols" }, el("div", { class: "col-main" }, main), el("div", { class: "col-side" }, side)),
     AV.viewer ? findingsViewer(...AV.viewer) : "");
   if (typing) AV.round.input.focus({ preventScroll: true });
+}
+// Files this agent asked to send another agent, and its replies to ones it got
+const HANDOFF_TAG = { waiting: "warn", sending: "warn", sent: "ok", replied: "ok" };
+function handoffRow(a, h) {
+  const state = h.state === "sending" ? "waiting" : h.state === "sent" && h.auto ? "sent (no review)" : h.state;
+  return el("div", { class: "card stack tight" },
+    el("div", { class: "row" }, el("strong", {}, h.kind === "reply" ? `Reply to ${agentName(h.to)}` : `To ${agentName(h.to)}`),
+      el("span", { class: "tag " + (HANDOFF_TAG[h.state] || "") }, state), el("span", { class: "grow" }), el("span", { class: "muted" }, ago(h.created))),
+    h.why ? el("div", { class: "pretty" }, h.why) : "",
+    el("div", { class: "muted small ellipsis" }, h.files.map((f) => f.path).join(", ")),
+    state === "waiting" ? el("div", { class: "row" }, el("button", { class: "btn small", onclick: () => review(`hand:${a.id}:${h.id}`) }, "Review")) : "");
+}
+// ---- backlog: work you plan for this agent. Only you send it an item, and only you close one ----
+const BACKLOG_DONE_OPEN = new Set();  // agents whose done items you unfolded, kept across redraws
+const backlogLive = (a) => (a.backlog || []).filter((n) => n.state === "open" || n.state === "doing").sort((x, y) => (x.state === "doing" ? 0 : 1) - (y.state === "doing" ? 0 : 1));
+function renderBacklog(a) {
+  if (!changed("backlog", [a.id, a.profile, a.name, a.backlog, a.backlog_pending, isOwner(), a.state, a.running])) return;
+  const f = document.activeElement;
+  if (f?.matches?.("textarea") && AV.pane.contains(f)) { SIGS.backlog = null; return; }  // not while you edit a suggestion
+  if (isResearch(a)) { AV.pane.replaceChildren(el("div", { class: "dashed-empty" }, "Research agents have no backlog.")); return; }
+  const owner = isOwner(), typing = f && f === AV.backlogIn?.input;
+  if (AV.backlogIn?.id !== a.id) {  // kept across redraws, so what you type stays
+    const input = el("input", { class: "input bare grow", placeholder: "Add an item", maxlength: 500, "aria-label": "New backlog item" });
+    const add = async () => {
+      const text = input.value;
+      if (!text.trim()) return;
+      input.value = "";
+      if (!(await backlogAction(a, null, "add", { text }, "Added to the backlog"))) input.value = text;
+    };
+    input.addEventListener("keydown", (e) => { if (e.key === "Enter") add(); });
+    AV.backlogIn = { id: a.id, input, add };
+  }
+  const pending = owner ? (a.backlog_pending || []).map((n) => suggestion(n, "Suggested backlog item", "Add to backlog",
+    (action, body) => backlogAction(a, n.id, action, body, action === "approve" ? "Added to the backlog" : "Dismissed"))) : [];
+  AV.pane.replaceChildren(el("div", { class: "stack" },
+    el("span", { class: "sec-title" }, "Backlog"),
+    el("span", { class: "muted small pretty" }, owner ? `Work you plan for ${a.name}. Do now sends an item as its next message.` : "Changed on your PC."),
+    owner ? el("div", { class: "card flush" }, el("div", { class: "note-row row nowrap" }, AV.backlogIn.input, el("button", { class: "btn small", onclick: AV.backlogIn.add }, "Add"))) : "",
+    pending.length ? projSection(`Suggested items · ${pending.length}`, `${a.name} suggests these by writing to ~/outbox/backlog.md. Nothing is added until you say so.`, ...pending) : "",
+    ...backlogList(a, owner)));
+  if (typing) AV.backlogIn.input.focus({ preventScroll: true });
+}
+async function backlogAction(a, iid, action, body, ok) {
+  try { await api("POST", `/api/agents/${a.id}/backlog` + (iid ? `/${iid}/${action}` : ""), body || {}); toast(ok); await Promise.all([loadState(), pollInbox()]); return true; }
+  catch (e) { toast(e.message, true); return false; }
+}
+async function backlogDoNow(a, n) {
+  try {
+    if (isStopped(a)) {
+      toast(`Starting ${a.name}…`);
+      await api("POST", `/api/agents/${a.id}/start`, { inject: null });  // the message queues until the VM is ready
+    }
+    await api("POST", `/api/agents/${a.id}/backlog/${n.id}/do-now`, {});
+    toast(`Sent to ${a.name}`);
+    await loadState();
+  } catch (e) { toast(e.message, true); }
+}
+const doNowButton = (a, n) => el("button", { class: "btn small primary", title: `Send it to ${a.name}`, onclick: () => backlogDoNow(a, n) }, "Do now");
+function backlogRow(a, n, owner) {
+  const btn = (label, action, ok, cls = "ghost") => el("button", { class: `btn small ${cls}`, onclick: () => backlogAction(a, n.id, action, {}, ok) }, label);
+  const meta = n.state === "doing" ? el("span", { class: "small muted" }, "Sent to ",  // a paired device's view has no controls
+      owner ? el("button", { class: "link", onclick: () => go("agent", { agentId: a.id, tab: "tasks" }) }, a.name) : a.name)
+    : n.state === "check" ? el("span", { class: "small warn" }, `${a.name} says it did this`)
+    : n.agent && n.state === "open" ? el("span", { class: "small dim" }, `Suggested by ${a.name}`) : "";
+  const acts = !owner ? [] : n.state === "open" ? [btn("Remove", "remove", "Removed", "ghost danger-hover"), btn("Done", "done", "Marked done"), doNowButton(a, n)]
+    : n.state === "doing" ? [btn("Reopen", "reopen", "Open again"), btn("Done", "done", "Marked done")]
+    : n.state === "check" ? [btn("Reopen", "reopen", "Open again"), btn("Confirm", "done", "Marked done", "primary")]
+    : [btn("Remove", "remove", "Removed", "ghost danger-hover"), btn("Reopen", "reopen", "Open again")];
+  return el("div", { class: "note-row backlog-row" }, el("div", { class: "grow stack0" }, el("span", { class: "pretty" }, n.text), meta),
+    acts.length ? el("div", { class: "row tight nowrap" }, ...acts) : "");
+}
+// Waiting on you first, then what's being worked on, then open items; done ones folded away
+function backlogList(a, owner) {
+  const items = a.backlog || [], rank = { check: 0, doing: 1, open: 2 };
+  const live = items.filter((n) => n.state !== "done").sort((x, y) => rank[x.state] - rank[y.state]);
+  const done = items.filter((n) => n.state === "done").reverse();
+  const row = (n) => backlogRow(a, n, owner), key = `backlog:${a.id}`;
+  const more = (b) => el("div", { class: "note-row" }, b);
+  return [live.length ? el("div", { class: "card flush" }, ...paged(key, live, row, { wrap: more })) : el("div", { class: "muted" }, "Nothing open."),
+    done.length ? el("details", { class: "adv", open: BACKLOG_DONE_OPEN.has(a.id), ontoggle: (e) => { BACKLOG_DONE_OPEN[e.target.open ? "add" : "delete"](a.id); } },
+      el("summary", {}, `Show done (${done.length})`), el("div", { class: "card flush backlog-done" }, ...paged(key + ":done", done, row, { wrap: more }))) : ""];
 }
 // research.yolo_rounds is a setting for every agent: it's changed here through Settings (PC only)
 function roundLimitRow(a) {

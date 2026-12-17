@@ -76,6 +76,14 @@ class ServerTests(unittest.TestCase):
         if did in self.app.devices.devices:
             self.app.devices.revoke(did)
 
+    def test_a_paired_device_sees_only_its_own_record(self):
+        dev, info = self.paired_device("Pixel")
+        s = json.loads(self.req("GET", "/api/state", headers=dev)[2])
+        self.assertEqual(set(s["device"]), {"id", "name", "created", "last_seen"})
+        self.assertEqual((s["device"]["id"], s["device"]["name"]), (info["id"], "Pixel"))
+        self.assertGreater(s["device"]["created"], 0)
+        self.assertIsNone(json.loads(self.req("GET", "/api/state", headers=self.auth())[2])["device"])
+
     def test_paired_device_gets_the_smaller_role(self):
         dev, info = self.paired_device()
         st, _, b = self.req("GET", "/api/state", headers=dev)
@@ -93,19 +101,40 @@ class ServerTests(unittest.TestCase):
                                    # projects shape what every agent in them gets: settings, so from the PC
                                    ("POST", "/api/projects", {"name": "x"}), ("POST", "/api/projects/0123abcd", {}),
                                    ("POST", "/api/projects/0123abcd/files", {}), ("POST", "/api/projects/0123abcd/delete", {}),
-                                   ("POST", "/api/projects/0123abcd/notes/0123abcd/approve", {})]:
+                                   ("POST", "/api/projects/0123abcd/notes/0123abcd/approve", {}),
+                                   # an agent's backlog too: what it works on next is the owner's
+                                   ("POST", "/api/agents/0123abcd/backlog", {"text": "x"}),
+                                   *(("POST", f"/api/agents/0123abcd/backlog/0123abcd/{a}", {})
+                                     for a in ("approve", "dismiss", "remove", "done", "reopen", "do-now")),
+                                   # schedules send messages on their own: a device reads them, the owner changes them
+                                   ("POST", "/api/schedules", {"agent": "0123abcd", "name": "x", "prompt": "y", "kind": "daily", "at": "06:00"}),
+                                   ("POST", "/api/schedules/0123abcd", {}),
+                                   *(("POST", f"/api/schedules/0123abcd/{a}", {}) for a in ("delete", "run-now", "enable", "disable")),
+                                   *(("POST", f"/api/agents/0123abcd/schedule-proposals/0123abcd/{a}", {}) for a in ("approve", "dismiss"))]:
             st, _, b = self.req(method, path, body, headers=dev)
             self.assertEqual(st, 403, (method, path))
             self.assertIn("paired device", json.loads(b)["error"])  # DEVICE_DENIED
         # allowed calls get through to the real handler (here: no such agent)
         st, _, b = self.req("POST", "/api/agents/0123abcd/allow", {"host": "a.example"}, headers=dev)
         self.assertEqual(st, 400)
+        st, _, b = self.req("GET", "/api/schedules", headers=dev)
+        self.assertEqual((st, json.loads(b)["schedules"]), (200, []))
         # the owner sees it and can revoke it; it stops working at once
         st, _, b = self.req("GET", "/api/devices", headers=self.auth())
         self.assertIn(info["id"], [d["id"] for d in json.loads(b)["devices"]])
         self.req("POST", f"/api/devices/{info['id']}/revoke", {}, headers=self.auth())
         st, _, _ = self.req("GET", "/api/state", headers=dev)
         self.assertEqual(st, 401)
+
+    def test_a_device_may_review_and_decide_a_handoff_but_not_change_settings(self):
+        dev, _ = self.paired_device("Phone")
+        for method, path in (("GET", "/api/agents/0123abcd/handoffs/0123abcd"), ("POST", "/api/agents/0123abcd/handoffs/0123abcd/approve"),
+                             ("POST", "/api/agents/0123abcd/handoffs/0123abcd/dismiss")):
+            st, _, b = self.req(method, path, {} if method == "POST" else None, headers=dev)
+            self.assertEqual(st, 400, path)  # through to the handler: no such agent
+        st, _, b = self.req("PUT", "/api/settings", {}, headers=dev)
+        self.assertEqual(st, 403)
+        self.assertIn("paired device", json.loads(b)["error"])
 
     def test_a_device_follows_a_projects_yolo_like_the_pc(self):
         """Intended: a paired device may turn YOLO on, so an agent it puts in a project takes the project's YOLO."""
@@ -261,6 +290,23 @@ class ServerTests(unittest.TestCase):
         finally:
             self.app.manager.delete(ag.id)
 
+    def test_the_backlog_routes(self):
+        ag = self.app.manager.create(name="b", mode="persistent", repo=None, agent="claude", cpus=1, memory_mb=1024,
+                                     auto_stop=False, branch_prefix="agent/")
+        try:
+            st, _, b = self.req("POST", f"/api/agents/{ag.id}/backlog", {"text": "Fix the login timeout."}, headers=self.auth())
+            self.assertEqual(st, 200)
+            iid = json.loads(b)["backlog"][0]["id"]
+            dev, _ = self.paired_device("Reader")
+            st, _, _ = self.req("POST", f"/api/agents/{ag.id}/backlog/{iid}/done", {}, headers=dev)
+            self.assertEqual((st, ag.meta["backlog"][0]["state"]), (403, "open"))  # a paired device only reads it
+            st, _, b = self.req("POST", f"/api/agents/{ag.id}/backlog/{iid}/done", {}, headers=self.auth())
+            self.assertEqual((st, json.loads(b)["backlog"][0]["state"]), (200, "done"))
+            st, _, _ = self.req("POST", f"/api/agents/{ag.id}/backlog/0badc0de/remove", {}, headers=self.auth())
+            self.assertEqual(st, 404)
+        finally:
+            self.app.manager.delete(ag.id)
+
     def test_a_phone_may_stop_a_task(self):
         ag = self.app.manager.create(name="i", mode="persistent", repo=None, agent="claude", cpus=1, memory_mb=1024,
                                      auto_stop=False, branch_prefix="agent/")
@@ -299,17 +345,17 @@ class ServerTests(unittest.TestCase):
             ag.meta["state"] = "stopped"
             self.app.manager.delete(ag.id)
 
-    def test_move_a_queued_message_up_from_the_pc_only(self):
+    def test_move_a_queued_message_up_from_a_phone_too(self):
+        # a queued message is the device's own business, like cancel and send-now: nothing on this PC changes
         ag = self.app.manager.create(name="u", mode="persistent", repo=None, agent="claude", cpus=1, memory_mb=1024,
                                      auto_stop=False, branch_prefix="agent/")
         try:
             first, second = (self.app.manager.new_task(ag.id, {"instructions": t}, queue=True)["id"] for t in ("a", "b"))
             dev, _ = self.paired_device("Mover")
             st, _, b = self.req("POST", f"/api/agents/{ag.id}/tasks/{second}/move-up", {}, headers=dev)
-            self.assertEqual(st, 403)
-            self.assertEqual(ag.public()["queue"], [first, second])
-            st, _, b = self.req("POST", f"/api/agents/{ag.id}/tasks/{second}/move-up", {}, headers=self.auth())
             self.assertEqual((st, json.loads(b)["place"], json.loads(b)["agent"]["queue"]), (200, 0, [second, first]))
+            st, _, b = self.req("POST", f"/api/agents/{ag.id}/tasks/{first}/move-up", {}, headers=self.auth())
+            self.assertEqual((st, json.loads(b)["place"], json.loads(b)["agent"]["queue"]), (200, 0, [first, second]))
             st, _, _ = self.req("POST", f"/api/agents/{ag.id}/tasks/0badc0de/move-up", {}, headers=self.auth())
             self.assertEqual(st, 404)
         finally:
@@ -745,7 +791,7 @@ class ServerTests(unittest.TestCase):
                          (200, "geist", "", []))
         self.assertEqual(self.req("GET", f"/api/fonts/{fid}", headers=a)[0], 404)
         st, _, b = self.req("POST", f"/api/themes/{tid}/delete", {}, headers=a)
-        self.assertEqual(json.loads(b)["theme"], "dusk")  # the standard theme was deleted: back to the default
+        self.assertEqual(json.loads(b)["theme"], "classic")  # the standard theme was deleted: back to the default
 
     def test_device_can_sign_itself_out(self):
         dev, _ = self.paired_device("Laptop")
@@ -934,7 +980,7 @@ class ServerTests(unittest.TestCase):
         p = payload()  # the defaults: the global task limit, Claude Code's own Bash limit
         self.assertEqual(p["timeout_s"], glob * 60)
         self.assertNotIn("BASH_MAX_TIMEOUT_MS", {**p["agent_env"], **p["env"]})
-        self.assertNotIn("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", p["agent_env"])  # Claude Code's own 10 min
+        self.assertEqual(p["agent_env"]["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"], "43200000")  # 12 h unless set, not Claude Code's 10 min
         st, _, b = self.req("GET", "/api/state", headers=self.auth())
         self.assertEqual(json.loads(b)["vm_defaults"]["task_timeout_minutes"], glob)
 
@@ -978,7 +1024,7 @@ class ServerTests(unittest.TestCase):
             st, _, _ = self.req("POST", url, bad, headers=self.auth())
             self.assertEqual(st, 400, bad)
         self.req("POST", url, {"bg_limit_minutes": None}, headers=self.auth())
-        self.assertNotIn("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", payload()["agent_env"])
+        self.assertEqual(payload()["agent_env"]["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"], "43200000")  # back to the default
 
         st, _, b = self.req("POST", url, {"bash_limit_minutes": None}, headers=self.auth())  # back to the default, one at a time
         self.assertEqual((st, json.loads(b)["task_limit_minutes"]), (200, 480))
@@ -998,6 +1044,182 @@ class ServerTests(unittest.TestCase):
         self.assertEqual((shown["task_limit_minutes"], shown["limits_ignored"]), (90, ["bash_limit_minutes"]))
         self.assertEqual(payload()["timeout_s"], 90 * 60)
 
+    def test_check_in_after_of_an_agent(self):
+        ag = self.app.manager.create(name="c", mode="persistent", repo=None, agent="claude", cpus=1, memory_mb=1024,
+                                     auto_stop=False, branch_prefix="agent/")
+        self.app.secrets.set_pasted("agent:claude:CLAUDE_CODE_OAUTH_TOKEN", "sk-x")
+        self.addCleanup(lambda: (self.app.secrets.forget("agent:claude:CLAUDE_CODE_OAUTH_TOKEN"), self.app.manager.delete(ag.id)))
+        url = f"/api/agents/{ag.id}/limits"
+        st, _, b = self.req("POST", url, {"checkin_minutes": 30, "checkin_ktokens": 200}, headers=self.auth())
+        self.assertEqual((st, json.loads(b)["checkin_minutes"], json.loads(b)["checkin_ktokens"]), (200, 30, 200))
+        for bad in ({"checkin_minutes": 4}, {"checkin_minutes": 1441}, {"checkin_minutes": "30"}, {"checkin_minutes": True},
+                    {"checkin_ktokens": 9}, {"checkin_ktokens": 100_001}, {"checkin_ktokens": 1.5}, {"checkin_ktokens": False}):
+            st, _, bb = self.req("POST", url, bad, headers=self.auth())
+            self.assertEqual(st, 400, bad)
+            self.assertTrue(json.loads(bb)["error"].startswith("Choose a check-in after"), bb)
+        with mock.patch.object(self.app.devices, "starts", []):
+            dev, _ = self.paired_device("Check-in phone")
+        st, _, b = self.req("POST", url, {"checkin_minutes": 45}, headers=dev)  # a paired phone may change it too
+        self.assertEqual((st, json.loads(b)["checkin_minutes"]), (200, 45))
+
+        calls = []
+        with mock.patch.object(self.app.manager, "check_in", lambda *a: calls.append(a)):
+            self.app.checkin_tick(now=123.0)  # not busy: nothing to check
+            ag.meta["state"] = "busy"
+            self.app.checkin_tick(now=123.0)
+            for _ in range(100):
+                if calls:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(calls[0][:3] + calls[0][4:], (ag.id, 45, 200, 123.0))
+            task = calls[0][3]("A note from cilly.")
+            self.assertEqual((task["instructions"], task["continue"], task["new_branch"]), ("A note from cilly.", True, False))
+            st, _, b = self.req("POST", url, {"checkin_minutes": 0, "checkin_ktokens": 0}, headers=self.auth())  # 0: off
+            self.assertEqual((json.loads(b)["checkin_minutes"], json.loads(b)["checkin_ktokens"]), (None, None))
+            calls.clear()
+            self.app.checkin_tick(now=123.0)
+            time.sleep(0.2)
+            self.assertEqual(calls, [])
+        ag.meta["state"] = "stopped"
+
+    def test_presence_comes_from_the_state_polls(self):
+        app = self.app
+        app.presence.update(pc=0.0, phone=0.0, typing=0.0, tz=None)
+        dev, _ = self.paired_device("Presence")
+        st, _, _ = self.req("GET", "/api/state?tz=Asia/Bangkok", headers=self.auth())
+        self.assertEqual(st, 200)
+        self.assertGreater(app.presence["pc"], 0)
+        self.assertEqual((app.presence["phone"], app.presence["typing"], app.presence["tz"]), (0.0, 0.0, "Asia/Bangkok"))
+        self.req("GET", "/api/state?typing=1&tz=Europe/Berlin", headers=dev)
+        self.assertGreater(app.presence["phone"], 0)
+        self.assertGreater(app.presence["typing"], 0)
+        self.assertEqual(app.presence["tz"], "Asia/Bangkok")  # a paired device never sets it
+
+    def test_a_time_zone_is_checked_before_it_is_kept(self):
+        from cilly.server import owner_tz
+        for good in ("Asia/Bangkok", "UTC", "America/Argentina/Buenos_Aires", "Etc/GMT+7"):
+            self.assertIsNotNone(owner_tz(good), good)
+        for bad in ("../../etc/passwd", "/etc/localtime", "Asia/Bangkok/", "Mars/Olympus_Mons", "Asia/" + "A" * 60, "",
+                    "Asia/Bang kok", "Asia\\Bangkok", None, 7, ["UTC"]):
+            self.assertIsNone(owner_tz(bad), repr(bad))
+        self.app.presence["tz"] = "UTC"
+        self.app.note_presence({"tz": ["Mars/Olympus_Mons"]}, phone=False)
+        self.assertEqual(self.app.presence["tz"], "UTC")
+
+    def test_owner_info_and_the_time_zone_switch(self):
+        app, now = self.app, 1_800_000_000.0  # 2027-01-15 08:00 UTC
+        app.presence.update(pc=0.0, phone=0.0, typing=0.0, tz=None)
+        self.assertEqual(app.owner_info(now), {"panel": "away", "typing": False})
+        app.note_presence({"typing": ["1"], "tz": ["Asia/Bangkok"]}, phone=False, now=now)
+        self.assertEqual(app.owner_info(now + 60), {"panel": "pc", "typing": True})  # off by default: no time zone
+        app.note_presence({}, phone=True, now=now + 100)
+        self.assertEqual(app.owner_info(now + 150)["panel"], "phone")  # the PC's last poll is over 2 min old
+        self.assertEqual(app.owner_info(now + 179)["typing"], True)
+        self.assertEqual(app.owner_info(now + 181)["typing"], False)
+        self.assertEqual(app.owner_info(now + 221)["panel"], "away")
+        old = json.loads(json.dumps(app.cfg()))
+        new = json.loads(json.dumps(old))
+        new["owner"]["share_timezone"] = True
+        app.set_cfg(new)
+        try:
+            self.assertEqual(app.owner_info(now + 221), {"panel": "away", "typing": False, "tz": "Asia/Bangkok",
+                                                         "utc_offset": "+07:00", "local_time": "15:03"})
+            app.presence["tz"] = "America/St_Johns"
+            self.assertEqual(app.owner_info(now)["utc_offset"], "-03:30")
+        finally:
+            app.set_cfg(old)
+
+    def test_owner_info_is_pushed_only_when_it_changed(self):
+        app, mgr, now = self.app, self.app.manager, 1_800_000_000.0
+        app.presence.update(pc=now, phone=0.0, typing=0.0, tz=None)
+        ag = mgr.create(name="o", mode="persistent", repo=None, agent="claude", cpus=1, memory_mb=1024,
+                        auto_stop=False, branch_prefix="agent/")
+        off = mgr.create(name="o2", mode="persistent", repo=None, agent="claude", cpus=1, memory_mb=1024,
+                         auto_stop=False, branch_prefix="agent/")
+        sent, never = [], mock.Mock(side_effect=AssertionError("not running"))
+        try:
+            ag.ready.set()
+            with mock.patch.object(type(ag), "running", property(lambda a: a is ag)), \
+                    mock.patch.object(ag, "send", sent.append), mock.patch.object(off, "send", never):
+                app.push_owner(now)
+                app.push_owner(now + 20)
+                self.assertEqual(sent, [{"type": "owner", "panel": "pc", "typing": False}])
+                app.push_owner(now + 200)
+                self.assertEqual(sent[-1], {"type": "owner", "panel": "away", "typing": False})
+                app.on_agent_ready(ag)  # a new start has no file yet
+                app.push_owner(now + 220)
+                self.assertEqual(len(sent), 3)
+            self.req("POST", f"/api/agents/{ag.id}/delete", {}, headers=self.auth())
+            self.assertNotIn(ag.id, app._owner_sent)
+        finally:
+            for a in (ag, off):
+                if a.id in mgr.agents:
+                    mgr.delete(a.id)
+
+    def test_the_notes_name_the_other_coding_agents_for_handoffs(self):
+        from cilly.server import vm_notes
+        self.assertNotIn("other coding agents", vm_notes({"repo": None}))
+        self.assertIn("other coding agents, which can take a handoff (the ones in your project first): omni-events, web-fixer. Use the exact name.",
+                      vm_notes({"repo": None}, peers=["omni-events", "web-fixer"]))
+        p = self.app.api_project_create({"name": "Lantern"})
+        mk = lambda name, **kw: self.app.manager.create(name=name, mode="persistent", repo=None, agent="claude", cpus=1, memory_mb=1024,  # noqa: E731
+                                                        auto_stop=False, branch_prefix="agent/", **kw)
+        a, b, c, r = mk("coder"), mk("zeta"), mk("alpha"), mk("finder", profile="research")
+        a.set(project=p["id"])
+        b.set(project=p["id"])
+        try:
+            self.assertEqual(self.app._peers_of(a), ["zeta", "alpha"])  # its project first, never a research agent
+            self.assertEqual(self.app._peers_of(r), [])
+            self.assertIn("(the ones in your project first): zeta, alpha.", self.app.policy_for(a)["claude_md"])
+            self.app.api_agent_organize(b.id, {"name": "zed"})
+            self.assertIn("zed, alpha.", self.app.policy_for(a)["claude_md"])  # a rename shows at once
+            self.app.api_agent_organize(c.id, {"archived": True})
+            self.assertEqual(self.app._peers_of(a), ["zed"])  # an archived agent is out of the list
+        finally:
+            for x in (a, b, c, r):
+                self.app.manager.delete(x.id)
+
+    def test_roles_are_set_by_organize_and_named_in_the_notes(self):
+        from cilly.server import ApiError, vm_notes
+        mk = lambda name: self.app.manager.create(name=name, mode="persistent", repo=None, agent="claude", cpus=1, memory_mb=1024,  # noqa: E731
+                                                  auto_stop=False, branch_prefix="agent/")
+        a, b, c = mk("coder"), mk("reviewer"), mk("omni")
+        try:
+            self.assertNotIn("Your role", self.app.policy_for(a)["claude_md"])
+            r = self.app.api_agent_organize(b.id, {"role": "  Reviewer ", "role_note": "Reviews every PR,\nand nothing else."})
+            self.assertEqual((r["role"], r["role_note"]), ("Reviewer", "Reviews every PR, and nothing else."))  # one line
+            self.app.api_agent_organize(c.id, {"role": "Omni SNP maintainer"})
+            for body in ({"role": "x" * 41}, {"role_note": "x" * 201}, {"role": 5}):
+                with self.assertRaises(ApiError, msg=body):
+                    self.app.api_agent_organize(b.id, body)
+            self.assertEqual(b.meta["role"], "Reviewer")
+            self.assertIn("- Your role: Reviewer. Reviews every PR, and nothing else.", self.app.policy_for(b)["claude_md"])
+            self.assertEqual(self.app._peers_of(a), ["omni (Omni SNP maintainer)", "reviewer (Reviewer): Reviews every PR, and nothing else."])
+            md = self.app.policy_for(a)["claude_md"]
+            self.assertIn("(the ones in your project first). Use the exact name:\n  - omni (Omni SNP maintainer)\n"
+                          "  - reviewer (Reviewer): Reviews every PR, and nothing else.\n", md)
+            self.app.api_agent_organize(b.id, {"role": "", "role_note": ""})  # cleared
+            self.assertNotIn("Your role", self.app.policy_for(b)["claude_md"])
+            self.assertIn("- Your role: Writer. Writes the docs", vm_notes({"repo": None, "role": "Writer.", "role_note": "Writes the docs"}))
+        finally:
+            for x in (a, b, c):
+                self.app.manager.delete(x.id)
+
+    def test_only_the_owner_decides_a_new_agent_an_agent_asks_for(self):
+        dev, _ = self.paired_device("Phone")
+        for action in ("create", "dismiss"):
+            path = f"/api/agents/0123abcd/new-agents/0123abcd/{action}"
+            self.assertEqual(self.req("POST", path, {}, headers=dev)[0], 403, path)
+            self.assertEqual(self.req("POST", path, {}, headers=self.auth())[0], 404, path)  # through to the handler: no such agent
+        self.assertEqual(self.req("GET", "/api/inbox", headers=dev)[0], 200)  # reading the item is fine
+
+    def test_the_notes_say_what_a_note_from_cilly_means(self):
+        from cilly.server import vm_notes
+        txt = vm_notes({"repo": None})
+        self.assertIn("a check-in request when a task has run long", txt)
+        self.assertIn("background jobs that were still running when your last session ended", txt)
+        self.assertIn("why a file of yours was refused", txt)
+
     def test_vm_notes_follow_the_agent_and_the_switch(self):
         from cilly.server import vm_notes
         ag = self.app.manager.create(name="s", mode="ephemeral", repo=None, agent="claude", cpus=1, memory_mb=1024,
@@ -1009,6 +1231,7 @@ class ServerTests(unittest.TestCase):
             self.assertIn("~/outbox/", md)
             self.assertIn("ephemeral", md)
             self.assertNotIn("~/requests/", md)
+            self.assertIn("/run/cilly-owner.json", md)
             self.assertNotIn("vm_notes", self.app.policy_for(ag))
             st, _, body = self.req("GET", "/api/policy", headers=self.auth())
             pol = json.loads(body)["policy"]
@@ -1050,6 +1273,105 @@ class ServerTests(unittest.TestCase):
         self.assertIn("as a new conversation", vm_notes({"mode": "ephemeral", "auto_stop": True}))
         for notes in (repo, research):
             self.assertIn("~/status.txt", notes)  # its one-line summary for the agent list
+        self.assertIn("waits up to 90 s while the user decides", vm_notes({"repo": "me/app"}, (), cfg))
+        self.assertNotIn("waits up to", vm_notes({"profile": "research"}, (), cfg))  # its refusals are never held
+        cfg["egress"]["hold_seconds"] = 0
+        self.assertNotIn("waits up to", vm_notes({"repo": "me/app"}, (), cfg))
+
+    def test_vm_notes_say_how_the_panel_shows_what_the_agent_writes(self):
+        from cilly.server import vm_notes
+        head = "# How the panel shows what you write (added by cilly)"
+        repo = vm_notes({"repo": "me/app", "mode": "persistent"}, ("browser",), json.loads(json.dumps(self.app.cfg())))
+        scratch = vm_notes({"mode": "ephemeral"}, (), {})  # an older config without the newer sections
+        research = vm_notes({"profile": "research"})
+        for notes in (repo, scratch, research):
+            part = notes[notes.index(head):]
+            self.assertEqual(notes.count(head), 1)
+            for s in ("task lists", "[!NOTE], [!TIP], [!WARNING] or [!IMPORTANT]", "Yes, No, OK, Passed, Failed, Missing, Done or Pending",
+                      "4 columns or fewer", "![what it shows](outbox/name.png)", "[name](~/outbox/report.md)", "Mermaid", "~/ask/<name>.json"):
+                self.assertIn(s, part)
+            self.assertNotIn("\u2014", part)
+            self.assertEqual(part.count('"version": 1'), 0)  # the ask and review formats are described once, above
+        self.assertIn("src/main.py", repo)
+        self.assertNotIn("~/scratch/notes.txt", repo)
+        self.assertIn("~/scratch/notes.txt", scratch)
+        self.assertNotIn("src/main.py", scratch)
+        self.assertNotIn("~/scratch/notes.txt", research)
+        self.assertIn("contact-sheet", repo[repo.index(head):])
+        self.assertNotIn("Playwright", scratch)
+
+    def test_a_held_request_waits_for_allow_or_deny_in_the_panel(self):
+        """The proxy holds a blocked request, the inbox shows how long it waits, and Allow (for the agent
+        or everywhere) lets it go on, while Deny refuses it and the next one at once."""
+        import select
+        import socket as so
+        from cilly.egress_proxy import Proxy
+        from tests.test_proxy import fake_proc, fake_resolver
+        ag = self.app.manager.create(name="held", mode="persistent", repo=None, agent="claude", cpus=1, memory_mb=1024,
+                                     auto_stop=False, branch_prefix="agent/")
+        self.addCleanup(self.app.manager.delete, ag.id)
+        old_cfg = json.loads(json.dumps(self.app.cfg()))
+        self.addCleanup(self.app.set_cfg, old_cfg)
+        self.app.manager.write_allowlist(ag, self.app._allowlist(ag))
+        ag.ready.set()  # the end of the boot: the panel writes the denied file, and holding starts
+        self.addCleanup(ag.ready.clear)
+        self.app.manager.deny_host(ag, "old.example", 443)
+        echo = so.create_server(("127.0.0.1", 0))
+        self.addCleanup(echo.close)
+
+        def answer():
+            for _ in range(2):
+                c, _ = echo.accept()
+                c.sendall(b"hi")
+                c.close()
+        threading.Thread(target=answer, daemon=True).start()
+        hosts = ["for-agent.example", "everywhere.example", "denied.example", "old.example"]
+        p = Proxy([], set(self.app.cfg()["egress"]["ports"]), ag.paths.egress_log, allow_file=ag.paths.allow_file,
+                  resolver=fake_resolver({h: ["140.82.112.9"] for h in hosts}), proc_net=fake_proc(ag.paths.vm_dir),
+                  connector=lambda f, sa: so.create_connection(echo.getsockname()), hold=30, denied_file=ag.paths.denied_file)
+        self.addCleanup(p._log.close)
+        tick = mock.patch("cilly.egress_proxy.HOLD_TICK", 0.05)
+        tick.start()
+        self.addCleanup(tick.stop)
+
+        def connect(host):
+            a, b = so.socketpair()
+            t = threading.Thread(target=lambda: (p.handle(b), b.close()), daemon=True)
+            t.start()
+            self.addCleanup(t.join, 5)
+            self.addCleanup(a.close)
+            a.sendall(f"CONNECT {host}:443 HTTP/1.1\r\n\r\n".encode())
+            a.settimeout(5)
+            return a
+
+        def held(host):
+            for _ in range(100):
+                d = next((x for x in self.app._denials(ag) if x["host"] == host), None)
+                if d:
+                    return d.get("held")
+                time.sleep(0.02)
+
+        a = connect("for-agent.example")
+        self.assertTrue(25 <= held("for-agent.example") <= 30)
+        item = next(it for it in self.app._inbox_items(ag.id) if it["kind"] == "network")
+        self.assertTrue(25 <= item["held"] <= 30)  # the chat strip, the inbox and the phone get it
+        self.assertFalse(select.select([a], [], [], 0.2)[0])
+        self.app.api_allow(ag.id, {"host": "for-agent.example"})
+        self.assertTrue(a.recv(100).startswith(b"HTTP/1.1 200"))
+        b = connect("everywhere.example")
+        held("everywhere.example")
+        self.app.api_allow(ag.id, {"host": "everywhere.example", "scope": "global"})
+        self.assertTrue(b.recv(100).startswith(b"HTTP/1.1 200"))
+        c = connect("denied.example")
+        held("denied.example")
+        self.app.api_denial_dismiss(ag.id, {"host": "denied.example", "port": 443})
+        self.assertIn(b"403", c.recv(100))
+        self.assertNotIn("denied.example", [d["host"] for d in self.app._denials(ag)])  # the end of a hold isn't another try
+        for host in ("denied.example", "old.example"):
+            start = time.monotonic()
+            self.assertIn(b"403", connect(host).recv(100))  # at once
+            self.assertLess(time.monotonic() - start, 2)
+        self.assertIsNone(next(d for d in self.app._denials(ag) if d["host"] == "old.example").get("held"))
 
     def idle_agent(self, mode="persistent", app=None, aid=None):
         """An agent whose VM is up with nothing to do (a stand-in for QEMU that never exits)."""
@@ -1428,6 +1750,51 @@ class ServerTests(unittest.TestCase):
         with two, mock.patch.object(GH, "list_agent_prs", nope), mock.patch.object(self.app, "panel_token", lambda: "tok"):
             self.assertIn("can't see this repository", self.app.api_prs({})["errors"][0])
 
+    def test_an_agents_pull_request_shows_its_checks_asked_once_a_minute(self):
+        import copy
+        from cilly import github as GH
+        from cilly import server as S
+        old = copy.deepcopy(self.app.cfg())
+        self.addCleanup(lambda: self.app.set_cfg(old))
+        cfg = copy.deepcopy(old)
+        cfg["tokens"]["ci"] = {"description": "", "repos": ["me/ci"], "secret": {}}
+        self.app.set_cfg(cfg)
+        self.app.secrets.set_pasted("token:ci", "ghp_BOT")
+        ag = self.app.manager.create(name="ci", mode="persistent", repo="me/ci", agent="claude", cpus=1, memory_mb=1024,
+                                     auto_stop=False, branch_prefix="agent/")
+        self.addCleanup(lambda: self.app.manager.delete(ag.id))
+        ag.set(pr="https://github.com/me/ci/pull/7")
+        asked, answers = [], ["pending", "passed"]
+        done = threading.Event()
+
+        def checks(repo, tok, number):
+            asked.append((repo, tok, number))
+            done.set()
+            return answers.pop(0)
+        mine = lambda: next(a for a in self.app.api_state({})["agents_list"] if a["id"] == ag.id)
+        with mock.patch.object(GH, "pr_checks", checks):
+            self.assertIsNone(mine()["pr_ci"])  # not known yet: GitHub is asked in the background
+            self.assertTrue(done.wait(5))
+            for _ in range(50):
+                if mine()["pr_ci"] == "pending":
+                    break
+                time.sleep(0.05)
+            self.assertEqual(mine()["pr_ci"], "pending")
+            self.assertEqual(asked, [("me/ci", "ghp_BOT", 7)])  # with the agent's bot token, once within the minute
+            url = "https://github.com/me/ci/pull/7"
+            self.app._pr_ci[url] = (time.monotonic() - S.PR_CI_TTL, "pending")
+            done.clear()
+            self.assertEqual(mine()["pr_ci"], "pending")  # the old answer until the new one is in
+            self.assertTrue(done.wait(5))
+            for _ in range(50):
+                if mine()["pr_ci"] == "passed":
+                    break
+                time.sleep(0.05)
+            self.assertEqual((mine()["pr_ci"], len(asked)), ("passed", 2))
+            ag.set(pr="https://github.com/someone/else/pull/7")  # never another repository's
+            self.assertIsNone(mine()["pr_ci"])
+            self.assertEqual(len(asked), 2)
+
     def test_branches_are_named_after_the_task(self):
         """The first task names the branch, a new branch per task gets its own name, and the payload says
         which names the agent may rename it to.  Branches GitHub confirmed are the agent's in the PR list."""
@@ -1642,6 +2009,13 @@ class ServerTests(unittest.TestCase):
         self.assertIn("60% of 2.3 MiB", tail)
         st, _, b = self.req("POST", "/api/images/build", {"preset": "full", "source": "/x", "rebuild": "../etc"}, headers=self.auth())
         self.assertIn("unknown VM image", json.loads(b)["error"])
+
+    def test_settings_come_with_the_defaults(self):
+        st, _, b = self.req("GET", "/api/settings", headers=self.auth())
+        self.assertEqual(st, 200)
+        d = json.loads(b)["defaults"]
+        self.assertEqual(d["vm"]["cpus"], C.DEFAULT_CONFIG["vm"]["cpus"])
+        self.assertEqual(d["egress"]["allow"], C.DEFAULT_CONFIG["egress"]["allow"])
 
     def test_adding_an_mcp_server(self):
         before = json.loads(json.dumps(self.app.cfg()))
@@ -2291,6 +2665,22 @@ class ServerTests(unittest.TestCase):
                                    {"what": "scratch", "dest": os.path.expanduser("~")}, headers=self.auth())
             self.assertEqual(st, 400)
             self.assertIn("not a safe destination", json.loads(body)["error"])
+            # the path is checked before anything else about the export
+            for bad in ("../etc", "/etc", "a/../../b", ".git/config", "a\x00b", ["a"], "x" * 2000):
+                st, _, body = self.req("POST", f"/api/agents/{ag.id}/export",
+                                       {"what": "scratch", "dest": "/tmp", "path": bad}, headers=self.auth())
+                self.assertEqual((st, json.loads(body)["error"]), (400, "bad path"), bad)
+            dest = tempfile.mkdtemp()
+            self.addCleanup(os.rmdir, dest)
+            st, _, body = self.req("POST", f"/api/agents/{ag.id}/export",
+                                   {"what": "scratch", "dest": dest, "path": "renders"}, headers=self.auth())
+            self.assertEqual(st, 400)
+            self.assertIn("Start the agent", json.loads(body)["error"])
+            dev, _ = self.paired_device()
+            st, _, body = self.req("POST", f"/api/agents/{ag.id}/export",
+                                   {"what": "outbox", "dest": "/tmp", "path": "renders"}, headers=dev)
+            self.assertEqual(st, 403)
+            self.assertIn("paired device", json.loads(body)["error"])
             st, _, body = self.req("POST", f"/api/agents/{ag.id}/attach-repo", {"repo": "someone/else"},
                                    headers=self.auth())
             self.assertEqual(st, 400)
@@ -2754,6 +3144,14 @@ class ServerTests(unittest.TestCase):
     def test_state_says_which_ports_the_open_web_gets(self):
         st, _, b = self.req("GET", "/api/state", headers=self.auth())
         self.assertEqual(json.loads(b)["open_web_ports"], [443])  # 80 only when egress.ports has it
+
+    def test_state_says_which_models_the_policy_allows(self):
+        state = lambda: json.loads(self.req("GET", "/api/state", headers=self.auth())[2])["available_models"]
+        self.assertIsNone(state())  # any model
+        pol = json.loads(self.req("GET", "/api/policy", headers=self.auth())[2])["policy"]
+        pol["managed_settings"]["availableModels"] = ["opus", "haiku", 5]
+        self.assertEqual(self.req("PUT", "/api/policy", {"policy": pol}, headers=self.auth())[0], 200)
+        self.assertEqual(state(), ["opus", "haiku"])
 
     def test_never_reach_from_settings(self):
         ag = self.app.manager.create(name="n", mode="persistent", repo=None, agent="claude", cpus=1, memory_mb=1024,
@@ -3498,6 +3896,236 @@ class ServerTests(unittest.TestCase):
                 with open(os.path.join(root, f), "rb") as fh:
                     self.assertNotIn(b"ghp_secretvalue", fh.read())
 
+
+    # -- MCP servers that sign in with OAuth ------------------------------------------
+    OAUTH_URL = "https://api.eleven.example/mcp"
+    OAUTH_META = {"issuer": "https://auth.eleven.example", "authorization_endpoint": "https://auth.eleven.example/authorize",
+                  "token_endpoint": "https://auth.eleven.example/token", "registration_endpoint": "https://auth.eleven.example/register"}
+
+    def oauth_server(self, name="eleven", **extra):
+        from cilly.server import mcp_fingerprint
+        before = json.loads(json.dumps(self.app.cfg()))
+        self.addCleanup(lambda: self.app.set_cfg(before))
+        self.addCleanup(self.app.secrets.forget, f"mcp-oauth:{name}")
+        self.addCleanup(self.app._oauth_bad.discard, name)
+        new = json.loads(json.dumps(before))
+        new.setdefault("mcp_servers", {})[name] = dict({"type": "http", "url": self.OAUTH_URL, "auth": "oauth"}, **extra)
+        self.app.set_cfg(new)
+        self.app._mcp_seen[name] = mcp_fingerprint(new["mcp_servers"][name])
+        p = mock.patch.object(self.app, "_creds_ok", False)  # kept in memory: nothing runs systemd-creds here
+        p.start()
+        self.addCleanup(p.stop)
+        return new["mcp_servers"][name]
+
+    def signed_in(self, name="eleven", expires_at=None, **over):
+        rec = dict({"access_token": "at-REAL-0123456789", "refresh_token": "rt-REAL-0123456789", "expires_at": expires_at,
+                    "token_endpoint": self.OAUTH_META["token_endpoint"], "client_id": "cid-1"}, **over)
+        self.app._oauth_save(name, rec)
+        return rec
+
+    def oauth_agent(self, name="oauth-user"):
+        ag = self.app.manager.create(name=name, mode="ephemeral", repo=None, agent="claude", cpus=1, memory_mb=1024,
+                                     auto_stop=True, branch_prefix="agent/")
+        self.addCleanup(lambda: self.app.manager.delete(ag.id))
+        ag.meta["mcp"] = ["eleven"]
+        return ag
+
+    def start_signin(self, register=None):
+        from cilly import mcp_oauth as MO
+        with mock.patch.object(MO, "discover", return_value=dict(self.OAUTH_META, scope=None)), \
+                mock.patch.object(MO, "register", return_value=register or {"client_id": "dyn-1", "client_secret": "cs-REAL-0123"}) as reg:
+            st, _, b = self.req("POST", "/api/mcp/eleven/sign-in", {}, headers=self.auth())
+        self.assertEqual(st, 200, b)
+        from urllib.parse import parse_qs, urlparse
+        return parse_qs(urlparse(json.loads(b)["url"]).query), reg
+
+    def test_adding_a_server_that_signs_in_with_oauth(self):
+        before = json.loads(json.dumps(self.app.cfg()))
+        self.addCleanup(lambda: self.app.set_cfg(before))
+        st, _, b = self.req("POST", "/api/mcp", {"name": "eleven", "url": self.OAUTH_URL, "auth": "oauth", "client_id": " cid-9 "},
+                            headers=self.auth())
+        self.assertEqual(st, 200, b)
+        self.assertEqual(self.app.cfg()["mcp_servers"]["eleven"], {"type": "http", "url": self.OAUTH_URL, "auth": "oauth", "client_id": "cid-9"})
+        for body in ({"name": "e2", "url": self.OAUTH_URL, "auth": "oauth", "key": {"name": "E2_KEY"}},
+                     {"name": "e3", "command": "npx", "auth": "oauth"},
+                     {"name": "e4", "url": "https://api.eleven.example:8443/mcp", "auth": "oauth"},
+                     {"name": "e5", "url": self.OAUTH_URL, "auth": "basic"}):
+            with self.subTest(body=body):
+                st, _, b = self.req("POST", "/api/mcp", body, headers=self.auth())
+                self.assertEqual(st, 400, b)
+        self.assertNotIn("e2", self.app.cfg()["mcp_servers"])
+
+    def test_signing_in_starts_in_the_pcs_browser(self):
+        self.oauth_server()
+        dev, _ = self.paired_device("OAuth phone")
+        self.assertEqual(self.req("POST", "/api/mcp/eleven/sign-in", {}, headers=dev)[0], 403)  # PC only
+        self.assertEqual(self.req("POST", "/api/mcp/eleven/sign-in", {})[0], 401)
+        q, reg = self.start_signin()
+        reg.assert_called_once_with(dict(self.OAUTH_META, scope=None), f"http://127.0.0.1:{self.port}/oauth/callback")
+        self.assertEqual((q["redirect_uri"], q["resource"], q["client_id"], q["code_challenge_method"]),
+                         ([f"http://127.0.0.1:{self.port}/oauth/callback"], [self.OAUTH_URL], ["dyn-1"], ["S256"]))
+        pend = self.app.oauth_pending._by_state[q["state"][0]]
+        self.assertEqual((pend["name"], pend["resource"], pend["client_secret"]), ("eleven", self.OAUTH_URL, "cs-REAL-0123"))
+        self.app.oauth_pending.take(q["state"][0])
+        # a client ID you gave: no registration
+        cfg = json.loads(json.dumps(self.app.cfg()))
+        cfg["mcp_servers"]["eleven"]["client_id"] = "mine-1"
+        self.app.set_cfg(cfg)
+        q, reg = self.start_signin()
+        reg.assert_not_called()
+        self.assertEqual(q["client_id"], ["mine-1"])
+        self.app.oauth_pending.take(q["state"][0])
+        self.assertEqual(self.req("POST", "/api/mcp/nope/sign-in", {}, headers=self.auth())[0], 404)
+
+    def test_the_oauth_callback(self):
+        from cilly import mcp_oauth as MO
+        from tests.test_mcp_oauth import FakeProvider
+        self.oauth_server()
+        cb = lambda query, **kw: self.req("GET", "/oauth/callback?" + query, **kw)  # noqa: E731 - no panel token: the browser comes from the provider
+        st, h, b = cb("code=abc&state=made-up")
+        self.assertEqual(st, 400)
+        self.assertIn(b"unknown or has expired", b)
+        q, _ = self.start_signin()
+        state = q["state"][0]
+        st, _, b = cb(f"code=abc&state={state}&extra=1")
+        self.assertEqual(st, 400)
+        self.assertIn(b"the address isn", b)
+        self.assertEqual(cb(f"code=abc&state={state}")[0], 400)  # that used the state up
+        state = self.start_signin()[0]["state"][0]
+        self.app.oauth_pending._by_state[state]["expires"] = 0
+        self.assertIn(b"unknown or has expired", cb(f"code=abc&state={state}")[2])
+        state = self.start_signin()[0]["state"][0]
+        self.assertEqual(cb(f"code=abc&state={state}", host=f"localhost:{self.port}")[0], 421)  # only the redirect address
+        st, _, b = cb(f"error=access_denied&state={state}")
+        self.assertEqual((st, b"Sign-in failed: access_denied." in b), (400, True))
+        state = self.start_signin()[0]["state"][0]
+        fake = FakeProvider({("POST", self.OAUTH_META["token_endpoint"]): (200, {"access_token": "at-REAL-0123456789", "token_type": "bearer",
+                                                                                 "refresh_token": "rt-REAL-0123456789", "expires_in": 3600}, {})})
+        pend = dict(self.app.oauth_pending._by_state[state])
+        with mock.patch.object(MO, "_request", fake):
+            st, h, b = cb(f"code=the-code&state={state}")
+        self.assertEqual(st, 200, b)
+        self.assertIn(b"Signed in to eleven. You can close this tab.", b)
+        self.assertTrue(h["Content-Type"].startswith("text/html"))
+        self.assertIn("default-src 'none'", h["Content-Security-Policy"])
+        for secret in (b"at-REAL", b"rt-REAL", b"cs-REAL", b"<script"):
+            self.assertNotIn(secret, b)
+        from urllib.parse import parse_qs
+        self.assertEqual(parse_qs(fake.calls[0][2].decode()), {
+            "grant_type": ["authorization_code"], "code": ["the-code"], "redirect_uri": [f"http://127.0.0.1:{self.port}/oauth/callback"],
+            "client_id": ["dyn-1"], "client_secret": ["cs-REAL-0123"], "code_verifier": [pend["verifier"]], "resource": [self.OAUTH_URL]})
+        rec = json.loads(self.app.secrets.get("mcp-oauth:eleven", {}))
+        self.assertEqual(sorted(rec), ["access_token", "client_id", "client_secret", "expires_at", "refresh_token", "token_endpoint"])
+        self.assertEqual((rec["access_token"], rec["client_id"]), ("at-REAL-0123456789", "dyn-1"))
+        self.assertEqual(cb(f"code=the-code&state={state}")[0], 400)  # once
+        # statuses only, everywhere
+        state_ = self.req("GET", "/api/state", headers=self.auth())[2]
+        settings = self.req("GET", "/api/settings", headers=self.auth())[2]
+        policy = self.req("GET", "/api/policy", headers=self.auth())[2]
+        for body in (state_, settings, policy):
+            for secret in (b"at-REAL", b"rt-REAL", b"cs-REAL"):
+                self.assertNotIn(secret, body)
+        self.assertEqual(json.loads(state_)["mcp_servers"]["eleven"]["oauth"], "signed-in")
+        self.assertEqual(json.loads(policy)["mcp_oauth"], {"eleven": "signed-in"})
+        self.assertEqual(json.loads(settings)["secrets"]["mcp-oauth:eleven"], "pasted")
+        self.assertIn("at-REAL-0123456789", self.app._known_secrets())  # hidden in logs and chat like any secret
+        self.assertIn("cs-REAL-0123", self.app._known_secrets())
+
+    def test_oauth_tokens_stay_on_this_pc(self):
+        """The VM gets a stand-in in the Authorization header, and only for that server's host the proxy has the token."""
+        from cilly.server import ApiError
+        self.oauth_server(client_id="cid-1", scope="mcp")
+        self.signed_in()
+        ag = self.oauth_agent()
+        self.assertEqual(self.app.policy_for(ag)["managed_mcp"]["mcpServers"]["eleven"],
+                         {"type": "http", "url": self.OAUTH_URL, "headers": {"Authorization": "Bearer ${MCP_OAUTH_ELEVEN}"}})
+        env = self.app._mcp_env(ag)
+        self.assertEqual(env, {"MCP_OAUTH_ELEVEN": "at-REAL-0123456789"})
+        self.assertIn("api.eleven.example", self.app._token_hosts(ag))
+        out = self.app._stand_ins(ag, env)
+        self.assertTrue(out["MCP_OAUTH_ELEVEN"].startswith("cilly"))
+        self.assertNotIn("REAL", json.dumps(out))
+        t = [t for t in ag.tokens if t["value"] == "at-REAL-0123456789"][0]
+        self.assertEqual((t["stand_in"], t["hosts"]), (out["MCP_OAUTH_ELEVEN"], ["api.eleven.example"]))
+        ag.procs["qemu"] = mock.Mock(poll=lambda: None)  # running, with certificates from before it had the server
+        self.addCleanup(ag.procs.pop, "qemu", None)
+        ag.tls = {"ca": "x", "hosts": {"api.anthropic.com": {}}}
+        ag.stand_ins.clear()
+        with mock.patch.object(self.app.manager, "write_tokens", lambda a: None), self.assertRaises(ApiError) as e:
+            self.app._stand_ins(ag, env)
+        self.assertIn("Stop it and start it again", str(e.exception))
+        ag.procs.pop("qemu")
+        ag.tls = None
+        cfg = json.loads(json.dumps(self.app.cfg()))
+        cfg["egress"]["keep_tokens"] = False
+        self.app.set_cfg(cfg)
+        with self.assertRaises(ApiError) as e:
+            self.app._stand_ins(ag, env)  # never the real token instead
+        self.assertIn("Keep tokens on this PC", str(e.exception))
+
+    def test_signing_in_is_refreshed_before_it_runs_out(self):
+        from cilly import mcp_oauth as MO
+        from tests.test_mcp_oauth import FakeProvider
+        self.oauth_server()
+        t1 = time.time() + 1000  # the task below takes it at the real time
+        t2 = t1 + 10_000
+        self.signed_in(expires_at=t1)
+        ag = self.oauth_agent("oauth-refresh")
+        ag.procs["qemu"] = mock.Mock(poll=lambda: None)
+        self.addCleanup(ag.procs.pop, "qemu", None)
+        ag.tls = {"ca": "x", "hosts": {"api.eleven.example": {"cert": "/c", "key": "/k"}}}
+        self.addCleanup(setattr, ag, "tls", None)
+        stand = self.app._stand_ins(ag, self.app._mcp_env(ag))["MCP_OAUTH_ELEVEN"]
+        fake = FakeProvider({("POST", self.OAUTH_META["token_endpoint"]): (200, {"access_token": "at-NEW-0123456789",
+                                                                                 "refresh_token": "rt-NEW-0123456789", "expires_in": 3600}, {})})
+
+        def tick(now):
+            self.app._oauth_checked = 0.0
+            with mock.patch.object(MO, "_request", fake), mock.patch.object(MO.time, "time", return_value=now):
+                self.app.oauth_tick(now)
+        tick(t1 - 121)
+        self.assertEqual(fake.calls, [])  # not yet
+        tick(t1 - 119)  # within 2 min
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(json.loads(self.app.secrets.get("mcp-oauth:eleven", {}))["refresh_token"], "rt-NEW-0123456789")
+        with open(ag.paths.tokens_file) as f:
+            doc = json.load(f)
+        self.assertEqual([(t["stand_in"], t["value"], t["hosts"]) for t in doc["tokens"]],
+                         [(stand, "at-NEW-0123456789", ["api.eleven.example"])])  # the VM's stand-in stays
+        self.assertEqual(self.app._stand_ins(ag, self.app._mcp_env(ag))["MCP_OAUTH_ELEVEN"], stand)  # the next task too
+        self.assertEqual(self.app.oauth_states(), {"eleven": "signed-in"})
+        # a refresh that fails: Needs sign-in, and the tick leaves it alone after that
+        self.signed_in(expires_at=t2)
+        fake.routes[("POST", self.OAUTH_META["token_endpoint"])] = (400, {"error": "invalid_grant"}, {})
+        tick(t2 - 60)
+        self.assertEqual(self.app.oauth_states(), {"eleven": "needs-sign-in"})
+        self.assertEqual(json.loads(self.req("GET", "/api/policy", headers=self.auth())[2])["mcp_oauth"], {"eleven": "needs-sign-in"})
+        self.assertEqual(json.loads(self.req("GET", "/api/state", headers=self.auth())[2])["mcp_servers"]["eleven"]["oauth"], "needs-sign-in")
+        tick(t2 - 30)
+        self.assertEqual(len(fake.calls), 2)
+        # once it ran out, a task can't start with it
+        from cilly.server import ApiError
+        with mock.patch.object(MO, "_request", fake), mock.patch.object(MO.time, "time", return_value=t2 + 1), \
+                self.assertRaises(ApiError) as e:
+            self.app._oauth_access("eleven", t2 + 1)
+        self.assertIn("Sign in again", str(e.exception))
+        # a stopped agent's servers aren't refreshed
+        self.app._oauth_bad.discard("eleven")
+        ag.procs.pop("qemu")
+        tick(t2 - 30)
+        self.assertEqual(len(fake.calls), 3)
+
+    def test_signing_out_of_an_oauth_server(self):
+        self.oauth_server()
+        self.signed_in()
+        st, _, b = self.req("POST", "/api/secrets", {"key": "mcp-oauth:eleven", "value": "pasted-0123456789"}, headers=self.auth())
+        self.assertEqual(st, 400, b)  # only a sign-in sets it
+        st, _, b = self.req("POST", "/api/secrets", {"key": "mcp-oauth:eleven", "forget": True}, headers=self.auth())
+        self.assertEqual(st, 200, b)
+        self.assertEqual(self.app.oauth_states(), {"eleven": "signed-out"})
+        self.signed_in()
+        self.assertEqual(self.req("POST", "/api/mcp/eleven/delete", {}, headers=self.auth())[0], 200)
+        self.assertFalse(self.app.secrets.has_pasted("mcp-oauth:eleven"))  # removing the server signs out too
 
 if __name__ == "__main__":
     unittest.main()

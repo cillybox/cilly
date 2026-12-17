@@ -51,7 +51,7 @@ BUILTIN_FONTS = {
 DEFAULTS = {"style": "classic", "font": "geist", "heading": "", "prose": "", "mono": "geist-mono",
             "size": 100, "prose_size": 100, "mono_size": 100}  # "" is the same as the font
 
-STANDARD = "dusk"  # the standard theme until you pick another, and again when the one in use is deleted
+STANDARD = "classic"  # the standard theme until you pick another, and again when the one in use is deleted
 
 # the landing page's colors: cold blue-black, one lavender accent
 DYSTOPIAN_COLORS = {
@@ -73,10 +73,10 @@ DYSTOPIAN_COLORS = {
     "--paper": "#e6e1d8", "--ink": "#07060b", "--on-fg": "#07060b", "--bevel-hi": "#2a2d3a", "--bevel-lo": "#08090d"}
 
 BUILTIN_THEMES = {
+    "classic": dict(DEFAULTS, name="Classic", colors={}),
     # Dystopian's colors with plain type, easy to read for a long time
     "dusk": dict(DEFAULTS, name="Dusk", font="system", heading="geist-mono", size=110, prose_size=110,
                  colors=DYSTOPIAN_COLORS),
-    "classic": dict(DEFAULTS, name="Classic", colors={}),
     # the landing page's look: pixel type (but a plain sans for long chat replies), square corners, pixel icons
     "dystopian": dict(DEFAULTS, name="Dystopian", style="terminal", font="pixelify-sans", heading="silkscreen",
                       prose="geist", size=130, prose_size=110, colors=DYSTOPIAN_COLORS),

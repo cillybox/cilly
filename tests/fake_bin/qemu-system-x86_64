@@ -3,7 +3,8 @@
 command line and plays the guest runner's side of the control protocol.
 
 Behaviour knobs (environment): FAKE_MEMOUT=good|evil|none,
-FAKE_EXPORT=good|evil|badseq|git, FAKE_ATTACH=ok|fail.  FAKE_NO_LIVE=1: a Claude Code that
+FAKE_EXPORT=good|evil|badseq|git, FAKE_EXPORT_PATH=old|ignore (a runner from before an export's
+"path", or one that says it takes it and sends everything anyway), FAKE_ATTACH=ok|fail.  FAKE_NO_LIVE=1: a Claude Code that
 doesn't take messages while it works.  FAKE_BUILD=ok|stuck: an image build VM, which finishes, or
 whose apt repeats the same retry until it's killed.  A message sent into a running task that says "refuse" is refused."""
 import base64
@@ -104,6 +105,8 @@ def working(tid, seconds):
         if not line:
             return False
         msg = json.loads(line)
+        if msg.get("type") == "interrupt":
+            say(f"interrupt asked for {msg.get('task')}")
         if msg.get("type") == "interrupt" and not OLD_RUNNER:
             hit = msg.get("task") == tid
             send(type="interrupt_ack", task=msg.get("task"), result="stopping" if hit else "idle")
@@ -166,15 +169,22 @@ def shutdown():
 
 def export(msg):
     kind = os.environ.get("FAKE_EXPORT", "good")
+    only = "" if os.environ.get("FAKE_EXPORT_PATH") else msg.get("path") or ""
+    if only and only not in ("art", "art/sprite.png", "README.md"):
+        send(type="export_failed", id=msg["id"], error=f"cannot open {only}")
+        return
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tar:
         def add(name, data: bytes, mode=0o644):
+            if only and name != only and not name.startswith(only + "/"):
+                return
             ti = tarfile.TarInfo(name)
             ti.size, ti.mode = len(data), mode
             tar.addfile(ti, io.BytesIO(data))
         d = tarfile.TarInfo("art")
         d.type = tarfile.DIRTYPE
-        tar.addfile(d)
+        if only in ("", "art"):
+            tar.addfile(d)
         add("README.md", f"exported {msg['what']}".encode())
         add("art/sprite.png", b"\x89PNG" + bytes(range(256)) * 3000, 0o755)
         if kind == "evil":
@@ -263,6 +273,7 @@ while True:
         list_files(msg)
         continue
     if t == "interrupt":
+        say(f"interrupt asked for {msg.get('task')}")
         if not OLD_RUNNER:
             send(type="interrupt_ack", task=msg.get("task"), result="idle")
         continue
@@ -315,6 +326,8 @@ while True:
         send(type="phase", phase="rm -rf /")  # not a known phase: ignored
         send(type="phase", phase="selftest")
         ready = {} if OLD_RUNNER else {"deliver": True}
+        if not OLD_RUNNER and os.environ.get("FAKE_EXPORT_PATH") != "old":
+            ready["export_path"] = True
         send(type="ready", selftest={"direct TCP blocked": True}, **ready)
         if os.environ.get("FAKE_READY_AGAIN"):  # a hostile guest: "ready" again, later
             time.sleep(float(os.environ["FAKE_READY_AGAIN"]))
@@ -410,6 +423,10 @@ while True:
             for bad in ({"used": -1}, {"used": True}, {"used": "9"}, {"used": 5, "window": 10**12}, {"used": 5, "window": 10}):
                 send(type="context", task=msg["id"], **bad)  # a hostile guest: all refused
             send(type="context", task="not-a-task", used=7)
+            send(type="usage", task=msg["id"], **{"in": 150000, "out": 30000})  # the task's tokens so far
+            for bad in ({"in": -1, "out": 0}, {"in": True, "out": 0}, {"in": 5}, {"in": 10**11, "out": 0}, {"in": "9", "out": 0}):
+                send(type="usage", task=msg["id"], **bad)  # a hostile guest: all refused
+            send(type="usage", task="not-a-task", **{"in": 7, "out": 7})
         if "stream events" in msg["instructions"]:  # a long output, then one step at a time, for UI tests
             out = "\n".join(f"line {i}: compiling module {i} of 300" for i in range(300))
             send(type="chat", task=msg["id"], events=[{"k": "tool", "id": "s0", "tool": "Bash", "verb": "Ran", "target": "./gradlew build"},

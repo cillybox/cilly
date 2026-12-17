@@ -8,6 +8,10 @@ agent's /inbox.  The content is untrusted (it came from the open web), so:
 * shown in the panel as text, never rendered as HTML,
 * forwarded to a coding agent only when you approve it (or when you turned
   on auto-forwarding for that coding agent).
+
+A coding agent's handoff to another coding agent (~/outbox/handoff/<name>.json)
+goes the same way: its files are checked and stored like findings, and they
+reach the other agent's /inbox only when you approve it.
 """
 
 from __future__ import annotations
@@ -25,8 +29,55 @@ _SAFE = re.compile(r"^[A-Za-z0-9._@+=,-][A-Za-z0-9._@+=, -]{0,120}$")
 _O_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
+HANDOFF_FILES = 10
+WHY_MAX = 500
+MESSAGE_MAX = 4000
+REQUEST_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.json$")
+REPLY_NAME = re.compile(r"^reply-([0-9a-f]{8})\.md$")
+
+
 class HandoffError(Exception):
     pass
+
+
+def safe_path(path: str) -> bool:
+    parts = path.split("/")
+    return len(parts) <= 4 and not any(p in ("", ".", "..") or not _SAFE.fullmatch(p) for p in parts)
+
+
+def parse_request(text: str) -> dict:
+    """An agent's ~/outbox/handoff/<name>.json: who it's for, why, which ~/outbox files, and what to do.
+    The reasons it gives are the panel's own words, never text from the file."""
+    try:
+        d = json.loads(text)
+    except ValueError:
+        raise HandoffError("it isn't valid JSON") from None
+    if not isinstance(d, dict):
+        raise HandoffError("it isn't a JSON object")
+    to, why, files = d.get("to"), d.get("why"), d.get("files")
+    message, reply = d.get("message", ""), d.get("reply", False)
+    if not isinstance(to, str) or not to.strip() or len(to) > 80:
+        raise HandoffError('"to" must name an agent')
+    if not isinstance(why, str) or not why.strip():
+        raise HandoffError('"why" is missing')
+    if len(why) > WHY_MAX:
+        raise HandoffError(f'"why" is longer than {WHY_MAX} characters')
+    if not isinstance(message, str):
+        raise HandoffError('"message" must be text')
+    if len(message) > MESSAGE_MAX:
+        raise HandoffError(f'"message" is longer than {MESSAGE_MAX} characters')
+    if not isinstance(reply, bool):
+        raise HandoffError('"reply" must be true or false')
+    if not isinstance(files, list) or not files or not all(isinstance(f, str) for f in files):
+        raise HandoffError('"files" must list at least one file in ~/outbox')
+    if len(files) > HANDOFF_FILES:
+        raise HandoffError(f"it lists more than {HANDOFF_FILES} files")
+    paths = [f.removeprefix("~/outbox/").strip("/") for f in files]
+    if not all(safe_path(p) for p in paths):
+        raise HandoffError("a file name has characters the panel doesn't take, or isn't under ~/outbox")
+    if len(set(paths)) != len(paths):
+        raise HandoffError("a file is listed twice")
+    return {"to": to.strip(), "why": " ".join(why.split()), "files": paths, "message": message.strip(), "reply": reply}
 
 
 def validate_files(files, max_total: int) -> tuple[list[tuple[str, str]], int]:
@@ -41,7 +92,7 @@ def validate_files(files, max_total: int) -> tuple[list[tuple[str, str]], int]:
         if not isinstance(f, dict) or not isinstance(f.get("path"), str) or not isinstance(f.get("content"), str):
             raise HandoffError("malformed file entry")
         parts = f["path"].split("/")
-        if len(parts) > 4 or any(p in ("", ".", "..") or not _SAFE.fullmatch(p) for p in parts):
+        if not safe_path(f["path"]):
             raise HandoffError(f"unsafe file name {f['path'][:80]!r}")
         data = f["content"].encode("utf-8", "strict")
         if "\x00" in f["content"]:

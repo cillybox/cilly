@@ -10,7 +10,7 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATIC = os.path.join(ROOT, "cilly", "static")
-FILES = ["app.js", "md.js", "agent.js", "ask.js", "inbox.js", "viewer.js", "pages.js", "projects.js", "mobile.js"]
+FILES = ["app.js", "md.js", "agent.js", "ask.js", "inbox.js", "viewer.js", "pages.js", "projects.js", "mobile.js", "schedules.js"]
 
 
 def playwright_ok() -> bool:
@@ -154,6 +154,62 @@ class TableTests(unittest.TestCase):
         self.assertGreaterEqual(out["narrowest"], 7 * out["fontPx"], out)
         self.assertTrue(out["scrolls"], out)
         self.assertFalse(out["pageWide"], out)
+
+
+LOOK = r"""
+const { chromium } = require("playwright");
+(async () => {
+  const browser = await chromium.launch(), page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+  await page.route("http://cilly.test/**", (r) => r.fulfill({ contentType: "text/html", body: "<div id=app></div>" }));
+  await page.goto("http://cilly.test/");
+  const [css, ...js] = JSON.parse(process.argv[2]);
+  await page.addStyleTag({ content: require("fs").readFileSync(css, "utf8") });
+  for (const f of js) await page.addScriptTag({ content: require("fs").readFileSync(f, "utf8") });
+  const out = await page.evaluate(() => {
+    const chat = el("div", { class: "msg-claude" }, renderMarkdown("Some text.\n\n## A heading\n\n| Fits | Note |\n|---|---|\n| Yes | fine |"));
+    document.body.append(el("div", { class: "chat" }, chat));
+    const px = (n, prop) => parseFloat(getComputedStyle(n)[prop]);
+    const th = chat.querySelector("th"), td = chat.querySelector("td"), pill = chat.querySelector(".md-pill");
+    const r = { prose: px(chat, "fontSize"), lineHeight: px(chat, "lineHeight") / px(chat, "fontSize"),
+      h2: px(chat.querySelector(".md-h2"), "fontSize"), thFill: getComputedStyle(th).backgroundColor,
+      sides: [th, td].map((c) => px(c, "borderLeftWidth") + px(c, "borderRightWidth")),
+      headRule: getComputedStyle(th).borderBottomColor !== getComputedStyle(td).borderBottomColor,
+      pill: getComputedStyle(pill).backgroundColor !== "rgba(0, 0, 0, 0)" && px(pill, "borderTopLeftRadius") > 8 };
+    document.documentElement.style.setProperty("--prose-scale", "1.2");
+    r.scaled = px(chat, "fontSize");
+    const extras = el("div", { class: "msg-claude" }, renderMarkdown(["NOTE", "TIP", "WARNING", "IMPORTANT"].map((k) => `> [!${k}]\n> Body.`).join("\n\n") + "\n\n- [x] done\n- [ ] not yet"));
+    document.body.append(extras);
+    const edges = [...extras.querySelectorAll(".md-callout")].map((q) => getComputedStyle(q).borderLeftColor);
+    r.callouts = { edges: new Set(edges).size, labels: [...extras.querySelectorAll(".md-callout-label")].every((l, i) => getComputedStyle(l).color === edges[i]),
+      width: px(extras.querySelector(".md-callout"), "borderLeftWidth"),
+      shown: [...extras.querySelectorAll(".md-callout")].every((q) => getComputedStyle(q).visibility === "visible" && getComputedStyle(q).position === "static") };
+    r.boxes = [...extras.querySelectorAll("input.md-check")].map((b) => [b.type, b.disabled, b.checked, getComputedStyle(b.closest("li")).listStyleType]);
+    return r;
+  });
+  console.log(JSON.stringify(out));
+  await browser.close();
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+
+
+@unittest.skipUnless(playwright_ok(), "node with Playwright not installed")
+class ChatLookTests(unittest.TestCase):
+    def test_chat_text_and_tables_look(self):
+        """Chat text is 15 px before the user's text size, tables have rules between rows only, and a verdict is a pill."""
+        files = [os.path.join(STATIC, "style.css")] + [os.path.join(STATIC, f) for f in ("app.js", "md.js")]
+        r = subprocess.run(["node", "-", json.dumps(files)], input=LOOK, capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        out = json.loads(r.stdout)
+        self.assertEqual(out["prose"], 15, out)
+        self.assertEqual(out["scaled"], 18, out)
+        self.assertAlmostEqual(out["lineHeight"], 1.6, places=2)
+        self.assertEqual(out["h2"], 18, out)
+        self.assertEqual(out["thFill"], "rgba(0, 0, 0, 0)", out)
+        self.assertEqual(out["sides"], [0, 0], out)
+        self.assertTrue(out["headRule"], out)
+        self.assertTrue(out["pill"], out)
+        self.assertEqual(out["callouts"], {"edges": 4, "labels": True, "width": 3, "shown": True}, out)  # each kind its own colour, the label in it
+        self.assertEqual(out["boxes"], [["checkbox", True, True, "none"], ["checkbox", True, False, "none"]], out)
 
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")

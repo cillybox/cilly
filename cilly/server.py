@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import base64
 import binascii
+import calendar
 import hashlib
 import hmac
+import html
 import json
 import os
 import re
@@ -29,14 +31,18 @@ import threading
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import asks as AK
+from . import backlog as BL
 from . import config as C
 from . import github as GH
 from . import models as MS
+from . import mcp_oauth as MO
 from . import handoff as H
 from .egress_proxy import NOT_FIXED_BY_ALLOWING, OPEN_WEB, OPEN_WEB_PORTS, Refused, RouteDown, normalize_allowlist, site_allowed, valid_port
 from .inject import InjectError, Manifest, scan
@@ -49,6 +55,7 @@ from . import launch as L
 from . import filecheck
 from .devices import DeviceError, DeviceStore
 from . import projects as PJ
+from . import schedules as SC
 from . import skills as SK
 from . import themes as TH
 from .tor import Tor
@@ -56,7 +63,7 @@ from . import routed
 from . import wireguard as WG
 from . import sshtunnel as ST
 from .base_image import PRESETS, RECIPES
-from .vm import Manager, VMError, bwrap_blocker, default_image, image_info, images_dir, list_base_images
+from .vm import _ACTIVE, Manager, VMError, bwrap_blocker, default_image, image_info, images_dir, list_base_images
 
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 _STATIC_FILES = {"/": ("index.html", "text/html; charset=utf-8"),
@@ -71,6 +78,7 @@ _STATIC_FILES = {"/": ("index.html", "text/html; charset=utf-8"),
                  "/mobile.js": ("mobile.js", "text/javascript; charset=utf-8"),
                  "/viewer.js": ("viewer.js", "text/javascript; charset=utf-8"),
                  "/setup.js": ("setup.js", "text/javascript; charset=utf-8"),
+                 "/schedules.js": ("schedules.js", "text/javascript; charset=utf-8"),
                  "/style.css": ("style.css", "text/css; charset=utf-8"),
                  "/logo.png": ("logo.png", "image/png"),
                  "/favicon.ico": ("favicon.ico", "image/x-icon"),
@@ -96,16 +104,42 @@ MAX_BODY = 1024 * 1024
 UPLOAD_TTL = 3600  # uploaded attachments not used in a message within an hour are deleted
 MANIFEST_TTL = 30 * 60  # a scan result is valid for 30 minutes
 ATTACHABLE_TTL = 60  # reopening Attach repository doesn't ask GitHub again
+PR_CI_TTL = 60  # how long a pull request's checks are shown before GitHub is asked again
 MODEL_LIST_TTL = 60  # how long a model server's list of models is kept
 CREDS_RETRY = 30  # seconds before "can't save secrets on this PC" is checked again (after installing secret-tool)
 MAX_BUILD_QUEUE = 8  # image builds that may wait for the one running
 # What a VM can leave waiting on you: findings it delivered, and questions it asked
 MAX_UNDECIDED_FINDINGS = 50  # per research agent
 MAX_PENDING_REQUESTS = 50    # per coding agent
+ROLE_MAX, ROLE_NOTE_MAX = 40, 200  # an agent's role ("Reviewer") and one line on what it does
+NEW_AGENT_FILE = "new-agent.json"  # in ~/outbox: an agent asks you for a new permanent agent
+NEW_AGENT_WHY_MAX, NEW_AGENT_INSTRUCTIONS_MAX = 500, 4000
+MAX_WAITING_NEW_AGENTS = 3  # per agent
+
+
+def cut_off_note(jobs: list) -> str:
+    """Added to the agent's next message when its last run ended with background work still going, so it
+    can start that work again rather than wait for results that never come.  The descriptions are the
+    agent's own, from its tool calls."""
+    return ("A note from cilly. Your last session ended while these background jobs were still running, and they were "
+            "stopped with it:\n" + "\n".join(f"- {j}" for j in jobs) + "\nStart them again if they still matter.")
+
+
+def task_turns(a, tid: str) -> int:
+    """A task's turns: its own, plus one for each message sent into it while it ran."""
+    return 1 + sum(1 for t in a.meta.get("tasks", []) if t.get("into") == tid)
 
 
 # what the guest's boot self-test asks the proxy for, expecting a refusal (cilly/guest/cilly-runner.py)
 SELFTEST_PROBES = {"selftest.invalid:443", "example.com:443", "10.0.2.2:443", "api.github.com:22"}  # example.com: images built before
+
+
+def log_time(ts) -> float:
+    """A log line's "2026-10-14T05:12:03Z" in seconds since the epoch, or 0."""
+    try:
+        return calendar.timegm(time.strptime(str(ts), "%Y-%m-%dT%H:%M:%SZ"))
+    except ValueError:
+        return 0
 
 TOOLCHAIN_NOTES = {
     "java": "Java 25 (OpenJDK, with JAVA_HOME set) and Maven. Gradle projects use their ./gradlew",
@@ -116,7 +150,9 @@ TOOLCHAIN_NOTES = {
     "browser": "headless Chromium with Playwright. Run `npx playwright screenshot <url> shot.png` for a quick "
                "screenshot, or use require('playwright') in Node for more. Websites go through the same allowlist, and "
                "pages you serve inside the VM on localhost always work. You can look at a screenshot by reading the "
-               "image file. Put the ones the user should see in ~/outbox/",
+               "image file. Put the ones the user should see in ~/outbox/. The model takes only a limited number of "
+               "images per request and drops the rest, so to review many at once run `contact-sheet sheet.png a.png "
+               "b.png ...` (up to 30) and read the one sheet, which numbers and labels them",
     "decompilers": "decompilers for Java: `vineflower [options] <jar> <outdir>` decompiles a jar or class file (`cfr <jar> <outdir> [options]` "
                    "is a second opinion when it struggles), and `jar-diff "
                    "<old.jar> <new.jar> [outdir]` compares two versions of a jar (classes, resource files, and YAML, JSON "
@@ -145,20 +181,36 @@ TOOLCHAIN_NOTES = {
 }
 
 
-def vm_notes(meta: dict, toolchains=(), cfg: dict | None = None) -> str:
+def owner_tz(tz) -> ZoneInfo | None:
+    """A time zone name from the browser, only when this PC knows it."""
+    if not isinstance(tz, str) or len(tz) > 64 or not re.fullmatch(r"[A-Za-z_]+(/[A-Za-z0-9_+-]+){0,2}", tz):
+        return None
+    try:
+        return ZoneInfo(tz)
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        return None
+
+
+def vm_notes(meta: dict, toolchains=(), cfg: dict | None = None, peers=(), handoff_auto: bool = False) -> str:
     """The "About this machine" section added to an agent's CLAUDE.md, so it
     knows where things are and what it can't do (and doesn't burn turns finding out)."""
     research = meta.get("profile") == "research"
+    hold = 0 if research else ((cfg or {}).get("egress") or {}).get("hold_seconds", 0)
+    then = (f". A request to a blocked host waits up to {hold} s while the user decides, and goes through if they "
+            "allow it, so keep it going rather than give up at once (give a tool with a shorter timeout a longer "
+            "one). If it stays blocked," if hold else ", so")
     out = ["# About this machine (added by cilly)", "",
            "- You run inside a disposable virtual machine started by cilly, the user's control panel. "
            "The user's own computer, files and accounts are not reachable from here.",
            "- Only hosts on an allowlist can be reached, through a proxy that the usual tools (curl, git, npm, pip, "
            "Gradle and so on) already use. Just try what you need. When a host is blocked, the user sees it in the "
-           "panel and can allow it, so say which host you needed and why, then carry on without it or wait for them. "
+           f"panel and can allow it{then} say which host you needed and why, then carry on without it or wait for them. "
            "Never try to get around a block (other hosts, mirrors, raw IPs, DNS tricks, tunnels).",
            "- No sudo or root, and no system packages. The image has git, gh, Python 3, Node and npm, gcc, g++, make, "
            "ripgrep, curl and jq. Anything else goes in your home directory (npm, pip --user, a download). If a whole "
            "toolchain is missing, tell the user, who can build a VM image with it."]
+    if meta.get("role") or meta.get("role_note"):
+        out.append("- Your role: " + " ".join(x for x in (meta.get("role") and meta["role"].rstrip(".") + ".", meta.get("role_note")) if x))
     out += [f"- Also installed: {TOOLCHAIN_NOTES[t]}." for t in toolchains if t in TOOLCHAIN_NOTES]
     if isinstance(meta.get("cpus"), int) and isinstance(meta.get("memory_mb"), int):
         out.append(f"- This VM has {meta['cpus']} CPU{'s' if meta['cpus'] != 1 else ''} and {meta['memory_mb']} MiB of memory. "
@@ -166,9 +218,17 @@ def vm_notes(meta: dict, toolchains=(), cfg: dict | None = None) -> str:
                    "out of memory: run fewer heavy tools at once, or give them less, such as a smaller Java heap.")
     out += _lifecycle_notes(meta, research)
     out.append("- Files the user attaches to a message are under /attachments/ (read-only).")
+    out.append("- A message from the user may end with a note from cilly: a check-in request when a task has run long or "
+               "cost much (answer it in one short message at your next step, then go on unless they say stop), the names of "
+               "background jobs that were still running when your last session ended (start them again if they still matter; "
+               "their results won't arrive on their own), or why a file of yours was refused.")
     out.append("- Keep one line in ~/status.txt on where your work stands: what you're doing now, or what you finished "
                "and what's next. Plain text, at most about 80 characters, for example \"Added per-site ports, tests pass, "
                "PR open\". The user sees it next to your name in the panel.")
+    out.append("- The user's presence is in /run/cilly-owner.json when the panel sent it: panel (pc, phone or away), "
+               "typing (true when they typed in the last few minutes), and their time zone and local time if they "
+               "chose to share them. Read it before a check-in, no more than once a minute. Without the file, assume "
+               "they're away.")
     out.append("- When you need decisions only the user can make, write your questions to ~/ask/<name>.json, end your "
                "turn and wait: the answers arrive as the next message. Don't ask about anything you can decide or find "
                "out yourself. The file is JSON: {\"version\": 1, \"questions\": [...]} with 1 to 4 questions. Each "
@@ -176,6 +236,11 @@ def vm_notes(meta: dict, toolchains=(), cfg: dict | None = None) -> str:
                "short paragraph), \"options\" (2 to 4, each with a short \"label\" and an optional one-line "
                "\"description\") and \"multi\" (true when several options may be picked). Put the option you "
                "recommend first. The user can also answer in their own words.")
+    out.append("- To show the user work for review (renders, a diff, a document), write ~/ask/<name>.json as "
+               "{\"version\": 1, \"review\": {\"title\": \"...\", \"note\": \"...\", \"images\": [...], \"files\": [...]}} "
+               "and end your turn. The title has up to 80 characters, the note up to 1000 (Markdown), and images and files "
+               "are up to 6 paths each under ~/outbox, such as \"renders/v2.png\". The first image is shown large. The user "
+               "approves or asks for a redo, and the answer arrives as the next message, naming the file and the image.")
     if (meta.get("inject") or {}).get("path_in_vm"):
         out.append("- /inject holds reference files from the user, read-only. Copy anything you want to change."
                    + (" A copy was also put in ~/scratch when this VM started, so work on that one. Files already "
@@ -186,7 +251,7 @@ def vm_notes(meta: dict, toolchains=(), cfg: dict | None = None) -> str:
                    "in ~/outbox/ except images moves to ~/sent/<task id>/. Images you save directly in ~/outbox/ (PNG, JPEG, GIF "
                    "or WebP) stay there and show up in the user's chat, but they're never passed on to other agents. "
                    "Opening an image with your Read tool shows it to you, not to the user.")
-        return "\n".join(out) + "\n"
+        return "\n".join(out + _panel_notes(meta, toolchains, research)) + "\n"
     out.append("- ~/outbox/ is for files meant for the user (reports, screenshots, generated images, archives). "
                "The user can look at them in the panel, download them, or copy them to their computer with the Export "
                "button. Tell them what you put there. Images you save there also show up in the chat. Opening an image "
@@ -196,6 +261,37 @@ def vm_notes(meta: dict, toolchains=(), cfg: dict | None = None) -> str:
                   + (", which is right after your turn, so the user may not get to see it. Commit files that must last."
                      if meta.get("auto_stop") and meta.get("repo") else
                      ", which is right after your turn, so the user may not get to see it." if meta.get("auto_stop") else ".")))
+    out.append(f"- To get a message from the user's panel later (a check after a fix, a reminder for yourself), write "
+               f"~/outbox/{SC.FILE} before your turn ends, as JSON: {{\"when\": \"+12h\", \"prompt\": \"...\"}}. \"when\" is "
+               "\"+<N>h\" or \"+<N>m\" from now, or a UTC time like \"2026-12-16T18:00:00Z\", at most 30 days ahead. \"prompt\" "
+               f"is the message you'll get, up to {SC.PROMPT_MAX} characters. The user approves it first. It arrives as a normal "
+               "message once your turn is over, so it never interrupts you.")
+    out.append(f"- To hand work to another of the user's coding agents, write ~/outbox/handoff/<name>.json before your "
+               "turn ends, as JSON: {\"to\": \"<agent name>\", \"why\": \"<one or two sentences>\", \"files\": "
+               "[\"<path under ~/outbox>\", ...], \"message\": \"<what it should do>\", \"reply\": true}. Put the files in "
+               "~/outbox first. Up to "
+               f"{H.HANDOFF_FILES} UTF-8 text files, at most {H.MAX_FILE >> 20} MB each and {(cfg or {}).get('research', {}).get('max_delivery_bytes', 2 << 20) // (1 << 20)} MB together. \"why\" "
+               f"is up to {H.WHY_MAX} characters and \"message\" up to {H.MESSAGE_MAX}. "
+               + (handoff_auto_note((cfg or {}).get("research", {}).get("yolo_rounds", 3)) if handoff_auto else
+                  "The user approves each handoff before anything is sent, and may send it to another agent. ")
+               + "With \"reply\": true, the other agent can answer, and its reply arrives as a message"
+               + ("" if handoff_auto else " once the user approves it")
+               + ". Use a new name for each handoff, because a file "
+               "left as it was is read only once. Research agents can't send or receive handoffs, because they have the open web.")
+    out.append("- To ask the user for a new permanent coding agent (a reviewer, someone to own one part of the work), "
+               f"write ~/outbox/{NEW_AGENT_FILE} before your turn ends, as JSON: {{\"name\": \"...\", \"role\": \"...\", "
+               "\"role_note\": \"...\", \"why\": \"...\", \"repo\": \"owner/name\" or null, \"project\": \"<project name>\" or "
+               "null, \"instructions\": \"...\"}. The name takes letters, digits, spaces and . _ - (up to 48), the role up to "
+               f"{ROLE_MAX} characters, the role note (one line on what it does) up to {ROLE_NOTE_MAX}, \"why\" up to {NEW_AGENT_WHY_MAX} "
+               f"and \"instructions\" (its own CLAUDE.md) up to {NEW_AGENT_INSTRUCTIONS_MAX}. The user decides, and may change any of "
+               "it. Your chat says when it's created or dismissed. Once it's created, you can hand work to it.")
+    if peers:
+        if any("(" in p or ": " in p for p in peers):  # roles or notes (names have neither): one line each, so their commas stay theirs
+            out.append("- The user's other coding agents, which can take a handoff (the ones in your project first). "
+                       "Use the exact name:\n" + "\n".join("  - " + p for p in peers))
+        else:
+            out.append("- The user's other coding agents, which can take a handoff (the ones in your project first): "
+                       + ", ".join(peers) + ". Use the exact name.")
     if meta.get("repo"):
         out.append(f"- Your working folder is a git checkout of {meta['repo']}. Commit your work on the branch "
                    "you start on. When your turn ends, cilly commits anything left over, pushes the branch and "
@@ -218,7 +314,41 @@ def vm_notes(meta: dict, toolchains=(), cfg: dict | None = None) -> str:
                    "ask the research agent: write one question per markdown file in ~/requests/ and finish your turn. "
                    "The panel collects them when your turn ends, and answers arrive read-only under /inbox/. "
                    "Hosts on the allowlist you can reach yourself, so try those first.")
-    return "\n".join(out) + "\n"
+    return "\n".join(out + _panel_notes(meta, toolchains, research)) + "\n"
+
+
+def handoff_auto_note(limit) -> str:
+    return ("Your project lets its coding agents hand work to each other without the user's review: a handoff to "
+            "another coding agent in your project is sent at once, still with its files checked. "
+            + (f"After {limit} in a row, replies included, the next one waits for the user until they write to one of you. " if limit is not None else "")
+            + "A handoff to an agent outside your project waits for the user. ")
+
+
+def _panel_notes(meta: dict, toolchains, research: bool) -> list:
+    """How the panel's chat shows an agent's replies (md.js), so it writes for that instead of guessing."""
+    browser = "browser" in toolchains
+    where = ["[name](~/outbox/report.md)"] + ([] if research or meta.get("repo") else ["[name](~/scratch/notes.txt)"])
+    if meta.get("repo"):
+        where.append("a path in your repository such as [main](src/main.py)")
+    return ["", "# How the panel shows what you write (added by cilly)", "",
+            "- The chat renders GitHub-flavoured Markdown: headings, bold, italics, inline code, bullet and numbered "
+            "lists, task lists (- [ ] and - [x]), tables, fenced code blocks with a language (shown as a label with a Copy "
+            "button) and blockquotes.",
+            "- A blockquote whose first line is [!NOTE], [!TIP], [!WARNING] or [!IMPORTANT] shows as a coloured callout "
+            "box with that label.",
+            "- A table cell that is only Yes, No, OK, Passed, Failed, Missing, Done or Pending shows as a coloured pill.",
+            "- The user reads on a phone too, so keep tables to 4 columns or fewer and paragraphs short.",
+            "- Images you save in ~/outbox show under the tool line that wrote them. To show one in your reply, write "
+            "![what it shows](outbox/name.png). Any other image address shows only its description, never the image.",
+            "- Link a file in your VM with " + " or ".join([", ".join(where[:-1]), where[-1]] if len(where) > 1 else where) + ", and the user can open it in the panel. Paths with .. "
+            "stay plain text.",
+            "- Mermaid and other diagram code isn't drawn. It shows as code, so render the diagram to a PNG yourself"
+            + (" (for example an HTML page and a Playwright screenshot)" if browser else "")
+            + ", save it in ~/outbox and show that."
+            + (" For many images, put them on one sheet with contact-sheet and show the sheet." if browser else ""),
+            "- For a question with options, use ~/ask/<name>.json. To show work for approval, use the review shape. Both are "
+            "described above.",
+            "- Keep replies short. Put long output, such as a full report or a log, in a file in ~/outbox and link to it."]
 
 
 def _lifecycle_notes(meta: dict, research: bool) -> list:
@@ -285,9 +415,14 @@ def check_resources(cpus: int, mem: int, cfg: dict, disk: int | None = None) -> 
 # more, so a cap under that would change nothing.
 BASH_LIMIT = (2, 240)
 TASK_LIMIT = (5, 1440)
-# How long Claude Code lets background commands and subagents run after its last reply (its own default
-# is 10 min).  0: until they end, which the task time limit still bounds.
+# How long Claude Code lets background commands and subagents run after its last reply.  Its own default
+# is 10 min, which cuts long subagent jobs off, so unset means BG_DEFAULT.  0: until they end.  The
+# task time limit bounds it either way.
 BG_LIMIT = (0, 1440)
+BG_DEFAULT = 720
+# Check in after: minutes and thousand tokens of one task (0 or None: off)
+CHECKIN_MINUTES = (5, 1440)
+CHECKIN_KTOKENS = (10, 100_000)
 
 
 def agent_limits(meta: dict) -> dict:
@@ -296,7 +431,8 @@ def agent_limits(meta: dict) -> dict:
     def ok(v, bounds):
         return type(v) is int and bounds[0] <= v <= bounds[1]
     used = {k: meta.get(k) if ok(meta.get(k), b) else None
-            for k, b in (("bash_limit_minutes", BASH_LIMIT), ("bg_limit_minutes", BG_LIMIT), ("task_limit_minutes", TASK_LIMIT))}
+            for k, b in (("bash_limit_minutes", BASH_LIMIT), ("bg_limit_minutes", BG_LIMIT), ("task_limit_minutes", TASK_LIMIT),
+                         ("checkin_minutes", CHECKIN_MINUTES), ("checkin_ktokens", CHECKIN_KTOKENS))}
     return dict(used, limits_ignored=[k for k, v in used.items() if v is None and meta.get(k) is not None])
 
 
@@ -473,7 +609,11 @@ class App:
         self._mcp_seen = self._load_mcp_seen(self._cfg.get("mcp_servers", {}))
         self._sweep_mcp(self._cfg.get("mcp_servers", {}))  # removed or edited while the panel was off
         self.manager.panel_port = port
-        self.manager.known_secrets = self.secrets.values
+        self.manager.known_secrets = self._known_secrets
+        self.oauth_pending = MO.Pending()  # sign-ins started here and not back yet
+        self._oauth_lock = threading.Lock()  # one refresh at a time: a refresh token may be good only once
+        self._oauth_bad: set = set()  # servers whose refresh failed: Needs sign-in
+        self._oauth_checked = 0.0
         self.manifests: dict[str, Manifest] = {}
         self.uploads: dict[str, dict] = {}  # upload id -> {aid, name, path, size, created}
         self._uploads_lock = threading.Lock()
@@ -487,6 +627,11 @@ class App:
         self._model_lists: dict = {}  # model server -> its models, when they were asked, and any error
         self._model_ctx: dict = {}  # (server, address, model) -> (its context in tokens or None, when it was asked)
         self._attachable: dict = {}  # (repo, token name) -> (when, GitHub's overview of it), for Attach repository
+        self._pr_ci: dict = {}  # pull request URL -> (when asked, its checks or None)
+        self._pr_ci_lock = threading.Lock()
+        self.presence = {"pc": 0.0, "phone": 0.0, "typing": 0.0, "tz": None}  # from the browsers' state polls
+        self._owner_sent: dict = {}  # agent id -> the owner info it was sent last
+        self._sched_lock = threading.RLock()  # schedules change in config.json: one change at a time
 
     @staticmethod
     def _config_mtime():
@@ -547,6 +692,8 @@ class App:
         for srv in cfg.get("mcp_servers", {}).values():
             for var in C.mcp_vars(srv):
                 refs[f"mcp:{var}"] = cfg.get("mcp_secrets", {}).get(var, {})
+        for name in self._oauth_servers(cfg):
+            refs[f"mcp-oauth:{name}"] = cfg.get("mcp_oauth", {}).get(name, {})
         for name, r in cfg["egress"].get("routes", {}).items():
             if r.get("user") or r.get("kind") == "wireguard":
                 refs[f"route:{name}"] = r.get("secret", {})  # the proxy's password, or the VPN's keys
@@ -598,7 +745,8 @@ class App:
     def _agent_mcp(self, ag) -> dict:
         lib = self.cfg().get("mcp_servers", {})
         # an edit by hand that the next sweep hasn't seen yet doesn't reach the agent
-        return {n: lib[n] for n in ag.meta.get("mcp") or [] if n in lib and self._mcp_seen.get(n) == mcp_fingerprint(lib[n])}
+        return {n: C.mcp_for_vm(n, lib[n]) for n in ag.meta.get("mcp") or []
+                if n in lib and self._mcp_seen.get(n) == mcp_fingerprint(lib[n])}
 
     def _agent_plugins(self, ag) -> list:
         """The plugins ticked for a coding agent, as its VM installs them."""
@@ -632,7 +780,11 @@ class App:
             pol["claude_md"] = (pol.get("claude_md") or "").rstrip("\n") + "\n\n" + project_notes(p)
         if pol.pop("vm_notes", True):
             tools = image_info(self._image_of(ag))["toolchains"] if self._image_of(ag) else []
-            pol["claude_md"] = (pol.get("claude_md") or "").rstrip("\n") + "\n\n" + vm_notes(ag.meta, tools, self.cfg())
+            auto = bool(p and p["handoff_auto"]) and ag.meta.get("profile") != "research"
+            pol["claude_md"] = (pol.get("claude_md") or "").rstrip("\n") + "\n\n" + vm_notes(ag.meta, tools, self.cfg(), self._peers_of(ag), auto)
+        if ag.meta.get("profile") != "research":
+            with ag.lock:
+                pol["claude_md"] = (pol.get("claude_md") or "").rstrip("\n") + "\n\n" + BL.notes(ag.meta)
         if ag.meta.get("claude_md"):
             pol["claude_md"] = ((pol.get("claude_md") or "").rstrip("\n") + "\n\n# Instructions for this agent (added by cilly)\n\n"
                                 + ag.meta["claude_md"] + "\n")
@@ -643,11 +795,31 @@ class App:
         if ag.running and ag.ready.is_set():
             ag.send({"type": "policy", "policy": self.policy_for(ag)})
 
+    def _peers_of(self, ag) -> list:
+        """The other coding agents, which this one may hand work to, as "name (role): note": its project's first."""
+        if ag.meta.get("profile") == "research":
+            return []
+        others = [a for a in self.manager.agents.values()
+                  if a.id != ag.id and a.meta.get("profile") != "research" and not a.meta.get("archived")]
+        mine = ag.meta.get("project")
+        return [a.meta["name"] + (f" ({a.meta['role']})" if a.meta.get("role") else "")
+                + (f": {a.meta['role_note']}" if a.meta.get("role_note") else "")
+                for a in sorted(others, key=lambda a: (a.meta.get("project") != mine, a.meta["name"].lower()))]
+
+    def _push_peers(self) -> None:
+        """An agent was made, renamed, moved or deleted: the others' notes name it, so they get the policy again."""
+        for a in list(self.manager.agents.values()):
+            if a.meta.get("profile") != "research":
+                self._push_policy(a)
+
     def _mcp_env(self, ag) -> dict:
         env = {}
         refs = self.secret_refs()
-        for srv in self._agent_mcp(ag).values():
+        for name, srv in self._agent_mcp(ag).items():
             for var in C.mcp_vars(srv):
+                if var == C.oauth_var(name) and name in self._oauth_servers(self.cfg()):
+                    env[var] = self._oauth_access(name)  # a stand-in for it before it reaches the VM (_stand_ins)
+                    continue
                 key = f"mcp:{var}"
                 env[var] = self._secret(key, refs.get(key, {}), f"{var} (used by an MCP server this agent has)")
         return env
@@ -832,13 +1004,15 @@ class App:
     # -- API handlers ------------------------------------------------------
     def api_state(self, q) -> dict:
         cfg = self.cfg()
+        for ag in list(self.manager.agents.values()):  # a VM that stopped, or the panel restarting, ends tasks without after_task
+            self._backlog_dropped(ag)
         waiting: dict = {}
         for it in self._inbox_items():
             waiting[it["agent"]] = waiting.get(it["agent"], 0) + 1
         idle = cfg["vm"]["idle_stop_minutes"]
         return {
             "agents_list": [dict(a, status=agent_status(a, waiting.get(a["id"], 0), idle), idle_stop=idle_stop_minutes(a, idle),
-                                 **agent_limits(a)) for a in self.manager.list()],
+                                 pr_ci=self._pr_ci_of(a), **agent_limits(a)) for a in self.manager.list()],
             "projects": [self._project_public(p) for p in self.projects.list()],
             "repos": C.repos(cfg),
             # each token is a bot account: who its agents commit as, and its repositories (the first is the default)
@@ -865,8 +1039,9 @@ class App:
             "host": HOST.info(tools),  # the distribution, and the command for each missing piece
             "service": L.service_status(),  # starts with your login
             "allow_live_share": cfg["inject"].get("allow_live_share", False),
-            "mcp_servers": {n: {"type": s.get("type", "stdio"), "hosts": C.mcp_hosts(s), "secrets": C.mcp_vars(s)}
-                            for n, s in cfg.get("mcp_servers", {}).items()},
+            "mcp_servers": {n: {"type": s.get("type", "stdio"), "hosts": C.mcp_hosts(s), "secrets": C.mcp_vars(s),
+                                **({"oauth": oauth[n]} if n in oauth else {})}
+                            for oauth in [self.oauth_states()] for n, s in cfg.get("mcp_servers", {}).items()},
             "home": os.path.expanduser("~"),
             "speech": {"enabled": bool(cfg["speech"]["enabled"] and cfg["speech"]["whisper_url"]),
                        "max_seconds": cfg["speech"]["max_seconds"], "timeout_s": cfg["speech"]["timeout_s"],
@@ -877,6 +1052,7 @@ class App:
             "secret_names": {"agents": {k: sorted(v.get("secrets", {})) for k, v in cfg["agents"].items()},
                              "research": sorted(cfg["research"].get("secrets", {}))},
             "permission_mode": cfg["claude_policy"]["permission_mode"],
+            "available_models": self._available_models(cfg),
             "allow_count": len(cfg["egress"]["allow"]),
             "open_web_ports": [p for p in OPEN_WEB_PORTS if p in cfg["egress"]["ports"]],  # what research agents reach
             "egress_ports": cfg["egress"]["ports"],  # what a site allowed without a port gets
@@ -892,6 +1068,39 @@ class App:
                        "kinds": {n: r["kind"] for n, r in cfg["egress"].get("routes", {}).items()},
                        "tor": self.tor.status(), "wireguard": self.wg.status(), "ssh": self.ssh.status()},
         }
+
+    @staticmethod
+    def _available_models(cfg) -> list[str] | None:
+        """The policy's availableModels: the only Claude models Claude Code lets agents use. None: any."""
+        got = cfg["claude_policy"].get("managed_settings", {}).get("availableModels")
+        return [m for m in got if isinstance(m, str)] if isinstance(got, list) else None
+
+    def _pr_ci_of(self, a: dict) -> str | None:
+        """The agent's pull request's checks as last seen, asking GitHub again in the background once a minute."""
+        m = re.fullmatch(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)", a.get("pr") or "")
+        if not m or m.group(1) != a.get("repo"):
+            return None
+        now = time.monotonic()
+        with self._pr_ci_lock:
+            at, ci = self._pr_ci.get(m.group(0), (None, None))
+            if at is None or now - at >= PR_CI_TTL:
+                self._pr_ci[m.group(0)] = (now, ci)  # one question at a time
+                threading.Thread(target=self._fetch_pr_ci, args=(m.group(0), m.group(1), int(m.group(2)), a.get("account")), daemon=True).start()
+        return ci
+
+    def _fetch_pr_ci(self, url: str, repo: str, number: int, account: str | None) -> None:
+        cfg = self.cfg()
+        name = C.token_for_repo(cfg, repo, account)
+        try:  # the agent's bot account reads its own pull request; the panel's token is the fallback
+            tok = self.secrets.get(f"token:{name}", cfg["tokens"][name].get("secret", {})) if name else self.panel_token()
+        except SecretError:
+            tok = self.panel_token()
+        try:
+            ci = GH.pr_checks(repo, tok, number)
+        except (GH.GitHubError, OSError, ValueError):
+            return  # keep what was shown, and ask again in a minute
+        with self._pr_ci_lock:
+            self._pr_ci[url] = (time.monotonic(), ci)
 
     # -- themes and fonts -----------------------------------------------------
     def _appearance(self, cfg=None) -> dict:
@@ -1235,8 +1444,8 @@ class App:
         payload["timeout_s"] = task * 60
         if bash:  # not in "env": that holds secrets, which are hidden in the logs
             payload["agent_env"] = dict(payload["agent_env"], BASH_MAX_TIMEOUT_MS=str(bash * 60_000))
-        if lim["bg_limit_minutes"] is not None:  # 0: Claude Code waits for them, until the task time limit
-            payload["agent_env"] = dict(payload["agent_env"], CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=str(lim["bg_limit_minutes"] * 60_000))
+        bg = BG_DEFAULT if lim["bg_limit_minutes"] is None else lim["bg_limit_minutes"]  # 0: Claude Code waits for them
+        payload["agent_env"] = dict(payload["agent_env"], CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=str(bg * 60_000))
         if local:  # Claude Code as always, pointed at your model server through the agent's proxy
             m = local["model"]
             payload["agent_env"] = dict(payload["agent_env"], ANTHROPIC_BASE_URL=f"https://{local['host']}",
@@ -1533,7 +1742,7 @@ class App:
         cfg = self.cfg()
         if (ag.running and not (ag.tls and ag.tls.get("tokens", True))) or \
                 (not ag.running and not cfg["egress"].get("keep_tokens", True)):
-            return env
+            return self._oauth_held(ag, env, env)
         have = set(ag.tls["hosts"]) if ag.running else None
         out, tokens = dict(env), {}
         mcp = self._mcp_token_hosts(ag)
@@ -1556,7 +1765,19 @@ class App:
             if name in C.TOKEN_HOSTS and "github.com" in hosts and ag.meta.get("repo"):
                 own = cfg["egress"].get("push_own_branches", True)
                 t["github"] = {"repo": ag.meta["repo"], "push": C.push_rule(cfg, ag.id) if own else None}
+        self._oauth_held(ag, env, out)
         self.manager.set_tokens(ag, list(tokens.values()))
+        return out
+
+    def _oauth_held(self, ag, env: dict, out: dict) -> dict:
+        """An OAuth access token never goes into a VM: only its stand-in does, or the task doesn't start."""
+        for var, value in env.items():
+            if var.startswith(C.OAUTH_VAR_PREFIX) and out.get(var) == value:
+                name = next((n for n in self._oauth_servers(self.cfg()) if C.oauth_var(n) == var), var)
+                if ag.meta.get("profile") == "research" or not self.cfg()["egress"].get("keep_tokens", True) or not ag.running:
+                    raise ApiError(f"{name} signs in with OAuth, and its token stays on this PC. That needs Keep tokens on this PC, "
+                                   f"in a coding agent. Turn {name} off for this agent, or turn the setting on.")
+                raise ApiError(f"This agent started before it had {name}. Stop it and start it again, then try again.")
         return out
 
     def _secret(self, key: str, ref: dict, what: str) -> str:
@@ -1596,9 +1817,11 @@ class App:
             "pr_title": "",
         }
 
-    def api_create_agent(self, body) -> dict:
+    def api_create_agent(self, body, claude_md: str = "") -> dict:
+        """claude_md: its own instructions, only from the panel itself (a new agent an agent asked for)."""
         cfg = self.cfg()
         name = self._agent_name(body.get("name"))
+        role, role_note = self._role_text(body.get("role"), "role"), self._role_text(body.get("role_note"), "role_note")
         mode = body.get("mode", "ephemeral")
         if mode not in ("ephemeral", "persistent", "memory"):
             raise ApiError("mode must be ephemeral, persistent or memory")
@@ -1667,6 +1890,7 @@ class App:
         ag.set(egress_skip=skip, account=account)
         ag.set(mcp=sorted(set(mcp)), image=image, route=route, keep_outbox=keep,
                plugins=sorted(set(plugins)) if profile == "coding" else [], skills=sorted(set(skills)) if profile == "coding" else [])
+        ag.set(role=role, role_note=role_note, **({"claude_md": PJ.clean_text(claude_md, PJ.MAX_INSTRUCTIONS)} if claude_md else {}))
         if project:
             d = project["defaults"]
             local = d.get("model_server") if d.get("model_server") in self.cfg().get("model_servers", {}) else None
@@ -1695,6 +1919,7 @@ class App:
                                manifest=manifest, inject_mode=imode, inject_to_scratch=to_scratch)
         except (VMError, InjectError) as e:
             raise ApiError(str(e)) from None
+        self._push_peers()  # the others' notes name the new agent
         return dict(ag.public(), **({"note": note} if note else {}))
 
     @staticmethod
@@ -1734,7 +1959,9 @@ class App:
         except (VMError, InjectError) as e:
             raise ApiError(str(e)) from None
 
-    def api_agent_message(self, aid: str, body) -> dict:
+    def api_agent_message(self, aid: str, body, schedule: str | None = None, from_agent: str | None = None,
+                          backlog: str | None = None, auto: bool = False) -> dict:
+        """`auto`: a handoff the project let through without you, so no YOLO count starts again."""
         try:
             ag = self.manager.get(aid)
             words = plugin_command(body.get("instructions"))
@@ -1749,17 +1976,26 @@ class App:
             text = str(body.get("instructions") or "").strip()
             if not text and ids:  # a screenshot can say it all: the list of files below is the message
                 text = "Have a look at the attached file." if len(ids) == 1 else "Have a look at the attached files."
-            if ag.meta.get("yolo_rounds") or ag.meta.get("yolo_paused"):
-                ag.set(yolo_rounds=0, yolo_paused=False)  # a message from you starts the YOLO count again
+            if not auto:  # a message from you starts the YOLO counts again
+                if ag.meta.get("yolo_rounds") or ag.meta.get("yolo_paused"):
+                    ag.set(yolo_rounds=0, yolo_paused=False)
+                self._handoff_rounds_reset(ag)
             with ag.lock:  # question files that were refused: the agent never learns that unless it's told
                 untold = [r for r in ag.meta.get("asks", []) if r.get("tell")]
+                cut_off = ag.meta.get("cut_off") or []  # and background jobs its last run ended with
             if untold:
                 text = "\n\n".join(filter(None, [text, AK.refused_note(untold)]))
+            if cut_off:
+                text = "\n\n".join(filter(None, [text, cut_off_note(cut_off)]))
             payload = self._task_payload(ag, text,
                                          new_branch=bool(body.get("new_branch")),
                                          cont=bool(body.get("continue", True)),
                                          pr_title=str(body.get("pr_title") or ""))
-            record = {}
+            record = {"schedule": schedule} if schedule else {}
+            if from_agent:
+                record["from_agent"] = from_agent
+            if backlog:  # the Tasks tab tags it and shows the item's own text
+                record["backlog"] = backlog
             if body.get("resume"):  # go back to the conversation an earlier task ended with
                 prev = next((t for t in ag.meta.get("tasks", []) if t["id"] == body["resume"]), None)
                 if not prev or not prev.get("session"):
@@ -1786,7 +2022,9 @@ class App:
                 for r in untold:
                     r.pop("tell", None)
                     r["told"] = t["id"]
-                if untold:
+                if cut_off:
+                    ag.meta.pop("cut_off", None)
+                if untold or cut_off:
                     ag.save_meta()
             return {"task": t["id"], "agent": ag.public()}
         except VMError as e:
@@ -1961,9 +2199,11 @@ class App:
                 ag.set(idle_since=time.time() if ag.meta.get("idle_since") is not None else None)
             elif action == "delete":
                 self.manager.delete(aid)
+                self._push_peers()
                 self._orphaned_requests()
                 self._deny_cache.pop(aid, None)
                 self._inbox_seen.pop(aid, None)
+                self._owner_sent.pop(aid, None)
                 return {"ok": True}
             else:
                 raise ApiError("unknown action", 404)
@@ -2012,7 +2252,8 @@ class App:
 
     def api_export(self, aid: str, body) -> dict:
         try:
-            rec = self.manager.start_export(aid, str(body.get("what") or ""), str(body.get("dest") or ""))
+            rec = self.manager.start_export(aid, str(body.get("what") or ""), str(body.get("dest") or ""),
+                                            body.get("path") or "")
             return {"export": rec, "agent": self.manager.get(aid).public()}
         except VMError as e:
             raise ApiError(str(e)) from None
@@ -2220,8 +2461,18 @@ class App:
             raise ApiError("A name can use letters, digits, spaces and . _ - (up to 48).")
         return name
 
+    @staticmethod
+    def _role_text(raw, key: str) -> str:
+        """A role or its note: one line of plain text, owner-set, which other agents read in their notes."""
+        limit, what = (ROLE_MAX, "A role") if key == "role" else (ROLE_NOTE_MAX, "A role note")
+        if raw is not None and not isinstance(raw, str):
+            raise ApiError(f"{what} must be text.")
+        if len(raw or "") > limit:
+            raise ApiError(f"{what} can be up to {limit} characters.")
+        return " ".join(PJ.clean_text(raw, limit).split())
+
     def api_agent_organize(self, aid: str, body) -> dict:
-        """Sidebar housekeeping: rename, pin, put in a group, archive (hide while stopped)."""
+        """Sidebar housekeeping: rename, give a role, pin, put in a group, archive (hide while stopped)."""
         try:
             ag = self.manager.get(aid)
         except VMError as e:
@@ -2229,6 +2480,9 @@ class App:
         change = {}
         if "name" in body:
             change["name"] = self._agent_name(body["name"])
+        for key in ("role", "role_note"):
+            if key in body:
+                change[key] = self._role_text(body[key], key)
         if "pinned" in body:
             change["pinned"] = body["pinned"] is True
         if "project" in body:
@@ -2259,6 +2513,10 @@ class App:
             self._rewrite_routes([ag])
             self._push_policy(ag)
             self._send_project_files(ag, p)
+        if change.keys() & {"name", "project", "archived", "role", "role_note"}:
+            self._push_peers()
+        if change.keys() & {"role", "role_note"} and ag.meta.get("profile") == "research":
+            self._push_policy(ag)  # its own notes say its role; _push_peers leaves research agents out
         return ag.public()
 
     def api_agent_resources(self, aid: str, body) -> dict:
@@ -2285,15 +2543,19 @@ class App:
 
     def api_agent_limits(self, aid: str, body) -> dict:
         """Bash command, background work and task time limits, in minutes, for the tasks sent from now on.
-        None: the default."""
+        None: the default.  Check in after (minutes, thousand tokens, 0 or None: off) applies to the running task too."""
         change = {}
-        for key, (lo, hi), what in (("bash_limit_minutes", BASH_LIMIT, "a Bash command limit"),
-                                    ("bg_limit_minutes", BG_LIMIT, "a background work limit"),
-                                    ("task_limit_minutes", TASK_LIMIT, "a task time limit")):
+        for key, (lo, hi), what in (("bash_limit_minutes", BASH_LIMIT, "a Bash command limit of {} to {} minutes"),
+                                    ("bg_limit_minutes", BG_LIMIT, "a background work limit of {} to {} minutes"),
+                                    ("task_limit_minutes", TASK_LIMIT, "a task time limit of {} to {} minutes"),
+                                    ("checkin_minutes", CHECKIN_MINUTES, "a check-in after {} to {} minutes, or 0 for none"),
+                                    ("checkin_ktokens", CHECKIN_KTOKENS, "a check-in after {} to {} thousand tokens, or 0 for none")):
             if key in body:
                 v = body[key]
+                if key.startswith("checkin") and v == 0 and type(v) is int:
+                    v = None
                 if v is not None and not (type(v) is int and lo <= v <= hi):
-                    raise ApiError(f"Choose {what} of {lo} to {hi} minutes.")
+                    raise ApiError(f"Choose {what.format(lo, hi)}.")
                 change[key] = v
         if not change:
             raise ApiError("Nothing to change.")
@@ -2546,17 +2808,18 @@ class App:
             raise ApiError(str(e)) from None
 
     def on_requests(self, ca, msg: dict) -> None:
+        """Research questions from the agent's ~/requests/ files, after a turn."""
         reqs = msg.get("requests")
         tid = msg.get("task")
         if not isinstance(reqs, list) or not isinstance(tid, str):
             return
         new = []
         with self._handoff_lock:
-            with ca.lock:  # one batch per task, which you started
+            with ca.lock:  # one batch per turn of a task you started: a message sent into the task starts a turn
                 trec = next((t for t in ca.meta.get("tasks", []) if t["id"] == tid), None)
-                if trec is None or trec.get("asked"):
+                if trec is None or int(trec.get("asked") or 0) >= task_turns(ca, tid):
                     return
-                trec["asked"] = True
+                trec["asked"] = int(trec.get("asked") or 0) + 1
             pending = sum(1 for r in ca.meta.get("requests", []) if r.get("state") in ("pending", "failed"))
             if pending + min(len(reqs), 10) > MAX_PENDING_REQUESTS:
                 ca.set(error=f"{len(reqs)} research questions were dropped, because {pending} are already waiting. "
@@ -2594,18 +2857,18 @@ class App:
         if not isinstance(files, list) or not isinstance(tid, str):
             return
         now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        with ag.lock:  # one batch per task, which you started
+        with ag.lock:  # one batch per turn of a task you started: a message sent into the task starts a turn
             trec = next((t for t in ag.meta.get("tasks", []) if t["id"] == tid), None)
-            if trec is None or trec.get("asked_user"):
+            if trec is None or int(trec.get("asked_user") or 0) >= task_turns(ag, tid):
                 return
-            trec["asked_user"] = True
+            trec["asked_user"] = int(trec.get("asked_user") or 0) + 1
             new = []
             for f in files[:AK.FILES_MAX]:
                 name = f.get("name") if isinstance(f, dict) else None
                 rec = {"id": secrets.token_hex(4), "task": tid, "created": now,
                        "name": name if isinstance(name, str) and AK.NAME.fullmatch(name) else "?"}
                 try:
-                    rec.update(state="open", questions=self.manager.redact_obj(ag, AK.parse(name, f.get("text"))))
+                    rec.update(state="open", **self.manager.redact_obj(ag, AK.parse_ask(name, f.get("text"))))
                 except AK.AskError as e:
                     rec.update(state="refused", error=str(e), tell=True)  # your next message tells the agent
                 new.append(rec)
@@ -2626,10 +2889,12 @@ class App:
         rec = next((r for r in ag.meta.get("asks", []) if r["id"] == qid), None)
         if rec is None:
             raise ApiError("no such questions", 404)
+        review = "review" in rec
         if rec["state"] == "answering":
-            raise ApiError("These questions are already being answered.", 409)
+            raise ApiError("This review is already being answered." if review else "These questions are already being answered.", 409)
         if rec["state"] != "open":
-            raise ApiError("These questions were already answered or replaced.", 409)
+            raise ApiError("This review was already answered or replaced." if review
+                           else "These questions were already answered or replaced.", 409)
         return rec
 
     def api_ask_answer(self, aid: str, qid: str, body) -> dict:
@@ -2643,19 +2908,23 @@ class App:
         with ag.lock:
             rec = self._open_ask(ag, qid)
             try:
-                picked = AK.answers(rec["questions"], body.get("answers"))
+                if "review" in rec:
+                    text = AK.review_answer(rec["name"], rec["review"], body)
+                    said = {"verdict": body["verdict"]}
+                else:
+                    picked = AK.answers(rec["questions"], body.get("answers"))
+                    text, said = AK.answer_message(rec["name"], rec["questions"], picked), {"answers": picked}
             except AK.AskError as e:
                 raise ApiError(str(e)[:1].upper() + str(e)[1:] + ".") from None
             rec["state"] = "answering"
         try:
-            sent = self.api_agent_message(aid, {"instructions": AK.answer_message(rec["name"], rec["questions"], picked),
-                                                "continue": True, "queue": True})
+            sent = self.api_agent_message(aid, {"instructions": text, "continue": True, "queue": True})
         except Exception:
             with ag.lock:
                 rec["state"] = "open"  # nothing was sent: try again
             raise
         with ag.lock:
-            rec.update(state="answered", answers=picked, answered=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            rec.update(state="answered", **said, answered=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                        answer_task=sent["task"])
             ag.save_meta()
         return {"task": sent["task"], "agent": ag.public()}
@@ -2790,6 +3059,7 @@ class App:
 
     def on_agent_ready(self, ag) -> None:
         """Deliver the project's files, and research results that were forwarded while the agent was off."""
+        self._owner_sent.pop(ag.id, None)  # a fresh VM has no /run/cilly-owner.json yet
         p = self._project_of(ag)
         if p and ag.meta.get("profile") != "research" and p["files"]:
             # here, before any queued task: the control port is ordered, so they're in place first
@@ -2805,7 +3075,7 @@ class App:
                 ra = self.manager.get(p["from"])
                 files = H.read_files(ra.paths.vm_dir, p["did"])
                 d = H.get(ra.paths.vm_dir, p["did"])
-                if not self.manager.send_inbox(ag.id, p["did"], d.get("instructions", ""), files):
+                if not self.manager.send_inbox(ag.id, p.get("box") or p["did"], d.get("instructions", ""), files):
                     left.append(p)
             except (VMError, H.HandoffError, OSError):
                 continue  # research agent or delivery deleted
@@ -2852,6 +3122,331 @@ class App:
             return self.forward(raid, did, str(body.get("to", "")), notify=bool(body.get("notify", True)))
         except (VMError, H.HandoffError) as e:
             raise ApiError(str(e)) from None
+
+    # -- handoff between coding agents ---------------------------------------------
+    # sender ──~/outbox/handoff/<name>.json──► panel (checked, stored) ──(you approve, or auto)──► receiver /inbox/<id>/
+    # receiver ──~/outbox/handoff/reply-<id>.md──► panel ──(you approve, or auto)──► sender /inbox/<id>/reply.md
+    # auto: both coding agents in one project that allows it, so many rounds in a row (research.yolo_rounds)
+    HANDOFF_DIR = "handoff"
+    HANDOFF_READS = 5  # new handoff files read after a task
+    MAX_WAITING_HANDOFFS = 10  # per agent
+
+    def _handoffs(self, ag, tid: str) -> None:
+        """The handoffs the agent asks for in ~/outbox/handoff/, and its replies to ones it got.
+        They wait in the inbox for you.  One that doesn't fit is refused, with the reason in its chat."""
+        try:
+            entries = self.manager.list_files(ag.id, "outbox", self.HANDOFF_DIR)["entries"]
+        except VMError:
+            return  # no such folder
+        names = sorted(e["name"] for e in entries if e["kind"] == "file")
+        read = 0
+        for n in names:
+            if n.endswith(".json") and read < self.HANDOFF_READS:  # the others after the next task
+                read += self._handoff_request(ag, tid, n)
+        for n in names:
+            if m := H.REPLY_NAME.fullmatch(n):
+                self._handoff_reply(ag, tid, m.group(1))
+
+    def _handoff_status(self, ag, tid: str, text: str) -> None:
+        self.manager._chat_append(ag, tid, [{"k": "status", "text": text}])
+
+    def _handoff_seen(self, ag, key: str, text: str | None) -> bool:
+        """Whether this file was read before as it is now.  Marks it read."""
+        seen = hashlib.sha256((text or "").encode("utf-8", "surrogatepass")).hexdigest() if text is not None else "too-big"
+        with ag.lock:
+            had = ag.meta.setdefault("handoff_seen", {})
+            if had.get(key) == seen:
+                return True
+            had[key] = seen
+            ag.meta["handoff_seen"] = dict(list(had.items())[-50:])
+            ag.save_meta()
+        return False
+
+    def _handoff_files(self, ag, paths: list) -> list:
+        """The files of ~/outbox a handoff names, checked as findings are, with secrets hidden."""
+        files = []
+        for p in paths:
+            try:
+                r = self.manager.read_file(ag.id, "outbox", p, H.MAX_FILE)
+            except VMError as e:
+                raise H.HandoffError(f"{p} is larger than {H.MAX_FILE // (1024 * 1024)} MB" if "larger than" in str(e)
+                                     else f"{p} isn't a file in ~/outbox") from None
+            if r.get("truncated"):
+                raise H.HandoffError(f"{p} is larger than {H.MAX_FILE // (1024 * 1024)} MB")
+            try:
+                files.append({"path": p, "content": self.manager.redact_bytes(ag, r["data"]).decode("utf-8")})
+            except UnicodeError:
+                raise H.HandoffError(f"{p} isn't UTF-8 text") from None
+        try:
+            return H.validate_files(files, self.cfg()["research"]["max_delivery_bytes"])[0]
+        except UnicodeError:
+            raise H.HandoffError("a file isn't UTF-8 text") from None
+
+    def _handoff_target(self, sender, to: str):
+        """The coding agent a handoff goes to, by its name or id."""
+        agents = list(self.manager.agents.values())
+        hits = [a for a in agents if a.id == to] or [a for a in agents if a.meta.get("name") == to]
+        if not hits:
+            raise H.HandoffError("there's no agent with that name")
+        if len(hits) > 1:
+            raise H.HandoffError(f"{len(hits)} agents have that name, so give its id")
+        return self._handoff_receiver(sender, hits[0].id)
+
+    def _handoff_receiver(self, sender, aid: str):
+        target = self.manager.agents.get(aid)
+        if target is None:
+            raise H.HandoffError("that agent doesn't exist any more")
+        if target.meta.get("profile") == "research":
+            raise H.HandoffError("research agents can't receive handoffs, because they have the open web")
+        if target.id == sender.id:
+            raise H.HandoffError("an agent can't hand off to itself")
+        return target
+
+    def _handoff_waiting(self, ag) -> int:
+        return sum(1 for h in ag.meta.get("handoffs", []) if h["state"] in ("waiting", "sending"))
+
+    def _handoff_request(self, ag, tid: str, name: str) -> bool:
+        """One handoff file. Returns whether it was new, so read and then stored or refused."""
+        where = f"~/outbox/{self.HANDOFF_DIR}/{name}"
+        if not H.REQUEST_NAME.fullmatch(name):
+            if not self._handoff_seen(ag, "?" + hashlib.sha256(name.encode("utf-8", "surrogatepass")).hexdigest()[:16], ""):
+                self._handoff_status(ag, tid, "A handoff file was refused: its name must be letters, digits, dots, dashes "
+                                              "or underscores, ending in .json.")
+                return True
+            return False
+        text, too_big = self._outbox_read(ag, f"{self.HANDOFF_DIR}/{name}")
+        if text is None and not too_big:
+            return False
+        if self._handoff_seen(ag, name, None if too_big else text):
+            return False
+        try:
+            if too_big:
+                raise H.HandoffError(f"the file is larger than {self.OUTBOX_TEXT_MAX // 1024} KiB")
+            if self._handoff_waiting(ag) >= self.MAX_WAITING_HANDOFFS:
+                raise H.HandoffError(f"{self._handoff_waiting(ag)} handoffs already wait for the user")
+            req = self.manager.redact_obj(ag, H.parse_request(text))
+            target = self._handoff_target(ag, req["to"])
+            files = self._handoff_files(ag, req["files"])
+        except H.HandoffError as e:
+            self._handoff_status(ag, tid, f"Handoff in {where} refused: {str(e).rstrip('.')}.")
+            return True
+        d = H.store(ag.paths.vm_dir, files, {"handoff": name})
+        rec = {"id": d["id"], "kind": "send", "task": tid, "created": d["created"], "name": name, "to": target.id,
+               "why": req["why"], "message": req["message"], "reply": req["reply"], "files": d["files"], "state": "waiting"}
+        with ag.lock:
+            ag.meta["handoffs"] = (ag.meta.get("handoffs", []) + [rec])[-50:]
+            ag.save_meta()
+        self._handoff_auto(ag, rec)
+        return True
+
+    def _handoff_reply(self, ag, tid: str, hid: str) -> None:
+        """A reply to a handoff that asked for one, once, and again only when the file changes."""
+        with ag.lock:
+            got = next((e for e in ag.meta.get("handoffs_in", []) if e["id"] == hid and e["state"] == "open"), None)
+        if got is None:
+            return
+        path = f"{self.HANDOFF_DIR}/reply-{hid}.md"
+        try:
+            r = self.manager.read_file(ag.id, "outbox", path, H.MAX_FILE)
+            data = None if r.get("truncated") else self.manager.redact_bytes(ag, r["data"])
+        except VMError as e:
+            if "larger than" not in str(e):
+                return
+            data = None
+        text = data.decode("utf-8", "surrogateescape") if data is not None else None
+        if self._handoff_seen(ag, f"reply-{hid}", text):
+            return
+        sender = self.manager.agents.get(got["from"])
+        try:
+            if data is None:
+                raise H.HandoffError(f"the file is larger than {H.MAX_FILE // (1024 * 1024)} MB")
+            if sender is None:
+                raise H.HandoffError("the agent that sent the handoff was deleted")
+            if self._handoff_waiting(ag) >= self.MAX_WAITING_HANDOFFS:
+                raise H.HandoffError(f"{self._handoff_waiting(ag)} handoffs already wait for the user")
+            files = H.validate_files([{"path": "reply.md", "content": data.decode("utf-8")}],
+                                     self.cfg()["research"]["max_delivery_bytes"])[0]
+        except (H.HandoffError, UnicodeError) as e:
+            why = "it isn't UTF-8 text" if isinstance(e, UnicodeError) else str(e)
+            self._handoff_status(ag, tid, f"Reply in ~/outbox/{path} refused: {why.rstrip('.')}.")
+            return
+        d = H.store(ag.paths.vm_dir, files, {"handoff": f"reply-{hid}"})
+        rec = {"id": d["id"], "kind": "reply", "reply_to": hid, "task": tid, "created": d["created"], "to": sender.id,
+               "why": "", "message": "", "reply": False, "files": d["files"], "state": "waiting"}
+        with ag.lock:
+            got["state"] = "answered"
+            ag.meta["handoffs"] = (ag.meta.get("handoffs", []) + [rec])[-50:]
+            ag.save_meta()
+        self._handoff_auto(ag, rec)
+
+    def _handoff_auto_project(self, ag, target) -> dict | None:
+        """The project that lets a handoff between these two go without your review: both are coding agents in it."""
+        p = self._project_of(ag)
+        if not p or not p["handoff_auto"] or target.meta.get("project") != p["id"]:
+            return None
+        if "research" in (ag.meta.get("profile"), target.meta.get("profile")):
+            return None
+        return p
+
+    def _handoff_auto(self, ag, rec: dict) -> None:
+        """Sent at once, as your Approve would, when the project allows it.  Only so many rounds in a row:
+        agents that keep handing work to each other can't run on forever."""
+        target = self.manager.agents.get(rec["to"])
+        if target is None:
+            return
+        with self._handoff_lock:
+            p = self._handoff_auto_project(ag, target)
+            if not p:
+                return
+            limit, used = self.cfg()["research"].get("yolo_rounds"), p["handoff_rounds"]
+            if limit is not None and used >= limit:
+                self.projects.update(p["id"], handoff_paused=True)  # it waits in the inbox until you message an agent here
+                return
+            self.projects.update(p["id"], handoff_rounds=used + 1)
+        try:
+            self.api_handoff_action(ag.id, rec["id"], "approve", {},
+                                    auto=f"round {used + 1} of {limit}" if limit is not None else f"round {used + 1}")
+        except ApiError as e:
+            self._handoff_status(ag, rec["task"], f"Handoff {rec['id']} couldn't be sent without review: "
+                                                  f"{str(e).rstrip('.')}. It waits for the user.")
+
+    def _handoff_rounds_reset(self, ag) -> None:
+        """You're in the loop again: the agent's project counts its handoffs without review from 0."""
+        with self._handoff_lock:
+            p = self._project_of(ag)
+            if p and (p["handoff_rounds"] or p["handoff_paused"]):
+                self.projects.update(p["id"], handoff_rounds=0, handoff_paused=False)
+
+    def _handoff_rec(self, ag, hid: str) -> dict:
+        rec = next((h for h in ag.meta.get("handoffs", []) if h["id"] == hid), None)
+        if rec is None:
+            raise ApiError("no such handoff", 404)
+        return rec
+
+    def handoff_message(self, sender, rec: dict, auto: bool = False) -> str:
+        """What the receiver gets.  "Handoff" first, so the agent's text is never read as a command like /clear."""
+        name, box = sender.meta.get("name") or sender.id, rec.get("reply_to") or rec["id"]
+        if rec["kind"] == "reply":
+            return f"Reply from {name} to your handoff {box}: see /inbox/{box}/reply.md"
+        files = ", ".join(f"/inbox/{box}/{f['path']}" for f in rec["files"])
+        out = [f"Handoff {box}: {name} sent you these files, read-only: {files}.", f"Why: {rec['why']}"]
+        if rec["message"]:
+            out.append(rec["message"])
+        if rec["reply"]:
+            out.append(f"Reply by writing ~/outbox/{self.HANDOFF_DIR}/reply-{box}.md before your turn ends. "
+                       + (f"Your project may send it to {name} without the user's review." if auto
+                          else f"The user approves it before {name} gets it."))
+        return "\n\n".join(out)
+
+    def api_handoff_get(self, aid: str, hid: str) -> dict:
+        try:
+            ag = self.manager.get(aid)
+            with ag.lock:
+                rec = dict(self._handoff_rec(ag, hid))
+            return {"handoff": rec, "files": H.read_files(ag.paths.vm_dir, hid)}
+        except (VMError, H.HandoffError) as e:
+            raise ApiError(str(e)) from None
+
+    def api_handoff_action(self, aid: str, hid: str, action: str, body, auto: str | None = None) -> dict:
+        """Approve (to the agent it names, or the one you pick) or dismiss a handoff or a reply.  Claimed under
+        the agent's lock, so Approve from two devices at once sends it once.  `auto` ("round 2 of 3"): the
+        project let it through without you.  Dismissing one that went that way takes it out of the inbox."""
+        try:
+            ag = self.manager.get(aid)
+        except VMError as e:
+            raise ApiError(str(e)) from None
+        with ag.lock:
+            rec = self._handoff_rec(ag, hid)
+            if action == "dismiss" and rec.get("auto") and not auto:
+                rec["cleared"] = True
+                ag.save_meta()
+                return {"agent": ag.public()}
+            if rec["state"] != "waiting":
+                raise ApiError("This handoff was already approved or dismissed.", 409)
+            if action == "dismiss":
+                rec["state"] = "dismissed"
+                ag.save_meta()
+            else:
+                rec["state"] = "sending"
+        if not auto:
+            self._handoff_rounds_reset(ag)
+        if action == "dismiss":
+            self._handoff_dismissed(ag, rec)
+            return {"agent": ag.public()}
+        to = body.get("to") if not auto and rec["kind"] == "send" and isinstance(body.get("to"), str) and body.get("to") else rec["to"]
+        try:
+            if ag.meta.get("profile") == "research":
+                raise H.HandoffError("research agents can't send handoffs")
+            target = self._handoff_receiver(ag, to)
+            if auto and not self._handoff_auto_project(ag, target):
+                raise H.HandoffError("the project no longer lets it go without review")
+            sent = self._handoff_send(ag, rec, target, bool(auto))
+        except (VMError, H.HandoffError, ApiError) as e:
+            with ag.lock:
+                rec["state"] = "waiting"
+            raise ApiError(self._sentence(e)) from None
+        except BaseException:
+            with ag.lock:
+                rec["state"] = "waiting"
+            raise
+        with ag.lock:
+            rec.update(state="sent", to=target.id, sent=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), receiver_task=sent["task"])
+            if auto:
+                rec["auto"] = True
+            ag.save_meta()
+        tname = target.meta.get("name") or target.id
+        if rec["kind"] == "reply":
+            self._handoff_replied(ag, target, rec["reply_to"])
+            self._handoff_status(ag, rec["task"], f"Reply to {tname} was sent without review ({auto})." if auto
+                                 else f"Reply to {tname} approved and sent.")
+        else:
+            if rec["reply"]:
+                with target.lock:
+                    target.meta["handoffs_in"] = (target.meta.get("handoffs_in", []) + [{"id": hid, "from": ag.id, "state": "open"}])[-50:]
+                    target.save_meta()
+            self._handoff_status(ag, rec["task"], f"Handoff {hid} to {tname} was sent without review ({auto})." if auto
+                                 else f"Handoff to {tname} approved. The files are in its /inbox/{hid}/.")
+        return {"task": sent["task"], "agent": ag.public()}
+
+    def _handoff_send(self, ag, rec: dict, target, auto: bool = False) -> dict:
+        """The files into the receiver's /inbox/<id>/ as findings go (now, or when it's next ready), then the message."""
+        box = rec.get("reply_to") or rec["id"]
+        files = H.read_files(ag.paths.vm_dir, rec["id"])
+        if not self.manager.send_inbox(target.id, box, "", files):
+            with target.lock:
+                pend = target.meta.setdefault("inbox_pending", [])
+                if not any(p["did"] == rec["id"] for p in pend):
+                    pend.append({"from": ag.id, "did": rec["id"], "box": box})
+                target.save_meta()
+        if not target.running and target.meta.get("state") not in _ACTIVE:
+            self.api_agent_start(target.id, {"inject": None})
+        return self.api_agent_message(target.id, {"instructions": self.handoff_message(ag, rec, auto), "continue": True, "queue": True},
+                                      from_agent=ag.id, auto=auto)
+
+    def _handoff_replied(self, ag, sender, hid: str) -> None:
+        with ag.lock:
+            for e in ag.meta.get("handoffs_in", []):
+                if e["id"] == hid:
+                    e["state"] = "replied"
+            ag.save_meta()
+        with sender.lock:
+            for h in sender.meta.get("handoffs", []):
+                if h["id"] == hid:
+                    h["state"] = "replied"
+            sender.save_meta()
+
+    def _handoff_dismissed(self, ag, rec: dict) -> None:
+        t = self.manager.agents.get(rec["to"])
+        tname = (t.meta.get("name") or t.id) if t else "the other agent"
+        if rec["kind"] == "reply":
+            with ag.lock:  # it may reply again, with a changed file
+                for e in ag.meta.get("handoffs_in", []):
+                    if e["id"] == rec["reply_to"] and e["state"] == "answered":
+                        e["state"] = "open"
+                ag.save_meta()
+            self._handoff_status(ag, rec["task"], f"Reply to {tname} dismissed. Nothing was sent.")
+        else:
+            self._handoff_status(ag, rec["task"], f"Handoff to {tname} dismissed. Nothing was sent.")
 
     # -- projects ------------------------------------------------------------------
     def _project_of(self, ag) -> dict | None:
@@ -3003,6 +3598,10 @@ class App:
                     raise ApiError(str(e)) from None
             change["research_agent"] = rid
             change["research_auto"] = bool(body.get("research_auto", cur["research_auto"])) and bool(rid)
+        if "handoff_auto" in body:
+            if not isinstance(body["handoff_auto"], bool):
+                raise ApiError("handoff_auto must be true or false")
+            change.update(handoff_auto=body["handoff_auto"], handoff_rounds=0, handoff_paused=False)
         try:
             p = self.projects.update(pid, **change)
         except PJ.ProjectError as e:
@@ -3059,6 +3658,53 @@ class App:
             self._apply_project(p)
         return self._project_public(p)
 
+    def api_agent_backlog(self, aid: str, iid: str | None, action: str, body) -> dict:
+        """A coding agent's backlog: add your own item, approve or dismiss what it suggested, send one
+        to it, mark one done (or confirm it did it), open it again, or remove it."""
+        try:
+            ag = self._coding(aid)
+        except VMError as e:
+            raise ApiError(str(e), 404) from None
+        try:
+            if action == "do-now":
+                self._backlog_do_now(ag, iid)
+            else:
+                with ag.lock:
+                    n = next((n for n in ag.meta.get("backlog", []) if n["id"] == iid), None)
+                    if action == "add":
+                        BL.add(ag.meta, str(body.get("text") or ""))
+                    elif action in ("approve", "dismiss"):
+                        BL.decide(ag.meta, iid, action == "approve", body.get("text"))
+                    elif not n:
+                        raise ApiError("no such backlog item", 404)
+                    elif action == "remove":
+                        BL.remove(ag.meta, iid)
+                    elif action == "done":  # who did it stays with the item
+                        BL.set_state(ag.meta, iid, "done", n["task"], n["agent_id"])
+                    else:
+                        BL.set_state(ag.meta, iid, "open")
+                    ag.save_meta()
+        except BL.BacklogError as e:
+            raise ApiError(str(e)) from None
+        if action != "dismiss":
+            self._push_policy(ag)  # its CLAUDE.md lists the open items
+        return ag.public()
+
+    def _backlog_do_now(self, ag, iid: str) -> None:
+        with ag.lock:
+            n = dict(next((n for n in ag.meta.get("backlog", []) if n["id"] == iid), None) or {})
+        if not n:
+            raise ApiError("no such backlog item", 404)
+        if n["state"] != "open":
+            raise ApiError("That item isn't open.")
+        # "Backlog item" first, so the item's text is never read as a command like /plugin or /clear
+        text = (f"Backlog item {n['id']}: {n['text']}\n\n"
+                f"When it's done, write {n['id']} as one line to ~/outbox/{BL.DONE_FILE}.")
+        r = self.api_agent_message(ag.id, {"instructions": text, "continue": True, "queue": True}, backlog=n["id"])
+        with ag.lock:
+            BL.set_state(ag.meta, iid, "doing", r["task"], ag.id)
+            ag.save_meta()
+
     FINDINGS_GRACE = 5.0  # seconds an older runner's findings may still be on their way after its task ends
 
     def _research_task_ended(self, ra, tid: str) -> None:
@@ -3087,24 +3733,373 @@ class App:
             self._set_request(ca, req["id"], state="failed", error=why)
 
     def after_task(self, ag, tid: str) -> None:
-        """Notes the agent suggested for its project, read from ~/outbox/project-notes.md before
-        the VM may stop.  They wait in the inbox: nothing reaches the project without you.  For a
-        research agent, what became of the findings."""
+        """Notes the agent suggested for its project (~/outbox/project-notes.md), and items for its
+        backlog and the ones it says it did, read before the VM may stop.  They wait in the inbox:
+        nothing changes without you.  For a research agent, what became of the findings."""
         if ag.meta.get("profile") == "research":
             self._research_task_ended(ag, tid)
             return
+        self._backlog_dropped(ag)
+        if not ag.running:
+            return
+        self._schedule_proposal(ag, tid)
+        self._handoffs(ag, tid)
+        self._new_agent_request(ag, tid)
         p = self._project_of(ag)
-        if not p or ag.meta.get("profile") == "research" or not ag.running:
+        notes = self._outbox_text(ag, PROJECT_NOTES_FILE) if p else None
+        if notes is not None:
+            self.projects.propose(p["id"], ag.id, PJ.note_lines(notes))
+        backlog, done = self._outbox_text(ag, BL.FILE), self._outbox_text(ag, BL.DONE_FILE)
+        if backlog is None and done is None:
+            return
+        with ag.lock:
+            if backlog is not None:
+                BL.propose(ag.meta, PJ.note_lines(backlog))
+            if done is not None:
+                BL.done_reports(ag.meta, re.findall(r"^\s*(?:[-*+]\s+)?([0-9a-f]{8})\b", done, re.M))
+            ag.save_meta()
+
+    OUTBOX_TEXT_MAX = 64 * 1024
+
+    def _outbox_text(self, ag, name: str) -> str | None:
+        """A small text file from the agent's ~/outbox/, with secrets hidden.  None: not there, or too big."""
+        return self._outbox_read(ag, name)[0]
+
+    def _outbox_read(self, ag, name: str) -> tuple[str | None, bool]:
+        """_outbox_text, and whether a file that's there was too big."""
+        try:
+            r = self.manager.read_file(ag.id, "outbox", name, self.OUTBOX_TEXT_MAX)
+        except VMError as e:
+            return None, "larger than" in str(e)  # the VM and the panel both stop at the cap; else it didn't write one
+        if r.get("truncated"):
+            return None, True
+        # file data isn't covered by the log and chat hiding, and what's read here ends up in CLAUDE.md
+        return self.manager.redact_bytes(ag, r["data"]).decode("utf-8", "replace"), False
+
+    MAX_OPEN_PROPOSALS = 5  # follow-ups per agent waiting for you
+
+    def _schedule_proposal(self, ag, tid: str) -> None:
+        """A follow-up the agent asks for in ~/outbox/schedule.json waits in the inbox for you.  One that
+        doesn't fit is refused, with the reason in its chat.  A file it left as it was is read only once."""
+        text, too_big = self._outbox_read(ag, SC.FILE)
+        if text is None and not too_big:
+            return
+        seen = hashlib.sha256((text or "").encode("utf-8", "surrogatepass")).hexdigest() if not too_big else "too-big"
+        with ag.lock:
+            if ag.meta.get("schedule_seen") == seen:
+                return
+            ag.meta["schedule_seen"] = seen
+            waiting = ag.meta.get("schedule_proposals", [])
+            try:
+                if too_big:
+                    raise SC.ScheduleError(f"the file is larger than {self.OUTBOX_TEXT_MAX // 1024} KiB")
+                if len(waiting) >= self.MAX_OPEN_PROPOSALS:
+                    raise SC.ScheduleError(f"{len(waiting)} follow-ups already wait for the user")
+                p = SC.proposal(text, time.time())
+            except SC.ScheduleError as e:
+                ag.save_meta()
+                why = str(e)
+            else:
+                p.update(id=secrets.token_hex(4), task=tid, created=SC.iso(time.time()))
+                ag.meta["schedule_proposals"] = waiting + [p]  # until you approve or dismiss it
+                ag.save_meta()
+                return
+        self.manager._chat_append(ag, tid, [{"k": "status", "text": f"Follow-up in ~/outbox/{SC.FILE} refused: {why}."}])
+
+    def _new_agent_request(self, ag, tid: str) -> None:
+        """A new permanent agent it asks for in ~/outbox/new-agent.json waits in the inbox for you.  One that
+        doesn't fit is refused, with the reason in its chat.  A file it left as it was is read only once."""
+        text, too_big = self._outbox_read(ag, NEW_AGENT_FILE)
+        if text is None and not too_big:
+            return
+        if self._handoff_seen(ag, NEW_AGENT_FILE, None if too_big else text):
             return
         try:
-            r = self.manager.read_file(ag.id, "outbox", PROJECT_NOTES_FILE, 64 * 1024)
-        except VMError:
-            return  # it didn't write any
-        if r.get("truncated"):
+            if too_big:
+                raise ApiError(f"the file is larger than {self.OUTBOX_TEXT_MAX // 1024} KiB")
+            waiting = [r for r in ag.meta.get("new_agents", []) if r["state"] == "waiting"]
+            if len(waiting) >= MAX_WAITING_NEW_AGENTS:
+                raise ApiError(f"{len(waiting)} new agents already wait for the user")
+            try:
+                req = json.loads(text)
+            except ValueError:
+                raise ApiError("it isn't JSON") from None
+            spec = self._new_agent_spec(req)
+        except ApiError as e:
+            why = str(e).rstrip(".")
+            self._handoff_status(ag, tid, f"New agent in ~/outbox/{NEW_AGENT_FILE} refused: {why[:1].lower() + why[1:]}.")
             return
-        # file data isn't covered by the log and chat hiding, and notes reach every agent in the project
-        text = self.manager.redact_bytes(ag, r["data"]).decode("utf-8", "replace")
-        self.projects.propose(p["id"], ag.id, PJ.note_lines(text))
+        rec = dict(spec, id=secrets.token_hex(4), task=tid, created=SC.iso(time.time()), state="waiting")
+        with ag.lock:
+            ag.meta["new_agents"] = (ag.meta.get("new_agents", []) + [rec])[-20:]
+            ag.save_meta()
+
+    def _new_agent_spec(self, req, owner: bool = False) -> dict:
+        """The fields of a new agent, from an agent's file or from your review of it, checked the same way.
+        Its project is found by name from the file, by id from the review page."""
+        if not isinstance(req, dict):
+            raise ApiError("it isn't a JSON object")
+        if req.get("profile", "coding") != "coding":
+            raise ApiError("only coding agents can be asked for, since a research agent has the open web")
+        text = {}
+        for key, limit in (("role", ROLE_MAX), ("role_note", ROLE_NOTE_MAX), ("why", NEW_AGENT_WHY_MAX),
+                           ("instructions", PJ.MAX_INSTRUCTIONS if owner else NEW_AGENT_INSTRUCTIONS_MAX)):
+            v = req.get(key)
+            if v is not None and not isinstance(v, str):
+                raise ApiError(f"\"{key}\" must be text")
+            if len(v or "") > limit:
+                raise ApiError(f"\"{key}\" is longer than {limit:,} characters")
+            text[key] = PJ.clean_text(v, limit) if key == "instructions" else " ".join(PJ.clean_text(v, limit).split())
+        if not text["why"] and not owner:
+            raise ApiError("\"why\" is missing")
+        if not isinstance(req.get("name"), str) or not req["name"].strip():
+            raise ApiError("\"name\" is missing")
+        name = self._agent_name(req["name"])
+        if any(a.meta.get("name") == name for a in self.manager.agents.values()):
+            raise ApiError(f"there's already an agent named {name}")
+        repo = req.get("repo") or None
+        if repo is not None and not (isinstance(repo, str) and C.valid_repo(repo)):
+            raise ApiError("\"repo\" isn't a repository name like owner/name")
+        if repo is not None and repo not in C.repos(self.cfg()):
+            raise ApiError(f"{repo} isn't one of the repositories the bot's token covers")
+        project = None
+        if req.get("project"):
+            p = req["project"]
+            found = (self.projects.find(p) if not owner else next((x for x in self.projects.list() if x["id"] == p), None)) \
+                if isinstance(p, str) else None
+            if not found:
+                raise ApiError("there's no project with that name" if not owner else "that project doesn't exist any more")
+            project = found["id"]
+        return {"name": name, "role": text["role"], "role_note": text["role_note"], "why": text["why"], "repo": repo,
+                "project": project, "instructions": text["instructions"]}
+
+    def api_new_agent(self, aid: str, rid: str, action: str, body) -> dict:
+        """A new agent an agent asked for: created as you left it on the review page, or dismissed.
+        Claimed under its lock, so two windows make one agent."""
+        try:
+            ag = self.manager.get(aid)
+        except VMError as e:
+            raise ApiError(str(e), 404) from None
+        with ag.lock:
+            rec = next((r for r in ag.meta.get("new_agents", []) if r["id"] == rid), None)
+            if rec is None or rec["state"] != "waiting":
+                raise ApiError("This request was decided already.", 404)
+            rec["state"] = "deciding"
+        try:
+            if action == "create":
+                spec = self._new_agent_spec(dict(rec, **{k: body[k] for k in
+                                                         ("name", "role", "role_note", "repo", "project", "instructions") if k in body}), owner=True)
+                d = (self.projects.get(spec["project"]) if spec["project"] else {}).get("defaults", {})
+                new = self.api_create_agent({"name": spec["name"], "profile": "coding", "mode": "persistent", "auto_stop": False,
+                                             "repo": spec["repo"], "project": spec["project"], "role": spec["role"],
+                                             "role_note": spec["role_note"],
+                                             "image": d.get("image") if d.get("image") in list_base_images() else None,
+                                             "mcp": [n for n in d.get("mcp", []) if n in self.cfg().get("mcp_servers", {})]},
+                                            claude_md=spec["instructions"])
+        except Exception:
+            with ag.lock:
+                rec["state"] = "waiting"  # nothing was made: decide it again
+            raise
+        if action == "dismiss":
+            with ag.lock:
+                rec["state"] = "dismissed"
+                ag.save_meta()
+            self._handoff_status(ag, rec["task"], f"New agent {rec['name']} dismissed. Nothing was created.")
+            return {}
+        with ag.lock:
+            rec.update(state="created", agent=new["id"], name=new["name"])
+            ag.save_meta()
+        self._handoff_status(ag, rec["task"], f"New agent {new['name']} created. It's among your other coding agents now.")
+        return {"agent": new}
+
+    def _backlog_dropped(self, ag) -> None:
+        """An item whose task failed, was interrupted or cancelled goes back to open, so it isn't lost."""
+        with ag.lock:
+            ended = {t["id"] for t in ag.meta.get("tasks", []) if t.get("state") in ("failed", "interrupted", "cancelled")}
+            dropped = [n for n in ag.meta.get("backlog", []) if n["state"] == "doing" and n["task"] in ended]
+            for n in dropped:
+                BL.set_state(ag.meta, n["id"], "open")
+            if dropped:
+                ag.save_meta()
+
+    SCHEDULE_TICK = 30  # seconds between checks for schedules that are due
+
+    def schedule_loop(self) -> None:
+        while True:
+            time.sleep(self.SCHEDULE_TICK)
+            for tick in (self.schedule_tick, self.checkin_tick):
+                try:
+                    tick()
+                except Exception:  # noqa: BLE001 - never let one bad check end the loop
+                    traceback.print_exc()
+            threading.Thread(target=self.oauth_tick, daemon=True).start()  # it may wait on a provider
+
+    def checkin_tick(self, now: float | None = None) -> None:
+        """Check in after: each busy agent with a check-in set gets its note when one is due.  On its own
+        thread, as delivering waits for the VM's answer."""
+        for ag in list(self.manager.agents.values()):
+            lim = agent_limits(ag.meta)
+            if ag.meta.get("state") != "busy" or not (lim["checkin_minutes"] or lim["checkin_ktokens"]):
+                continue
+            make = lambda text, ag=ag: self._task_payload(ag, text, new_branch=False, cont=True, pr_title="")
+            threading.Thread(target=self._safe_check_in, args=(ag.id, lim["checkin_minutes"], lim["checkin_ktokens"], make, now),
+                             daemon=True).start()
+
+    def _safe_check_in(self, *args) -> None:
+        try:
+            self.manager.check_in(*args)
+        except (VMError, ApiError):
+            pass  # gone or stopped meanwhile, or its config changed: no note this time
+
+    def schedule_tick(self, now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        with self._sched_lock:
+            for s in self.cfg()["schedules"]:
+                if SC.due(s, now):
+                    self._run_schedule(s["id"], now)
+
+    def _schedule(self, sid: str) -> dict:
+        s = next((s for s in self.cfg()["schedules"] if s["id"] == sid), None)
+        if s is None:
+            raise ApiError("no such schedule", 404)
+        return s
+
+    def _change_schedules(self, change) -> None:
+        """change() edits a copy of the list, which is saved with the rest of the config."""
+        with self._sched_lock:
+            cfg = json.loads(json.dumps(self.cfg()))
+            change(cfg["schedules"])
+            try:
+                self.set_cfg(cfg)
+            except ValueError as e:
+                raise ApiError(f"invalid schedule: {e}") from None
+
+    def _set_schedule(self, sid: str, **kw) -> None:
+        def change(schedules):
+            for s in schedules:
+                if s["id"] == sid:
+                    s.update(kw)
+                    if s.get("error") is None:
+                        s.pop("error", None)
+        self._change_schedules(change)
+
+    def _add_schedule(self, s: dict) -> None:
+        def change(schedules):
+            if len(schedules) >= SC.MAX:
+                raise ApiError(f"There are {SC.MAX} schedules already. Delete one first.")
+            schedules.append(s)
+        self._change_schedules(change)
+
+    def _run_schedule(self, sid: str, now: float) -> str | None:
+        """Send one schedule's message: start its agent if it's stopped, then queue the message as
+        Start and send does, so it waits for a turn to end.  Returns why it couldn't, if it couldn't."""
+        with self._sched_lock:
+            s = self._schedule(sid)
+            ag = self.manager.agents.get(s["agent"])
+            if ag is None:
+                why = "its agent was deleted"
+                self._set_schedule(sid, enabled=False, error=why)
+                return why
+            if ag.meta.get("state") == "stopping":  # tried again at the next check
+                return "its agent is stopping. Try again once it has stopped"
+            # saved before the message goes, so a panel stopped halfway never sends it twice
+            self._set_schedule(sid, last_run=SC.iso(now), error=None, **({"enabled": False} if s["kind"] == "once" else {}))
+        try:
+            if not ag.running and ag.meta.get("state") not in _ACTIVE:
+                self.api_agent_start(ag.id, {"inject": None})
+            self.api_agent_message(ag.id, {"instructions": s["prompt"], "queue": True}, schedule=s["name"])
+        except ApiError as e:
+            why = str(e)
+            ag.set(error=f"The schedule {s['name']} couldn't send its message: {why}"[:500])
+            self._set_schedule(sid, error=why[:SC.ERROR_MAX])
+            return why
+        return None
+
+    @staticmethod
+    def _sentence(e) -> str:
+        e = str(e).rstrip(".")
+        return e[:1].upper() + e[1:] + "."
+
+    def api_schedules(self, q) -> dict:
+        now = time.time()
+        out = []
+        for s in self.cfg()["schedules"]:
+            nxt = SC.next_run(s, now)
+            d = dict(s, next_run=SC.iso(nxt) if nxt else None, next_text=SC.when_text(nxt, now) if nxt else None)
+            if s["kind"] == "once":  # the Edit form's fields, and the words for it, in this PC's time
+                t = SC.parse_iso(s["time"])
+                d.update(time_text=SC.when_text(t, now), date=time.strftime("%Y-%m-%d", time.localtime(t)),
+                         at=time.strftime("%H:%M", time.localtime(t)))
+            out.append(d)
+        return {"schedules": out, "zone": time.strftime("%Z"), "max": SC.MAX}
+
+    def api_schedule_add(self, body) -> dict:
+        if body.get("agent") not in self.manager.agents:
+            raise ApiError("Pick an agent.")
+        try:
+            s = SC.make(body, time.time(), sid=secrets.token_hex(4))
+        except SC.ScheduleError as e:
+            raise ApiError(self._sentence(e)) from None
+        self._add_schedule(s)
+        return self.api_schedules({})
+
+    def api_schedule_edit(self, sid: str, body) -> dict:
+        if body.get("agent") not in self.manager.agents:
+            raise ApiError("Pick an agent.")
+        with self._sched_lock:
+            try:
+                s = SC.make(body, time.time(), self._schedule(sid))
+            except SC.ScheduleError as e:
+                raise ApiError(self._sentence(e)) from None
+            self._change_schedules(lambda schedules: schedules.__setitem__(
+                next(i for i, x in enumerate(schedules) if x["id"] == sid), s))
+        return self.api_schedules({})
+
+    def api_schedule_action(self, sid: str, action: str) -> dict:
+        now = time.time()
+        with self._sched_lock:
+            s = self._schedule(sid)
+            if action == "delete":
+                self._change_schedules(lambda schedules: schedules.remove(next(x for x in schedules if x["id"] == sid)))
+            elif action == "disable":
+                self._set_schedule(sid, enabled=False)
+            elif action == "enable":
+                if s["kind"] == "once" and (s.get("last_run") or SC.parse_iso(s["time"]) <= now):
+                    raise ApiError("Its time has passed. Edit it to pick another.", 409)
+                self._set_schedule(sid, enabled=True, armed=SC.iso(now), error=None)  # a slot it missed while off never runs
+            elif why := self._run_schedule(sid, now):
+                raise ApiError(self._sentence(why), 409)
+        return self.api_schedules({})
+
+    def api_schedule_proposal(self, aid: str, pid: str, action: str, body) -> dict:
+        """A follow-up an agent asked for: approved, it becomes a schedule that runs once."""
+        try:
+            ag = self.manager.get(aid)
+        except VMError as e:
+            raise ApiError(str(e), 404) from None
+        with ag.lock:  # claimed here, so approving from two windows adds one schedule
+            waiting = ag.meta.get("schedule_proposals", [])
+            p = next((p for p in waiting if p["id"] == pid), None)
+            if p is None:
+                raise ApiError("This follow-up was approved or dismissed already.", 404)
+            waiting.remove(p)
+        try:
+            if action == "approve":
+                name = ag.meta.get("name") or ""
+                try:
+                    prompt = SC.clean_prompt(body.get("prompt", p["prompt"]))  # you may change it first
+                except SC.ScheduleError as e:
+                    raise ApiError(self._sentence(e)) from None
+                now = time.time()
+                self._add_schedule({"id": secrets.token_hex(4), "name": f"Follow-up for {name}"[:SC.NAME_MAX].strip(), "agent": aid,
+                                    "prompt": prompt, "kind": "once", "time": p["time"], "enabled": True, "last_run": None,
+                                    "created": SC.iso(now), "by": name if SC.BY.fullmatch(name) else "an agent", "armed": None})
+        except Exception:
+            with ag.lock:
+                ag.meta.setdefault("schedule_proposals", []).append(p)  # nothing changed: decide it again
+            raise
+        ag.save_meta()
+        return {"agent": ag.public(), **self.api_schedules({})}
 
     # -- egress approvals --------------------------------------------------------
     def _denials(self, ag, lines_per_host: int = 0) -> list[dict]:
@@ -3116,8 +4111,18 @@ class App:
         windows = [w for w in ag.meta.get("selftest_windows") or [] if isinstance(w, list) and len(w) == 2]
         dismissed = ag.meta.get("denials_dismissed") or {}
         seen: dict = {}
+        holds: dict = {}  # host:port -> [connections the proxy still holds, when the newest one runs out]
         for e in self._deny_log(ag):
             host = e["host"]
+            k = f"{host}:{e.get('port')}"
+            if e.get("action") == "hold_end":
+                if k in holds:
+                    holds[k][0] -= 1
+                continue
+            if isinstance(e.get("hold"), int) and e["hold"] > 0:
+                h = holds.setdefault(k, [0, 0])
+                h[0] += 1
+                h[1] = max(h[1], log_time(e.get("ts")) + e["hold"])
             # older log lines have no code; a research agent only has the open web, so allowing never helps
             fixable = not research and e.get("code") not in NOT_FIXED_BY_ALLOWING
             if fixable and isinstance(e.get("port"), int):
@@ -3126,7 +4131,6 @@ class App:
                     continue  # approved since
                 except Refused:
                     pass
-            k = f"{host}:{e.get('port')}"
             if k in SELFTEST_PROBES and any(w[0] <= str(e.get("ts") or "") <= w[1] for w in windows):
                 continue  # the self-test checking that the proxy refuses it
             r = seen.setdefault(k, {"host": host, "port": e.get("port"), "count": 0, "lines": []})
@@ -3138,10 +4142,61 @@ class App:
             r.update(last=e.get("ts"), reason=reason, fixable=fixable, code=e.get("code"))
             if lines_per_host:
                 r["lines"] = (r["lines"] + [f"{e.get('ts', '')} deny {k} {e.get('reason') or ''}".strip()])[-lines_per_host:]
+        now = time.time()
+        for k, (n, until) in holds.items():
+            if k in seen and n > 0 and until > now:
+                seen[k]["held"] = max(1, round(until - now))  # seconds the agent's request still waits for you
         out = [r for k, r in seen.items() if not (dismissed.get(k) and str(r.get("last") or "") <= dismissed[k])]
         return sorted(out, key=lambda r: r.get("last") or "", reverse=True)[:200]
 
     IDLE_CHECK = 15  # seconds between Stop When Idle checks
+    OWNER_PUSH = 20  # seconds between owner info checks
+    AWAY_AFTER = 120  # seconds without a state poll
+    TYPING_FOR = 180  # seconds a keystroke counts as typing
+
+    def note_presence(self, q, phone: bool, now: float | None = None) -> None:
+        """A state poll means a panel is open.  Only the owner's browser may set the time zone."""
+        now = time.time() if now is None else now
+        self.presence["phone" if phone else "pc"] = now
+        if q.get("typing") == ["1"]:
+            self.presence["typing"] = now
+        tz = q.get("tz", [None])[0]
+        if not phone and owner_tz(tz):
+            self.presence["tz"] = tz
+
+    def owner_info(self, now: float | None = None) -> dict:
+        now = time.time() if now is None else now
+        p = self.presence
+        # with both open, the PC wins, so the value doesn't flip at every poll
+        panel = next((k for k in ("pc", "phone") if now - p[k] < self.AWAY_AFTER), "away")
+        info = {"panel": panel, "typing": now - p["typing"] < self.TYPING_FOR}
+        zone = owner_tz(p["tz"]) if self.cfg()["owner"]["share_timezone"] else None
+        if zone:
+            local = datetime.fromtimestamp(now, zone)
+            mins = int(local.utcoffset().total_seconds()) // 60
+            info.update(tz=p["tz"], utc_offset=f"{'+' if mins >= 0 else '-'}{abs(mins) // 60:02d}:{abs(mins) % 60:02d}",
+                        local_time=local.strftime("%H:%M"))
+        return info
+
+    def push_owner(self, now: float | None = None) -> None:
+        """Owner info to each running agent, only when it changed for that agent (an older runner ignores it)."""
+        info = self.owner_info(now)
+        for ag in list(self.manager.agents.values()):
+            if not (ag.running and ag.ready.is_set()) or self._owner_sent.get(ag.id) == info:
+                continue
+            try:
+                ag.send({"type": "owner", **info})
+            except (OSError, VMError):
+                continue
+            self._owner_sent[ag.id] = info
+
+    def owner_loop(self) -> None:
+        while True:
+            time.sleep(self.OWNER_PUSH)
+            try:
+                self.push_owner()
+            except Exception:  # noqa: BLE001 - never let one bad push end the loop
+                traceback.print_exc()
 
     def idle_loop(self) -> None:
         while True:
@@ -3203,7 +4258,7 @@ class App:
                 e = json.loads(ln)
             except ValueError:
                 continue
-            if isinstance(e, dict) and e.get("action") == "deny" and isinstance(e.get("host"), str):
+            if isinstance(e, dict) and e.get("action") in ("deny", "hold_end") and isinstance(e.get("host"), str):
                 out.append(e)
         self._deny_cache[ag.id] = (key, out)
         return out
@@ -3225,6 +4280,7 @@ class App:
         d = next((x for x in self._denials(ag) if x["host"] == host and x["port"] == port), None)
         if not d:
             raise ApiError("no such blocked request")
+        self.manager.deny_host(ag, host, port)  # a request the proxy holds for it is refused now, and the next ones at once
         with ag.lock:
             ag.meta.setdefault("denials_dismissed", {})[f"{host}:{port}"] = d.get("last") or ""
             ag.meta["denied_hosts"] = (ag.meta.get("denied_hosts") or [])[-49:] + [
@@ -3252,13 +4308,21 @@ class App:
         """Everything waiting on you, across agents: research requests to approve,
         blocked hosts to allow or deny, findings to forward.  Read-only.  Devices that ask
         to pair are only for the owner: a paired device never sees their codes."""
-        items = self._inbox_items()
+        items = self._inbox_items() + self._handoffs_sent_without_review()
         if owner:
             items += [{"kind": "device", "key": f"dev:{d['id']}", "id": d["id"], "agent": None, "name": d["name"],
                        "code": d["code"], "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(d["created"]))}
                       for d in self.devices.list()["pending"]]
         items.sort(key=lambda x: x.get("created") or "", reverse=True)
-        return {"items": items[:200], "count": len(items)}
+        return {"items": items[:200], "count": sum(1 for it in items if not it.get("done"))}
+
+    def _handoffs_sent_without_review(self) -> list[dict]:
+        """A record in the inbox, marked done: nothing waits on you, and they don't keep an agent running."""
+        return [{"kind": "handoff", "key": f"hand:{ag.id}:{h['id']}", "id": h["id"], "agent": ag.id, "created": h["created"],
+                 "to": h["to"], "reply_to": h.get("reply_to"), "why": h["why"], "message": h["message"], "reply": h["reply"],
+                 "files": h["files"], "done": True, "sent": h.get("sent"), "project": ag.meta.get("project")}
+                for ag in list(self.manager.agents.values()) for h in ag.meta.get("handoffs", [])
+                if h.get("auto") and not h.get("cleared")]
 
     def _inbox_items(self, only: str | None = None) -> list[dict]:
         items = []
@@ -3282,11 +4346,33 @@ class App:
             for d in self._denials(ag, lines_per_host=5)[:20]:
                 items.append({"kind": "network", "key": f"net:{ag.id}:{d['host']}:{d['port']}", "agent": ag.id,
                               "created": d.get("last"), "host": d["host"], "port": d["port"], "count": d["count"],
-                              "reason": d.get("reason"), "fixable": d["fixable"], "code": d.get("code"), "lines": d["lines"]})
+                              "reason": d.get("reason"), "fixable": d["fixable"], "code": d.get("code"), "lines": d["lines"],
+                              "held": d.get("held")})
             ask = next((r for r in reversed(m.get("asks", [])) if r["state"] == "open"), None)
-            if ask:
+            if ask and "review" in ask:
+                items.append({"kind": "review", "key": f"ask:{ag.id}:{ask['id']}", "agent": ag.id, "id": ask["id"],
+                              "created": ask["created"], "name": ask["name"], "review": ask["review"]})
+            elif ask:
                 items.append({"kind": "questions", "key": f"ask:{ag.id}:{ask['id']}", "agent": ag.id, "id": ask["id"],
                               "created": ask["created"], "name": ask["name"], "questions": ask["questions"]})
+            # what it suggested, and what it says it did
+            for n in m.get("backlog_pending", []) + [n for n in m.get("backlog", []) if n["state"] == "check"]:
+                items.append({"kind": "backlog", "key": f"backlog:{ag.id}:{n['id']}", "id": n["id"], "agent": ag.id,
+                              "created": n["created"], "text": n["text"], "check": n.get("state") == "check"})
+            for h in m.get("handoffs", []):  # files it wants to send another agent, or its reply to one
+                if h["state"] == "waiting":
+                    items.append({"kind": "handoff", "key": f"hand:{ag.id}:{h['id']}", "id": h["id"], "agent": ag.id,
+                                  "created": h["created"], "to": h["to"], "reply_to": h.get("reply_to"), "why": h["why"],
+                                  "message": h["message"], "reply": h["reply"], "files": h["files"]})
+            for r in m.get("new_agents", []):  # agents it asked you for
+                if r["state"] == "waiting":
+                    items.append({"kind": "new_agent", "key": f"newagent:{ag.id}:{r['id']}", "id": r["id"], "agent": ag.id,
+                                  "created": r["created"], "name": r["name"], "role": r["role"], "role_note": r["role_note"],
+                                  "why": r["why"], "repo": r["repo"], "for_project": r["project"], "instructions": r["instructions"]})
+            for p in m.get("schedule_proposals", []):  # follow-ups it asked for
+                items.append({"kind": "schedule", "key": f"sched:{ag.id}:{p['id']}", "id": p["id"], "agent": ag.id,
+                              "created": p["created"], "time": p["time"], "text": p["prompt"],
+                              "when_text": SC.when_text(SC.parse_iso(p["time"]), time.time())})
         for p in self.projects.list():
             for n in p["pending"]:
                 if only not in (None, n["agent"]):
@@ -3380,6 +4466,7 @@ class App:
         refs = self.secret_refs()
         keys = {v: self.secrets.status(f"mcp:{v}", refs[f"mcp:{v}"]) for srv in cfg.get("mcp_servers", {}).values() for v in C.mcp_vars(srv)}
         return {"policy": cfg["claude_policy"], "mcp_servers": cfg.get("mcp_servers", {}), "mcp_keys": keys,  # statuses only, never values
+                "mcp_oauth": self.oauth_states(),
                 "claude_md_recommended": C.CLAUDE_MD_RECOMMENDED,
                 "claude_md_options": [{"key": k, "label": label, "note": note, "line": line} for k, label, note, line in C.CLAUDE_MD_OPTIONS]}
 
@@ -3425,6 +4512,8 @@ class App:
             return self._mcp_add_whole(new, name, whole, body.get("keys") or {}, bool(body.get("remember")))
         if (url is None) == (command is None):
             raise ApiError("Give a URL or a command.")
+        if body.get("auth") not in (None, "oauth") or (body.get("auth") and (key is not None or url is None)):
+            raise ApiError("Only a remote server without a key can sign in with OAuth.")
         if key is not None:
             if not isinstance(key, dict) or not isinstance(key.get("name"), str) or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", key["name"].strip()):
                 raise ApiError("Name the key in capitals, digits and _, like PIXELLAB_API_KEY.")
@@ -3442,6 +4531,13 @@ class App:
             srv = {"type": "http", "url": url.strip()}
             if key:
                 srv["headers"] = {"x-api-key": var} if key.get("header") == "x-api-key" else {"Authorization": "Bearer " + var}
+            elif body.get("auth") == "oauth":  # you sign in from its row; the config gets no secret
+                cid = body.get("client_id")
+                if cid is not None and not isinstance(cid, str):
+                    raise ApiError("The client ID must be text.")
+                srv["auth"] = "oauth"
+                if cid and cid.strip():
+                    srv["client_id"] = cid.strip()
         else:
             args = body.get("args", [])
             if not isinstance(command, str) or not command.strip() or len(command) > MCP_MAX_ARG or not isinstance(args, list) \
@@ -3489,6 +4585,8 @@ class App:
         if name not in new.get("mcp_servers", {}):
             raise ApiError("There's no MCP server called that.", 404)
         users = self._mcp_users(name)
+        if new["mcp_servers"][name].get("auth") == "oauth":
+            self._oauth_forget(new, name)  # nobody would see it in Secrets any more
         del new["mcp_servers"][name]
         self.set_cfg(new)  # its sweep unticks it everywhere
         for ag in users:
@@ -3514,6 +4612,180 @@ class App:
         except (ValueError, KeyError, TypeError) as e:
             raise ApiError(str(e)) from None
         return {"name": to, "server": lib[to]}
+
+    # -- MCP: signing in with OAuth ------------------------------------------------
+    @staticmethod
+    def _oauth_servers(cfg: dict) -> dict:
+        return {n: s for n, s in cfg.get("mcp_servers", {}).items() if s.get("auth") == "oauth"}
+
+    def oauth_states(self) -> dict:
+        """signed-in, needs-sign-in or signed-out, for each server that signs in with OAuth (never a token)."""
+        refs = self.secret_refs()
+        return {n: "needs-sign-in" if n in self._oauth_bad
+                else "signed-out" if self.secrets.status(f"mcp-oauth:{n}", refs[f"mcp-oauth:{n}"]) == "missing" else "signed-in"
+                for n in self._oauth_servers(self.cfg())}
+
+    def _known_secrets(self) -> list:
+        """Every secret value, and each token inside a sign-in, so logs and chat hide them."""
+        out = self.secrets.values()
+        for v in list(out):
+            if v.startswith("{"):
+                try:
+                    rec = json.loads(v)
+                except ValueError:
+                    continue
+                if isinstance(rec, dict):
+                    out += [rec[k] for k in ("access_token", "refresh_token", "client_secret") if isinstance(rec.get(k), str)]
+        return out
+
+    def api_mcp_signin(self, name: str) -> dict:
+        """Start signing in: the address of the provider's sign-in page, which the PC's browser opens.
+        Its answer comes back to /oauth/callback with the state issued here."""
+        srv = self.cfg().get("mcp_servers", {}).get(name)
+        if srv is None:
+            raise ApiError("There's no MCP server called that.", 404)
+        if srv.get("auth") != "oauth":
+            raise ApiError(f"{name} doesn't sign in with OAuth.")
+        redirect = f"http://127.0.0.1:{self.port}/oauth/callback"
+        try:
+            meta = MO.discover(srv["url"])
+            client = {"client_id": srv["client_id"]} if srv.get("client_id") else MO.register(meta, redirect)
+        except MO.OAuthError as e:
+            raise ApiError(f"Couldn't start the sign-in: {e}.") from None
+        verifier, challenge = MO.pkce()
+        state = self.oauth_pending.add(dict(client, name=name, verifier=verifier, redirect_uri=redirect, resource=srv["url"],
+                                            issuer=meta["issuer"], token_endpoint=meta["token_endpoint"]))
+        return {"url": MO.authorize_url(meta, client["client_id"], redirect, challenge, state, srv["url"], srv.get("scope") or meta.get("scope"))}
+
+    OAUTH_CALLBACK_KEYS = {"code", "state", "iss", "error", "error_description", "error_uri"}
+
+    def oauth_callback(self, query: str) -> tuple:
+        """The provider sends your browser back here: (HTTP status, one line of text for the page).
+        Only a state this panel issued is taken, once, and nothing of the tokens is ever shown."""
+        try:
+            q = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=len(self.OAUTH_CALLBACK_KEYS))
+        except ValueError:
+            return 400, "Sign-in failed: the address isn't one this panel sent you to."
+        states = q.get("state") or []
+        pend = self.oauth_pending.take(states[0]) if len(states) == 1 else None  # used up, whatever happens next
+        if set(q) - self.OAUTH_CALLBACK_KEYS or any(len(v) != 1 for v in q.values()):
+            return 400, "Sign-in failed: the address isn't one this panel sent you to."
+        if pend is None:
+            return 400, "Sign-in failed: this sign-in is unknown or has expired. Start it again from the panel."
+        name = pend["name"]
+        if "error" in q:
+            err = q["error"][0]
+            return 400, f"Sign-in failed: {err if re.fullmatch(r'[A-Za-z0-9_.-]{1,80}', err) else 'the provider said no'}."
+        if "iss" in q and q["iss"][0].rstrip("/") != pend["issuer"].rstrip("/"):
+            return 400, "Sign-in failed: the answer came from another provider."
+        code = (q.get("code") or [""])[0]
+        if not 0 < len(code) <= 4096 or not code.isprintable():
+            return 400, "Sign-in failed: the provider sent no code."
+        srv = self._oauth_servers(self.cfg()).get(name)
+        if srv is None or srv["url"] != pend["resource"]:
+            return 400, f"Sign-in failed: {name} changed while you signed in."
+        try:
+            tok = MO.exchange(pend, code)
+        except MO.OAuthError as e:
+            return 400, f"Sign-in failed: {e}."
+        rec = dict(tok, token_endpoint=pend["token_endpoint"], client_id=pend["client_id"])
+        if pend.get("client_secret"):
+            rec["client_secret"] = pend["client_secret"]
+        try:
+            self._oauth_save(name, rec)
+        except SecretError:
+            return 400, "Sign-in failed: the provider's tokens are too large."
+        return 200, f"Signed in to {name}. You can close this tab."
+
+    def _oauth_save(self, name: str, rec: dict) -> None:
+        """Kept like any secret: in memory, and saved encrypted on this PC when it can be."""
+        key, value = f"mcp-oauth:{name}", json.dumps(rec, separators=(",", ":"))
+        self.secrets.set_pasted(key, value)
+        self._oauth_bad.discard(name)
+        ref = self.secret_refs().get(key, {})
+        if (ref.get("command") and not creds.is_ours(ref, key)) or not self.creds_available():
+            return
+        new = json.loads(json.dumps(self.cfg()))
+        try:
+            creds.store(new, key, value, kind=self.creds_backend())
+        except SystemExit as e:  # creds' own message, never the value: the sign-in still works until the panel stops
+            print(f"Couldn't save the sign-in for {name} on this PC: {e}", flush=True)
+            return
+        if new != self.cfg():
+            self.set_cfg(new)
+
+    def _oauth_record(self, name: str) -> dict | None:
+        key = f"mcp-oauth:{name}"
+        try:
+            rec = json.loads(self.secrets.get(key, self.secret_refs().get(key, {})))
+        except (SecretError, ValueError):
+            return None
+        ok = isinstance(rec, dict) and all(isinstance(rec.get(k), str) for k in ("access_token", "token_endpoint", "client_id"))
+        return rec if ok else None
+
+    def _oauth_access(self, name: str, now: float | None = None) -> str:
+        """The live access token, refreshed first when it runs out within 2 min."""
+        now = time.time() if now is None else now
+        with self._oauth_lock:
+            rec = self._oauth_record(name)
+            if rec is None:
+                raise ApiError(f"Sign in to {name} first, in Claude policy under MCP servers.")
+            if not MO.due(rec, now):
+                return rec["access_token"]
+            try:
+                return self._oauth_refresh(name, rec, now)
+            except MO.OAuthError as e:
+                self._oauth_bad.add(name)
+                print(f"Couldn't refresh the sign-in for {name}: {e}", flush=True)
+                if rec["expires_at"] > now:
+                    return rec["access_token"]
+                raise ApiError(f"The sign-in for {name} ran out. Sign in again, in Claude policy under MCP servers.") from None
+
+    def _oauth_refresh(self, name: str, rec: dict, now: float) -> str:
+        srv = self._oauth_servers(self.cfg()).get(name)
+        if srv is None:
+            raise MO.OAuthError("the server is gone")
+        tok = MO.refresh(rec, srv["url"])
+        new = dict(rec, access_token=tok["access_token"], expires_at=tok["expires_at"],
+                   refresh_token=tok["refresh_token"] or rec.get("refresh_token"))
+        self._oauth_save(name, new)
+        self._oauth_swap(rec["access_token"], new["access_token"])
+        return new["access_token"]
+
+    def _oauth_swap(self, old: str, new: str) -> None:
+        """Running agents keep the stand-in they have, and their proxy gets the new token for it."""
+        for ag in list(self.manager.agents.values()):
+            if old not in ag.stand_ins and not any(t["value"] == old for t in ag.tokens):
+                continue
+            if old in ag.stand_ins:
+                ag.stand_ins[new] = ag.stand_ins.pop(old)
+            self.manager.set_tokens(ag, [dict(t, value=new) if t["value"] == old else t for t in ag.tokens])
+
+    OAUTH_TICK = 60  # seconds between checks for sign-ins that run out soon
+
+    def oauth_tick(self, now: float | None = None) -> None:
+        """Refresh the sign-ins that running agents use, before they run out.  A failed one is left
+        as Needs sign-in until you sign in again (a task that needs it still tries once)."""
+        now = time.time() if now is None else now
+        if now - self._oauth_checked < self.OAUTH_TICK:
+            return
+        self._oauth_checked = now
+        used = {n for ag in list(self.manager.agents.values()) if ag.running for n in self._agent_mcp(ag)}
+        for name in self._oauth_servers(self.cfg()):
+            if name in used and name not in self._oauth_bad:
+                try:
+                    self._oauth_access(name, now)
+                except ApiError:
+                    pass
+
+    def _oauth_forget(self, new: dict, name: str) -> None:
+        """Sign out: the tokens go from memory, and from this PC if they were saved here."""
+        key = f"mcp-oauth:{name}"
+        self.secrets.forget(key)
+        self._oauth_bad.discard(name)
+        if creds.is_ours(new.get("mcp_oauth", {}).get(name, {}), key):
+            creds.forget(new, key)
+        new.get("mcp_oauth", {}).pop(name, None)
 
     def api_prs(self, q) -> dict:
         cfg = self.cfg()
@@ -3560,6 +4832,7 @@ class App:
         cfg = self.cfg()
         refs = self.secret_refs()
         return {"config": cfg,
+                "defaults": C.DEFAULT_CONFIG,  # for the "Changed from the default" dots
                 "tokens": TH.TOKENS,  # the colors a theme can set, with Classic's value
                 "doh_resolvers": {k: r["label"] for k, r in C.DOH_RESOLVERS.items()},
                 "secrets": {k: self.secrets.status(k, ref) for k, ref in refs.items()},
@@ -3577,10 +4850,12 @@ class App:
         if changed:
             raise ApiError("Commands that run on the host (secret commands, vm.qemu_binary), vm.use_bwrap and remote_hosts "
                            f"can only be changed by editing {C.config_path()} directly.")
-        try:
-            self.set_cfg(merged)
-        except (ValueError, KeyError, TypeError) as e:
-            raise ApiError(f"invalid settings: {e}") from None
+        with self._sched_lock:  # schedules change on their own tab: a page loaded before a run never undoes its last run
+            merged["schedules"] = self.cfg()["schedules"]
+            try:
+                self.set_cfg(merged)
+            except (ValueError, KeyError, TypeError) as e:
+                raise ApiError(f"invalid settings: {e}") from None
         # live egress policy: rewrite every agent's allowlist and route files; running
         # proxies pick the change up on their next connection
         for ag in list(self.manager.agents.values()):
@@ -3624,8 +4899,11 @@ class App:
         if key not in refs:
             raise ApiError("unknown secret")
         note = ""
+        if key.startswith("mcp-oauth:") and not body.get("forget"):
+            raise ApiError("Sign in to it in Claude policy, under MCP servers.")
         if body.get("forget"):
             self.secrets.forget(key)
+            self._oauth_bad.discard(key.removeprefix("mcp-oauth:"))
             if creds.is_ours(refs[key], key):  # saved from here: delete the file too
                 new = json.loads(json.dumps(self.cfg()))
                 creds.forget(new, key)
@@ -3887,6 +5165,8 @@ def _host_command_fields(cfg: dict) -> dict:
         out[f"research:{sn}"] = (ref or {}).get("command")
     for var, ref in (cfg.get("mcp_secrets") or {}).items():
         out[f"mcp:{var}"] = (ref or {}).get("command")
+    for n, ref in (cfg.get("mcp_oauth") or {}).items():
+        out[f"mcp-oauth:{n}"] = (ref or {}).get("command")
     for n, r in ((cfg.get("egress") or {}).get("routes") or {}).items():
         out[f"route:{n}"] = ((r or {}).get("secret") or {}).get("command")  # a proxy's password, a VPN's keys
     for n, m in (cfg.get("model_servers") or {}).items():
@@ -3900,18 +5180,20 @@ def _host_command_fields(cfg: dict) -> dict:
 # What a paired device (your phone) may call: use agents and answer the inbox.  Not:
 # host folders (browse, inject, export, build downloads), deleting or resetting agents,
 # Settings, Claude policy, secrets, image builds, setup, or other devices.  A few
-# calls below are also checked by their body (no injected folder, no global allow, no YOLO).
+# calls below are also checked by their body (no injected folder, no global allow, no plugin from outside GitHub).
 _A = r"/api/agents/[0-9a-f]{8}"
 DEVICE_ROUTES = [(m, re.compile(p)) for m, p in [
     ("GET", r"/api/state"), ("GET", r"/api/inbox"), ("GET", r"/api/prs"), ("GET", r"/api/images/build"),
     ("GET", r"/api/models"),  # for the model picker; the list is kept a minute
+    ("GET", r"/api/schedules"),  # to read: what changes them is the owner's
     ("GET", r"/api/fonts/[0-9a-f]{8}"),
     ("GET", _A + r"/(chat|log|memory|deliveries|denials|files|file)"), ("GET", _A + r"/deliveries/[0-9a-f]{8}"),
-    ("GET", _A + r"/tasks/[0-9a-f]{8}/message"), ("POST", _A + r"/tasks/[0-9a-f]{8}/(cancel|send-now)"),
+    ("GET", _A + r"/tasks/[0-9a-f]{8}/message"), ("POST", _A + r"/tasks/[0-9a-f]{8}/(cancel|send-now|move-up)"),
     ("POST", r"/api/agents"), ("POST", r"/api/transcribe"), ("POST", r"/api/devices/me/forget"),
     ("POST", _A + r"/(start|message|stop|interrupt|auto-stop|idle-stop|when-idle|keep-running|uploads|model|route|organize|egress|image|attach-repo|link|mcp|plugins|skills|allow|disallow|limits|global-sites)"),
     ("POST", _A + r"/requests/[0-9a-f]{8}/(approve|dismiss)"), ("POST", _A + r"/asks/[0-9a-f]{8}/(answer|dismiss)"),
     ("POST", _A + r"/deliveries/[0-9a-f]{8}/(forward|dismiss)"), ("POST", _A + r"/denials/dismiss"),
+    ("GET", _A + r"/handoffs/[0-9a-f]{8}"), ("POST", _A + r"/handoffs/[0-9a-f]{8}/(approve|dismiss)"),
 ]]
 DEVICE_DENIED = "This isn't available from a paired device. Use the panel on your PC for it."
 
@@ -4007,6 +5289,15 @@ def make_handler(app: App):
                 return False
             return True
 
+        def _oauth_callback(self, query: str) -> None:
+            if self.headers.get("Host") != f"127.0.0.1:{app.port}":  # the redirect address the provider was given
+                return self._json(421, {"error": "bad Host header"})
+            code, text = app.oauth_callback(query)
+            page = ('<!doctype html><html lang="en"><meta charset="utf-8"><title>cilly</title><p>'
+                    + html.escape(text) + "</p></html>").encode()
+            self._headers(code, "text/html; charset=utf-8", len(page))
+            self.wfile.write(page)
+
         def _check_token(self) -> bool:
             got = self.headers.get("X-Panel-Token", "")
             self.device = None
@@ -4052,6 +5343,8 @@ def make_handler(app: App):
                 self._headers(200, ctype, len(data))
                 self.wfile.write(data)
                 return
+            if method == "GET" and u.path == "/oauth/callback":  # from the provider: no panel token, only the state
+                return self._oauth_callback(u.query)
             if not u.path.startswith("/api/"):
                 self._json(404, {"error": "not found"})
                 return
@@ -4072,6 +5365,7 @@ def make_handler(app: App):
             q = parse_qs(u.query)
             try:
                 if method == "GET" and p == "/api/state":
+                    app.note_presence(q, phone=bool(self.device))
                     res = {**app.api_state(q), "role": "device" if self.device else "owner", "device": self.device}
                     if self.device:  # a phone gets no paths on this PC
                         res["host"] = {k: v for k, v in res["host"].items() if k != "install_sh"}
@@ -4198,6 +5492,10 @@ def make_handler(app: App):
                     res = app.api_deliveries(m.group(1), q)
                 elif (m := re.fullmatch(r"/api/agents/([0-9a-f]{8})/deliveries/([0-9a-f]{8})", p)) and method == "GET":
                     res = app.api_delivery_get(m.group(1), m.group(2))
+                elif (m := re.fullmatch(r"/api/agents/([0-9a-f]{8})/handoffs/([0-9a-f]{8})", p)) and method == "GET":
+                    res = app.api_handoff_get(m.group(1), m.group(2))
+                elif (m := re.fullmatch(r"/api/agents/([0-9a-f]{8})/handoffs/([0-9a-f]{8})/(approve|dismiss)", p)) and method == "POST":
+                    res = app.api_handoff_action(m.group(1), m.group(2), m.group(3), self._body())
                 elif (m := re.fullmatch(r"/api/agents/([0-9a-f]{8})/deliveries/([0-9a-f]{8})/forward",
                                         p)) and method == "POST":
                     res = app.api_delivery_forward(m.group(1), m.group(2), self._body())
@@ -4249,6 +5547,9 @@ def make_handler(app: App):
                     res = app.api_policy_put(self._body())
                 elif method == "POST" and p == "/api/mcp":
                     res = app.api_mcp_add(self._body())
+                elif (m := re.fullmatch(r"/api/mcp/([A-Za-z0-9_-]{1,48})/sign-in", p)) and method == "POST":
+                    self._body()
+                    res = app.api_mcp_signin(m.group(1))
                 elif (m := re.fullmatch(r"/api/mcp/([A-Za-z0-9_-]{1,48})/(delete|duplicate)", p)) and method == "POST":
                     res = app.api_mcp_remove(m.group(1)) if m.group(2) == "delete" else app.api_mcp_duplicate(m.group(1), self._body())
                 elif method == "GET" and p == "/api/projects":
@@ -4266,6 +5567,24 @@ def make_handler(app: App):
                 elif (m := re.fullmatch(r"/api/projects/([0-9a-f]{8})/notes/([0-9a-f]{8})/(approve|dismiss|remove)",
                                         p)) and method == "POST":
                     res = app.api_project_note(m.group(1), m.group(2), m.group(3), self._body())
+                elif method == "GET" and p == "/api/schedules":
+                    res = app.api_schedules(q)
+                elif method == "POST" and p == "/api/schedules":
+                    res = app.api_schedule_add(self._body())
+                elif (m := re.fullmatch(r"/api/schedules/([0-9a-f]{8})", p)) and method == "POST":
+                    res = app.api_schedule_edit(m.group(1), self._body())
+                elif (m := re.fullmatch(r"/api/schedules/([0-9a-f]{8})/(delete|run-now|enable|disable)", p)) and method == "POST":
+                    self._body()
+                    res = app.api_schedule_action(m.group(1), m.group(2))
+                elif (m := re.fullmatch(r"/api/agents/([0-9a-f]{8})/new-agents/([0-9a-f]{8})/(create|dismiss)", p)) and method == "POST":
+                    res = app.api_new_agent(m.group(1), m.group(2), m.group(3), self._body())
+                elif (m := re.fullmatch(r"/api/agents/([0-9a-f]{8})/schedule-proposals/([0-9a-f]{8})/(approve|dismiss)", p)) and method == "POST":
+                    res = app.api_schedule_proposal(m.group(1), m.group(2), m.group(3), self._body())
+                elif (m := re.fullmatch(r"/api/agents/([0-9a-f]{8})/backlog", p)) and method == "POST":
+                    res = app.api_agent_backlog(m.group(1), None, "add", self._body())
+                elif (m := re.fullmatch(r"/api/agents/([0-9a-f]{8})/backlog/([0-9a-f]{8})/(approve|dismiss|remove|done|reopen|do-now)",
+                                        p)) and method == "POST":
+                    res = app.api_agent_backlog(m.group(1), m.group(2), m.group(3), self._body())
                 elif method == "GET" and p == "/api/prs":
                     res = app.api_prs(q)
                 elif method == "POST" and p == "/api/fetch-build":
@@ -4337,6 +5656,8 @@ def serve(port: int | None = None, open_browser: bool = False) -> None:
         print(f"Couldn't update cilly's service: {e}")
     app = App(port)
     threading.Thread(target=app.idle_loop, daemon=True).start()
+    threading.Thread(target=app.owner_loop, daemon=True).start()
+    threading.Thread(target=app.schedule_loop, daemon=True).start()
     try:
         httpd = ThreadingHTTPServer(("127.0.0.1", port), make_handler(app))
     except OSError as e:

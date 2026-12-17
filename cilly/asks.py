@@ -3,6 +3,10 @@
     {"version": 1, "questions": [{"header": "Database", "question": "Which database should the plugin use?",
       "options": [{"label": "SQLite", "description": "One file, no server."}, {"label": "MySQL"}], "multi": false}]}
 
+Or work to review, with images and files from ~/outbox, answered with Approve or Redo:
+
+    {"version": 1, "review": {"title": "Sprites, second draft", "note": "Markdown", "images": ["idle.png"], "files": ["sheet.json"]}}
+
 The file comes from the VM, so it's untrusted: everything is checked here, cleaned to plain text, and
 anything that doesn't fit is refused with a reason the chat shows.  Unknown keys are ignored."""
 
@@ -18,7 +22,11 @@ FILES_MAX = 4          # files per task (more are refused)
 QUESTIONS = (1, 4)
 OPTIONS = (2, 4)
 HEADER_MAX, QUESTION_MAX, LABEL_MAX, DESCRIPTION_MAX, OTHER_MAX = 12, 600, 80, 200, 2000
+TITLE_MAX, NOTE_MAX, PATHS_MAX, PATH_MAX = 80, 1000, 6, 300
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.json")
+# the same names the chat takes for outbox images; the runner reads them without following links
+OUTBOX_PATH = re.compile(r"[A-Za-z0-9._ @+=,()-][A-Za-z0-9._ @+=,()/-]*")
+IMAGE_EXT = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 
 
 class AskError(ValueError):
@@ -39,8 +47,7 @@ def _line(v, what: str, limit: int, required: bool = True) -> str:
     return s
 
 
-def parse(name, text) -> list:
-    """The questions in one ~/ask file, cleaned, or AskError with the reason."""
+def _load(name, text) -> dict:
     if not isinstance(name, str) or not NAME.fullmatch(name):
         raise AskError("the file name must be letters, digits, dots, dashes or underscores, ending in .json")
     if not isinstance(text, str) or len(text.encode("utf-8", "surrogatepass")) > FILE_MAX:
@@ -51,6 +58,25 @@ def parse(name, text) -> list:
         raise AskError("the file isn't valid JSON") from None
     if not isinstance(doc, dict) or doc.get("version") != 1:
         raise AskError('the file needs "version": 1')
+    return doc
+
+
+def parse_ask(name, text) -> dict:
+    """One ~/ask file, cleaned: {"questions": [...]} or {"review": {...}}, or AskError with the reason."""
+    doc = _load(name, text)
+    if "review" in doc:
+        if "questions" in doc:
+            raise AskError("a file has questions or a review, not both")
+        return {"review": _review(doc["review"])}
+    return {"questions": _questions(doc)}
+
+
+def parse(name, text) -> list:
+    """The questions in one ~/ask file, cleaned, or AskError with the reason."""
+    return _questions(_load(name, text))
+
+
+def _questions(doc: dict) -> list:
     qs = doc.get("questions")
     if not isinstance(qs, list) or not QUESTIONS[0] <= len(qs) <= QUESTIONS[1]:
         raise AskError(f"it needs {QUESTIONS[0]} to {QUESTIONS[1]} questions")
@@ -76,6 +102,58 @@ def parse(name, text) -> list:
                     "question": _line(q.get("question"), f"question {i}: the question", QUESTION_MAX),
                     "options": options, "multi": q.get("multi", False)})
     return out
+
+
+def _paths(v, what: str, images: bool) -> list:
+    if v is None:
+        return []
+    if not isinstance(v, list) or len(v) > PATHS_MAX:
+        raise AskError(f'"{what}" must be a list of at most {PATHS_MAX} paths under ~/outbox')
+    for i, p in enumerate(v, 1):
+        if (not isinstance(p, str) or len(p) > PATH_MAX or not OUTBOX_PATH.fullmatch(p)
+                or any(part in ("", ".", "..") for part in p.split("/"))):
+            raise AskError(f"{what} {i} must be a path under ~/outbox, like shots/home.png")
+        if images and not p.lower().endswith(IMAGE_EXT):
+            raise AskError(f"images {i} must be a PNG, JPEG, GIF or WebP file")
+    return list(v)
+
+
+def _review(r) -> dict:
+    if not isinstance(r, dict):
+        raise AskError("\"review\" isn't an object")
+    note = r.get("note")
+    if note is not None and not isinstance(note, str):
+        raise AskError("the note must be text")
+    note = clean_text(note, 10 * NOTE_MAX)
+    if len(note) > NOTE_MAX:
+        raise AskError(f"the note is longer than {NOTE_MAX} characters")
+    return {"title": _line(r.get("title"), "the title", TITLE_MAX), "note": note,
+            "images": _paths(r.get("images"), "images", True), "files": _paths(r.get("files"), "files", False)}
+
+
+def review_answer(name: str, review: dict, given) -> str:
+    """Approve or Redo, checked, as the message the agent gets.  It names the file and the image, so
+    the agent knows which draft is meant."""
+    if not isinstance(given, dict) or given.get("verdict") not in ("approve", "redo"):
+        raise AskError("pick Approve or Redo")
+    note = given.get("note") or ""
+    if not isinstance(note, str):
+        raise AskError("the note must be text")
+    note = clean_text(note, 10 * OTHER_MAX)
+    if len(note) > OTHER_MAX:
+        raise AskError(f"the note is longer than {OTHER_MAX} characters")
+    images, image = review["images"], given.get("image")
+    if image is None and len(images) == 1:
+        image = 1
+    if image is not None and (not isinstance(image, int) or isinstance(image, bool) or not 1 <= image <= len(images)):
+        raise AskError("the note is about an image that isn't there")
+    head = f'Review of "{review["title"]}" (ask {name}): {given["verdict"]}'
+    if given["verdict"] == "approve":
+        return f"{head}. {note}" if note else head
+    if not note:
+        raise AskError("say what should change")
+    about = f"About image {image} ({images[image - 1]}): " if image else "About all images: " if images else ""
+    return f"{head}. {about}{note}"
 
 
 def answers(questions: list, given) -> list:

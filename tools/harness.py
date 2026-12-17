@@ -75,6 +75,7 @@ mock.patch.object(_GH, "repo_permissions", lambda repo, tok: {"full_name": repo,
     "permissions": {"push": repo != "me/plugin-lib", "pull": True}}).start()
 mock.patch.object(_GH, "repo_overview", lambda repo, tok: {"push": repo != "me/plugin-lib", "commits": {"me/demo-repo": 214}.get(repo, 1),
     "created_at": "2026-10-14T05:00:00Z", "pushed_at": "2026-10-15T05:00:00Z"}).start()  # Attach repository's list
+mock.patch.object(_GH, "pr_checks", lambda repo, tok, number: "passed").start()  # the header's PR chip
 from cilly import models as _MS  # Local models, without a model server
 def _list_models(url, key=None, timeout=20):
     if "21434" in url:
@@ -108,6 +109,7 @@ if BARE:  # Build VM image: a pretend download and build, nothing leaves this ma
 app = App(PORT)
 app.token = "testtoken"
 threading.Thread(target=app.idle_loop, daemon=True).start()  # Stop When Idle, as serve() starts it
+threading.Thread(target=app.schedule_loop, daemon=True).start()  # and schedules
 if True:  # the repo pickers (setup, Settings → GitHub access), without GitHub
     from cilly import github as GH
     _api_get = GH.api_get
@@ -128,6 +130,7 @@ def wait(c, t=15):
     end = time.time() + t
     while time.time() < end and not c(): time.sleep(0.1)
 if "--seed" in sys.argv:
+    from cilly import backlog as BL
     r = app.api_create_agent({"name": "researcher", "profile": "research", "mode": "persistent"})
     c = app.api_create_agent({"name": "coder", "repo": "me/demo-repo", "mode": "persistent", "instructions": "Add a word count to the editor's status bar."})
     s = app.api_create_agent({"name": "sprite-maker", "repo": None, "mode": "persistent", "mcp": []})
@@ -168,7 +171,47 @@ if "--seed" in sys.argv:
     for a in (c, w):
         app.api_agent_organize(a["id"], {"project": p["id"]})
     app.projects.propose(p["id"], c["id"], ["The test server needs Redis on localhost:6379; use the embedded-redis fixture."])
+    def item(a, text):
+        return app.api_agent_backlog(a["id"], None, "add", {"text": text})["backlog"][-1]["id"]
+    items = [item(c, t) for t in ("Show the word count in the status bar.", "Export a note as Markdown.", "Fix the flaky word count test.")]
+    app.api_agent_backlog(c["id"], items[0], "do-now", {})
+    with ca.lock:
+        BL.done_reports(ca.meta, [items[2]])
+        BL.set_state(ca.meta, item(c, "Set up pnpm workspaces."), "done")
+        BL.propose(ca.meta, ["Add a dark theme to the editor."])
+        ca.save_meta()
+    for t in ("Sync settings between devices.", "Check the sync server under load."):
+        item(w, t)
     app.api_agent_organize(r["id"], {"pinned": True})
+    app.api_schedule_add({"agent": c["id"], "name": "Daily log digest", "kind": "daily", "at": "06:00",
+                          "prompt": "Read yesterday's server logs and write a short digest to ~/outbox/digest.md."})
+    app.api_schedule_add({"agent": s["id"], "name": "Memory checkup", "kind": "weekly", "day": 0, "at": "09:30", "enabled": False,
+                          "prompt": "Check ~/memory.md for facts that are out of date and propose cleanups."})
+    with ca.lock:  # a follow-up the coder asked for, waiting in the inbox
+        ca.meta["schedule_proposals"] = [{"id": "5c0e0001", "task": ca.meta["tasks"][-1]["id"], "created": past(0, time.strftime("%H:%M", time.gmtime())),
+                                          "time": time.strftime("%Y-%m-%dT%H:%M:00Z", time.gmtime(time.time() + 12 * 3600)),
+                                          "prompt": "Check the heap usage of the sync server again, 12 hours after the fix."}]
+        ca.save_meta()
+    app.on_questions(ca, {"task": ca.meta["tasks"][-1]["id"], "files": [{"name": "status-bar.json", "text": json.dumps({"version": 1, "review": {
+        "title": "Word count in the status bar", "note": "The count sits on the right of the status bar.\n\n- **Light** and **dark** themes\n- Updates as you type",
+        "images": ["screenshot.png", "screenshot.png"], "files": ["report.md"]}})}]})  # a review card with two images
+    from cilly import handoff as H
+    d = H.store(ca.paths.vm_dir, [("report.md", "# Word count\n\nThe status bar counts a word twice after a paste.\n"),
+                                  ("notes/paste.txt", "Paste 'a b' into an empty note: the bar says 3 words.\n")], {"handoff": "word-count.json"})
+    with ca.lock:  # files the coder wants to send another agent, waiting in the inbox
+        ca.meta["handoffs"] = [{"id": d["id"], "kind": "send", "task": ca.meta["tasks"][-1]["id"], "created": d["created"], "name": "word-count.json",
+                                "to": s["id"], "why": "The paste handler it wrote counts words twice.", "message": "Fix the paste handler and say what you changed.",
+                                "reply": True, "files": d["files"], "state": "waiting"}]
+        ca.save_meta()
+    app.api_agent_organize(c["id"], {"role": "Coordinator", "role_note": "Reads the whole codebase, finds issues and hands them out."})
+    app.api_agent_organize(w["id"], {"role": "Plugin maintainer", "role_note": "Owns the plugin library and its releases."})
+    app.api_agent_organize(s["id"], {"role": "Artist"})
+    spec = app._new_agent_spec({"name": "reviewer", "role": "Reviewer", "role_note": "Reviews every pull request before you do.",
+                                "why": "Nobody reviews the PRs, and three of them changed the sync protocol.", "repo": "me/demo-repo",
+                                "project": "Lantern", "instructions": "Review pull requests only. Never push.\nComment on protocol changes first."})
+    with ca.lock:  # a new agent the coordinator asked for, waiting in the inbox
+        ca.meta["new_agents"] = [dict(spec, id="4e3a0001", task=ca.meta["tasks"][-1]["id"], created=past(0, time.strftime("%H:%M", time.gmtime())), state="waiting")]
+        ca.save_meta()
     print("seeded", flush=True)
 if DEMO:  # the README's screenshots: two coding agents on a notes app's website and sync server, a research agent, a stopped one
     from cilly import handoff as _H

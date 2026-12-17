@@ -34,7 +34,7 @@ class DeviceStoreTests(unittest.TestCase):
         self.store.decide(pend[0]["id"], True)
         r = self.store.poll(s["pair"])
         self.assertEqual(r["state"], "approved")
-        self.assertEqual(self.store.check(r["token"]), {"id": r["device"]["id"], "name": "iPhone"})
+        self.assertEqual(self.store.check(r["token"]), {"id": r["device"]["id"], "name": "iPhone", "created": 1000.0, "last_seen": 1000.0})
         self.assertEqual(self.store.poll(s["pair"]), {"state": "expired"})  # handed out once
 
     def test_only_a_hash_is_stored_with_0600(self):

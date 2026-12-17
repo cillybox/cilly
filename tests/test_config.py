@@ -53,11 +53,11 @@ class SavedChangesTests(unittest.TestCase):
         cfg["vm"]["cpus"] = 6
         cfg["egress"]["allow"] = cfg["egress"]["allow"] + ["crates.io"]
         cfg["tokens"]["bot"]["repos"] = ["me/app"]
-        cfg["appearance"]["theme"] = "classic"
+        cfg["appearance"]["theme"] = "dusk"
         C.save(cfg)
         bot = dict(C.DEFAULT_CONFIG["tokens"]["bot"], repos=["me/app"])
         self.assertEqual(self.file(), {"vm": {"cpus": 6}, "egress": {"allow": cfg["egress"]["allow"]},
-                                       "tokens": {"bot": bot}, "appearance": {"theme": "classic"}})  # tokens replace as a whole
+                                       "tokens": {"bot": bot}, "appearance": {"theme": "dusk"}})  # tokens replace as a whole
         self.assertEqual(C.load(), cfg)
 
     def test_reading_back_gives_the_same_config(self):
@@ -79,10 +79,10 @@ class SavedChangesTests(unittest.TestCase):
         C.save(cfg)
         newer = copy.deepcopy(C.DEFAULT_CONFIG)
         newer["vm"]["memory_mb"] = 6144
-        newer["appearance"]["theme"] = "classic"
+        newer["appearance"]["theme"] = "dusk"
         with mock.patch.object(C, "DEFAULT_CONFIG", newer):
             got = C.load()
-        self.assertEqual((got["vm"]["cpus"], got["vm"]["memory_mb"], got["appearance"]["theme"]), (6, 6144, "classic"))
+        self.assertEqual((got["vm"]["cpus"], got["vm"]["memory_mb"], got["appearance"]["theme"]), (6, 6144, "dusk"))
 
     def test_an_old_full_file_shrinks_to_its_changes_on_the_next_save(self):
         import json
@@ -121,6 +121,19 @@ class ConfigTests(unittest.TestCase):
     def test_default_valid(self):
         C.validate(self.cfg())
 
+    def test_sharing_the_time_zone_is_off_unless_switched_on(self):
+        self.assertIs(C.DEFAULT_CONFIG["owner"]["share_timezone"], False)
+        c = self.cfg()
+        c["owner"]["share_timezone"] = True
+        C.validate(c)
+        for bad in ("yes", 1, None):
+            c["owner"]["share_timezone"] = bad
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                C.validate(c)
+        c["owner"] = True
+        with self.assertRaises(ValueError):
+            C.validate(c)
+
     def test_only_port_443_by_default(self):
         self.assertEqual(C.DEFAULT_CONFIG["egress"]["ports"], [443])
 
@@ -128,6 +141,41 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(C.mcp_hosts({"type": "http", "url": "https://MCP.example.com:8443/mcp"}), ["mcp.example.com:8443"])
         self.assertEqual(C.mcp_hosts({"type": "sse", "url": "https://api.pixellab.ai/mcp"}), ["api.pixellab.ai"])
         self.assertEqual(C.mcp_hosts({"type": "http", "url": "https://x.example:99999/"}), [])  # refused as a server
+
+    def test_mcp_servers_that_sign_in_with_oauth(self):
+        c = self.cfg()
+        good = {"type": "http", "url": "https://api.eleven.example/mcp", "auth": "oauth"}
+        for srv in (good, dict(good, client_id="abc-123", scope="mcp:tools offline_access"), dict(good, type="sse")):
+            c["mcp_servers"] = {"eleven": srv}
+            C.validate(c)
+        c["mcp_oauth"] = {"eleven": {"command": ["systemd-creds", "decrypt"]}}
+        C.validate(c)
+        for bad in ({"eleven": dict(good, auth="basic")},
+                    {"eleven": {"type": "stdio", "command": "npx", "auth": "oauth"}},
+                    {"eleven": dict(good, url="https://api.eleven.example:8443/mcp")},  # the token can only stay on this PC on 443
+                    {"eleven": dict(good, url="https://203.0.113.7/mcp")},
+                    {"eleven": dict(good, headers={"Authorization": "Bearer ${K}"})},
+                    {"eleven": dict(good, client_id="has space")}, {"eleven": dict(good, client_id="${X}")},
+                    {"eleven": dict(good, client_id=5)}, {"eleven": dict(good, scope="")},
+                    {"eleven": {"type": "http", "url": "https://x.example/mcp", "client_id": "abc"}},  # only with auth
+                    {"a-b": good, "a_b": good},  # one ${MCP_OAUTH_A_B} for two
+                    {"x": {"type": "http", "url": "https://x.example/mcp", "headers": {"Authorization": "Bearer ${MCP_OAUTH_X}"}}}):
+            c["mcp_servers"] = bad
+            with self.assertRaises(ValueError, msg=repr(bad)[:80]):
+                C.validate(c)
+        c["mcp_servers"] = {"eleven": good}
+        c["mcp_oauth"] = {"eleven": {"value": "tokens"}}
+        with self.assertRaises(ValueError):
+            C.validate(c)
+
+    def test_what_a_vm_gets_for_an_oauth_server(self):
+        srv = {"type": "http", "url": "https://api.eleven.example/mcp", "auth": "oauth", "client_id": "c", "scope": "s",
+               "headers": {"X-Team": "t"}}
+        self.assertEqual(C.mcp_for_vm("eleven-labs", srv), {"type": "http", "url": "https://api.eleven.example/mcp",
+                                                            "headers": {"X-Team": "t", "Authorization": "Bearer ${MCP_OAUTH_ELEVEN_LABS}"}})
+        plain = {"type": "http", "url": "https://x.example/mcp"}
+        self.assertIs(C.mcp_for_vm("x", plain), plain)
+        self.assertEqual(C.mcp_login_vars({"eleven-labs": C.mcp_for_vm("eleven-labs", srv)}), {"MCP_OAUTH_ELEVEN_LABS": ["api.eleven.example"]})
 
     def test_never_reach(self):
         c = self.cfg()
@@ -137,6 +185,17 @@ class ConfigTests(unittest.TestCase):
                     ["10.0.0.0/8"] * 201):
             c["egress"]["never_reach"] = bad
             with self.assertRaises(ValueError, msg=repr(bad)[:60]):
+                C.validate(c)
+
+    def test_hold_seconds(self):
+        c = self.cfg()
+        self.assertEqual(c["egress"]["hold_seconds"], 90)
+        for ok in (0, 1, 600):
+            c["egress"]["hold_seconds"] = ok
+            C.validate(c)
+        for bad in (-1, 601, 1.5, True, "90", None):
+            c["egress"]["hold_seconds"] = bad
+            with self.assertRaises(ValueError, msg=repr(bad)):
                 C.validate(c)
 
     def test_wireguard_routes(self):
