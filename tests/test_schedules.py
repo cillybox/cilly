@@ -315,7 +315,7 @@ class SchedulerTests(unittest.TestCase):
         self.wait(lambda: any("refused" in t for t in self.chat_status()), "the refusal")
         self.assertIn("Follow-up in ~/outbox/schedule.json refused: \"when\" is more than 30 days ahead.", self.chat_status())
         from cilly.vm import VMError
-        with mock.patch.object(app.manager, "read_file", side_effect=VMError("the VM said: larger than 65536 bytes")):
+        with mock.patch.object(app.manager, "read_file", side_effect=VMError("larger than 65536 bytes")):
             app.after_task(ca, ca.meta["tasks"][-1]["id"])
         self.assertIn("Follow-up in ~/outbox/schedule.json refused: the file is larger than 64 KiB.", self.chat_status())
         self.assertNotIn("schedule_proposals", ca.meta)
