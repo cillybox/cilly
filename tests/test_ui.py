@@ -2977,7 +2977,7 @@ class UiTests(unittest.TestCase):
           const fromOverview = [went.splice(0), scrolled.splice(0)];
           UI.sec = "files";
           links.at(-1).fire("click");
-          const fromFiles = [went.splice(0), scrolled.splice(0)];
+          const fromFiles = [[UI.sec, went.length], scrolled.splice(0)];  // in place on the PC: no go()
           STATE.role = "device";
           const ro = projectSummary(p, members, prs);
           coder.project = researcher.project = null;
@@ -2988,7 +2988,7 @@ class UiTests(unittest.TestCase):
         # the overview is open: only the backlog switches tabs, the rest scroll to their group
         self.assertEqual(got["fromOverview"], [[["project", {"projectId": "p1", "sec": "backlog"}]],
                                                ["proj-agents", "proj-agents", "proj-prs", "proj-pending"]])
-        self.assertEqual(got["fromFiles"], [[["project", {"projectId": "p1", "sec": "overview"}]], ["proj-pending"]])
+        self.assertEqual(got["fromFiles"], [["overview", 0], ["proj-pending"]])
         self.assertEqual(got["bare"], "1 agent·2 backlog items")  # no zero counts
         self.assertEqual(got["ro"], ["3 agents·1 needs you·2 open PRs·4 backlog items·2 suggested notes", []])  # to read on a paired device
 
@@ -3042,6 +3042,25 @@ class UiTests(unittest.TestCase):
         self.assertEqual(got["went"], [["project", {"projectId": "p1", "sec": "backlog"}]])
         self.assertEqual(got["now"], ["Files1"])
         self.assertEqual(got["fallback"], "overview")
+
+    def test_a_project_tab_changes_in_place_on_the_pc_and_keeps_the_scroll(self):
+        got = self.run_js(self.PROJECT_PRELUDE + """
+          const saved = {};
+          sessionStorage.setItem = (k, v) => { saved[k] = v; };
+          Object.assign(UI, { view: "project", projectId: "p1", sec: "overview" });
+          const page = new Node("div"); page.className = "page"; page.scrollTop = 640;
+          const main = new Node("main"); main.append(page); IDS.main = main;
+          let updates = 0;
+          VIEWS.project.update = () => { updates++; };
+          const tabs = projectPage(p, members, {}, prs)[1];
+          tabs.kids[3].fire("click");                     // Files, on the PC
+          const pc = [UI.sec, updates, page.scrollTop, went.length, JSON.parse(saved["cilly-view"]).sec];
+          window.matchMedia = () => ({ matches: true });  // a phone: each tab is its own screen
+          tabs.kids[4].fire("click");
+          console.log(JSON.stringify({ pc, phone: went.at(-1) }));
+        """)
+        self.assertEqual(got["pc"], ["files", 1, 640, 0, "files"])
+        self.assertEqual(got["phone"], ["project", {"projectId": "p1", "sec": "settings"}])
 
     def test_the_project_tab_is_kept_for_a_reload(self):
         got = self.run_js("""

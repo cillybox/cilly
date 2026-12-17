@@ -96,8 +96,19 @@ function projectSummary(p, members, prs) {
     isOwner() ? el("button", { class: "link quiet " + cls, onclick: () => openProjectPart(p, tab, id) }, words) : el("span", { class: cls }, words)]));
 }
 function openProjectPart(p, tab, id) {
-  if (tab && tab !== (isPhone() ? UI.sec : projectTab())) go("project", { projectId: p.id, sec: tab });
+  if (tab && tab !== (isPhone() ? UI.sec : projectTab())) showProjectTab(p, tab);
   if (id) $(id)?.scrollIntoView({ block: "start", behavior: "smooth" });
+}
+// On the PC a tab changes in place and the page stays where it was; on a phone each tab is its own screen.
+function showProjectTab(p, tab) {
+  if (isPhone() || UI.view !== "project" || UI.projectId !== p.id) { go("project", { projectId: p.id, sec: tab }); return; }
+  const s = scroller(), top = s ? s.scrollTop : 0;
+  UI.sec = tab;
+  try { sessionStorage.setItem("cilly-view", JSON.stringify({ view: UI.view, agentId: null, tab: UI.tab, projectId: UI.projectId, sec: tab })); } catch { /* fine */ }
+  SIGS.project = null;
+  VIEWS.project.update();
+  const after = scroller();
+  if (after) after.scrollTop = top;
 }
 function projectAgentRow(a) {
   const n = (a.pr || "").match(/\/pull\/(\d+)$/)?.[1], line = ownLine(a);
@@ -144,7 +155,7 @@ const projectTab = () => (PROJECT_TABS.some(([k]) => k === UI.sec) ? UI.sec : "o
 function projectTabs(p) {
   const counts = { backlog: liveBacklog(p), files: p.files.length };
   return el("div", { class: "tabs proj-tabs", role: "tablist" }, ...PROJECT_TABS.map(([k, label]) => el("button", { class: "tab" + (projectTab() === k ? " on" : ""), role: "tab",
-    "aria-selected": String(projectTab() === k), onclick: () => go("project", { projectId: p.id, sec: k }) }, label, k in counts ? el("span", { class: "plain-n" }, String(counts[k])) : "")));
+    "aria-selected": String(projectTab() === k), onclick: () => showProjectTab(p, k) }, label, k in counts ? el("span", { class: "plain-n" }, String(counts[k])) : "")));
 }
 async function deleteProject(p) {
   if (!(await confirmModal(`Delete ${p.name}?`, "Its agents stay, with their own settings, under Other agents. The project's instructions, sites, notes and files are deleted.", "Delete project", true))) return;
@@ -383,7 +394,7 @@ function projectOverview(p, prs, parts) {
   if (pending) pending.setAttribute("id", "proj-pending");
   return [pending, el("div", { class: "over-cols" },
     sec("proj-open", "Backlog", "What the agents here have open.",
-      el("button", { class: "link small", onclick: () => go("project", { projectId: p.id, sec: "backlog" }) }, "All items"), ...backlogOverview(p, true)),
+      el("button", { class: "link small", onclick: () => showProjectTab(p, "backlog") }, "All items"), ...backlogOverview(p, true)),
     sec("proj-prs", "Pull requests", "Open ones from the agents here.", el("button", { class: "link small", onclick: () => go("prs") }, "All PRs"), ...projectPrList(p, prs)))];
 }
 function projectPrList(p, prs) {
