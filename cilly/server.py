@@ -125,6 +125,13 @@ def cut_off_note(jobs: list) -> str:
             "stopped with it:\n" + "\n".join(f"- {j}" for j in jobs) + "\nStart them again if they still matter.")
 
 
+def file_too_big(e) -> bool:
+    """The runner's read_file says "larger than N bytes" only for a file over the cap.  Its other
+    message ("can't read it (a link, not a regular file, or larger than ...)") also covers a file
+    that isn't there, so that one must not count."""
+    return re.fullmatch(r"larger than \d+ bytes", str(e)) is not None
+
+
 def task_turns(a, tid: str) -> int:
     """A task's turns: its own, plus one for each message sent into it while it ran."""
     return 1 + sum(1 for t in a.meta.get("tasks", []) if t.get("into") == tid)
@@ -3169,7 +3176,7 @@ class App:
             try:
                 r = self.manager.read_file(ag.id, "outbox", p, H.MAX_FILE)
             except VMError as e:
-                raise H.HandoffError(f"{p} is larger than {H.MAX_FILE // (1024 * 1024)} MB" if "larger than" in str(e)
+                raise H.HandoffError(f"{p} is larger than {H.MAX_FILE // (1024 * 1024)} MB" if file_too_big(e)
                                      else f"{p} isn't a file in ~/outbox") from None
             if r.get("truncated"):
                 raise H.HandoffError(f"{p} is larger than {H.MAX_FILE // (1024 * 1024)} MB")
@@ -3250,7 +3257,7 @@ class App:
             r = self.manager.read_file(ag.id, "outbox", path, H.MAX_FILE)
             data = None if r.get("truncated") else self.manager.redact_bytes(ag, r["data"])
         except VMError as e:
-            if "larger than" not in str(e):
+            if not file_too_big(e):
                 return
             data = None
         text = data.decode("utf-8", "surrogateescape") if data is not None else None
@@ -3770,7 +3777,7 @@ class App:
         try:
             r = self.manager.read_file(ag.id, "outbox", name, self.OUTBOX_TEXT_MAX)
         except VMError as e:
-            return None, "larger than" in str(e)  # the VM and the panel both stop at the cap; else it didn't write one
+            return None, file_too_big(e)  # the VM and the panel both stop at the cap; else it didn't write one
         if r.get("truncated"):
             return None, True
         # file data isn't covered by the log and chat hiding, and what's read here ends up in CLAUDE.md

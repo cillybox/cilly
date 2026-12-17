@@ -1213,6 +1213,22 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(self.req("POST", path, {}, headers=self.auth())[0], 404, path)  # through to the handler: no such agent
         self.assertEqual(self.req("GET", "/api/inbox", headers=dev)[0], 200)  # reading the item is fine
 
+    def test_a_missing_outbox_file_is_not_a_file_that_is_too_big(self):
+        # the runner answers a file that isn't there with a message that mentions the size cap too
+        from cilly.server import file_too_big
+        from cilly.vm import VMError
+        self.assertTrue(file_too_big(VMError("larger than 65536 bytes")))
+        self.assertFalse(file_too_big(VMError("can't read it (a link, not a regular file, or larger than 65536 bytes)")))
+        self.assertFalse(file_too_big(VMError("that folder doesn't exist in the VM yet")))
+        ag = self.app.manager.create(name="u", mode="persistent", repo=None, agent="claude", cpus=1, memory_mb=1024, auto_stop=False, branch_prefix="agent/")
+        try:
+            with mock.patch.object(self.app.manager, "read_file", side_effect=VMError("can't read it (a link, not a regular file, or larger than 65536 bytes)")):
+                self.assertEqual(self.app._outbox_read(ag, "schedule.json"), (None, False))
+            with mock.patch.object(self.app.manager, "read_file", side_effect=VMError("larger than 65536 bytes")):
+                self.assertEqual(self.app._outbox_read(ag, "schedule.json"), (None, True))
+        finally:
+            self.app.manager.delete(ag.id)
+
     def test_the_notes_say_what_a_note_from_cilly_means(self):
         from cilly.server import vm_notes
         txt = vm_notes({"repo": None})
