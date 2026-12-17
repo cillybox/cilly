@@ -1050,6 +1050,21 @@ class LifecycleTests(unittest.TestCase):
         self.assertNotIn("background", rec(run))  # a new turn began
         self.assertNotIn("head='Done'", self.log(a))
 
+    def test_a_message_the_closing_run_cant_take_waits_as_queued(self):
+        os.environ["FAKE_SERVER_SECS"] = "6"
+        self.addCleanup(os.environ.pop, "FAKE_SERVER_SECS", None)
+        a = self.make("persistent")
+        self.start(a)
+        self.wait(lambda: a.meta["state"] == "ready", "ready")
+        run = self.mgr.new_task(a.id, self.task("leave a server running", branch=a.meta["branch"]))
+        self.wait(lambda: a.meta["tasks"][-1].get("background") == 1, "the turn to end with background work")
+        late = self.mgr.new_task(a.id, self.task("sent while closing", branch=a.meta["branch"]), queue=True)
+        rec = lambda t: next(r for r in a.meta["tasks"] if r["id"] == t["id"])  # noqa: E731
+        self.wait(lambda: "background" not in rec(run), "the panel to learn the run is closing")
+        self.assertEqual((rec(late)["state"], a.public()["queue"]), ("queued", [late["id"]]))  # it runs next, as queued
+        self.wait(lambda: rec(late)["state"] == "done", "it to run after the task", timeout=20)
+        self.assertIn("head='sent while closing'", self.log(a))
+
     def test_every_queued_message_goes_in_when_the_turn_is_over(self):
         a = self.make("persistent")
         self.start(a)

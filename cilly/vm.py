@@ -1728,6 +1728,10 @@ class Manager:
                     rec = next((t for t in a.meta.get("tasks", []) if t["id"] == w["task"]), None)
                     if rec is not None and rec.pop("background", None):  # a new turn: the next turn_over says when it's over
                         a.save_meta()
+                elif w["result"] == "closing":  # the run is ending: nothing goes in any more, queued messages run next
+                    rec = next((t for t in a.meta.get("tasks", []) if t["id"] == w["task"]), None)
+                    if rec is not None and rec.pop("background", None):
+                        a.save_meta()
             if w["result"] == "delivered":
                 note = next((t for t in a.meta.get("tasks", []) if t["id"] == mid and t.get("checkin")), None)
                 self._chat_append(a, w["task"], [{"k": "status", "text": f"Check-in asked at {note['checkin_min']} min"} if note

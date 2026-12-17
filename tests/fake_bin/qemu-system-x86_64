@@ -116,6 +116,9 @@ def working(tid, seconds):
                 return True
         elif msg.get("type") == "deliver" and not OLD_RUNNER:  # Send now into the running session: it keeps working
             ok = msg.get("task") == tid and not os.environ.get("FAKE_NO_LIVE")
+            if ok and "while closing" in msg["text"]:  # Claude Code's input already closed: the run ends on its own
+                send(type="deliver_ack", task=msg.get("task"), id=msg.get("id"), result="closing")
+                continue
             send(type="deliver_ack", task=msg.get("task"), id=msg.get("id"), result="delivered" if ok else "unsupported")
             if ok and "refuse" in msg["text"]:  # Claude Code's receive-side policy turned it down
                 send(type="delivery", task=tid, id=msg["id"], state="refused")
