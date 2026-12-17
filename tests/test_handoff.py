@@ -1115,7 +1115,7 @@ class NewAgentRequestTests(unittest.TestCase):
         app, coder = self.app, self.coder
         self.assertIn("~/outbox/new-agent.json", app.policy_for(coder)["claude_md"])
         pid = app.api_project_create({"name": "Lantern"})["id"]
-        app.api_project_update(pid, {"defaults": {"model": "opus", "effort": "high"}})
+        app.api_project_update(pid, {"defaults": {"model": "opus", "effort": "high"}, "agents_private": False})
         self.ask(project="Lantern")
         self.wait(lambda: self.items(), "the inbox item")
         it = self.items()[0]
@@ -1139,6 +1139,15 @@ class NewAgentRequestTests(unittest.TestCase):
         self.run_task(coder, "carry on")  # a file left as it was is read once
         self.assertEqual(self.items(), [])
         self.wait(lambda: m["state"] == "ready", "the new agent ready")
+
+    def test_one_made_in_a_project_that_keeps_to_itself_stays_out_of_the_askers_list(self):
+        app, coder = self.app, self.coder
+        app.api_project_create({"name": "Lantern"})
+        self.ask(project="Lantern")
+        self.wait(lambda: self.items(), "the inbox item")
+        app.api_new_agent(coder.id, self.items()[0]["id"], "create", {})
+        self.assertIn("New agent reviewer created, in a project that keeps its agents to itself.", self.status(coder))
+        self.assertEqual(app._peers_of(coder), ["omni-events"])
 
     def test_you_can_dismiss_it(self):
         self.ask()
@@ -1234,9 +1243,13 @@ class HandoffWithoutReviewTests(unittest.TestCase):
         self.assertIn("Your project lets its coding agents hand work to each other without the user's review",
                       self.app.policy_for(self.coder)["claude_md"])
         self.assertIn("After 3 in a row, replies included, the next one waits for the user", self.app.policy_for(self.coder)["claude_md"])
+        self.assertNotIn("A handoff to an agent outside your project", self.app.policy_for(self.coder)["claude_md"])  # it keeps to itself
+        self.app.api_project_update(self.pid, {"agents_private": False})
+        self.assertIn("A handoff to an agent outside your project waits for the user.", self.app.policy_for(self.coder)["claude_md"])
 
     def test_a_handoff_and_its_reply_go_at_once_in_a_project_that_allows_it(self):
         app, coder, events = self.app, self.coder, self.events
+        self.assertTrue(self.project()["agents_private"])  # keeping to itself doesn't get in the way inside
         self.switch(True)
         self.ask(coder)
         rec = coder.meta["handoffs"][0]
@@ -1272,12 +1285,13 @@ class HandoffWithoutReviewTests(unittest.TestCase):
 
     def test_not_across_projects_or_without_the_switch(self):
         coder, events = self.coder, self.events
+        self.app.api_project_update(self.pid, {"agents_private": False})  # so a handoff out of it waits instead
         self.ask(coder, name="off.json")  # the switch is off
         self.wait(lambda: self.waiting(), "the handoff waiting")
         self.switch(True)
         self.app.api_agent_organize(events.id, {"project": None})  # out of the project
         self.ask(coder, name="out.json")
-        other = self.app.projects.create("Other")["id"]
+        other = self.app.projects.create("Other", agents_private=False)["id"]
         self.switch(True, other)
         self.app.api_agent_organize(events.id, {"project": other})  # in a project of its own that allows it too
         self.ask(coder, name="other.json")
@@ -1285,6 +1299,30 @@ class HandoffWithoutReviewTests(unittest.TestCase):
         self.assertFalse([h for h in coder.meta["handoffs"] if h.get("auto")])
         self.assertEqual(self.project()["handoff_rounds"], 0)
         self.assertNotIn("inbox ", self.log(events))
+
+    def test_a_project_that_keeps_to_itself_refuses_handoffs_across_it_both_ways(self):
+        app, coder, events = self.app, self.coder, self.events
+        outsider = self.agent("outsider")
+        self.assertTrue(self.project()["agents_private"])
+        self.ask(coder, name="out.json", to="outsider")
+        self.assertIn("Handoff in ~/outbox/handoff/out.json refused: outsider isn't in this project, "
+                      "which keeps its agents to itself.", self.status(coder))
+        self.ask(outsider, name="in.json", to="coder")
+        self.assertIn("Handoff in ~/outbox/handoff/in.json refused: coder isn't in this project, "
+                      "which keeps its agents to itself.", self.status(outsider))
+        self.assertNotIn("handoffs", outsider.meta)
+        self.assertEqual([h["name"] for h in coder.meta.get("handoffs", [])], [])
+        # inside it, a handoff waits for you, and you may still send it outside
+        self.ask(coder, name="inside.json")
+        rec = next(h for h in coder.meta["handoffs"] if h["name"] == "inside.json")
+        self.assertEqual((rec["state"], rec["to"]), ("waiting", events.id))
+        app.api_handoff_action(coder.id, rec["id"], "approve", {"to": outsider.id})
+        self.assertEqual((rec["state"], rec["to"]), ("sent", outsider.id))
+        self.assertIn("Handoff to outsider approved. The files are in its /inbox/" + rec["id"] + "/.", self.status(coder))
+        # turned off: across it again, waiting for you as before
+        app.api_project_update(self.pid, {"agents_private": False})
+        self.ask(outsider, name="open.json", to="coder")
+        self.assertEqual([h["state"] for h in outsider.meta["handoffs"]], ["waiting"])
 
     def test_never_to_or_from_research_agents(self):
         coder = self.coder

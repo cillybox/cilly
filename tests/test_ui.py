@@ -3714,7 +3714,7 @@ class UiTests(unittest.TestCase):
           const card = (page) => all(page).find((n) => n.className === "card flush" || n.className === "card flush yolo-on" ? n.textContent.startsWith("Handoffs") : false);
           STATE.yolo_rounds = 3;
           const off = card(handoffs(p));
-          const label = all(off).find((n) => n.tag === "label"), b = all(label).find((n) => n.tag === "button");
+          const label = all(off).filter((n) => n.tag === "label")[1], b = all(label).find((n) => n.tag === "button");
           const out = [off.className, label.textContent, b.attrs["aria-checked"]];
           b.fire("click");
           await new Promise((r) => setTimeout(r));
@@ -3736,7 +3736,30 @@ class UiTests(unittest.TestCase):
         self.assertEqual(got[3], ["Let agents here hand work to each other?"])
         self.assertEqual(got[4], [["POST", "/api/projects/p1", {"handoff_auto": True}]])
         self.assertEqual(got[5:8], ["card flush yolo-on", True, True])
-        self.assertEqual(got[8:], ["Without my reviewOn", False])
+        self.assertEqual(got[8:], ["Kept to themselvesOffWithout my reviewOn", False])
+
+    def test_keeping_a_projects_agents_to_themselves_is_a_switch_above_the_other(self):
+        got = self.run_js(self.PROJECT_PRELUDE + """
+          const asked = [];
+          confirmModal = async (title) => { asked.push(title); return true; }; toast = () => {};
+          const handoffs = (q) => { UI.sec = "settings"; return el("div", {}, ...projectPage(q, members, {}, prs).slice(2)); };
+          const card = (page) => all(page).find((n) => n.className === "card flush" || n.className === "card flush yolo-on" ? n.textContent.startsWith("Handoffs") : false);
+          const labels = all(card(handoffs({ ...p, agents_private: true }))).filter((n) => n.tag === "label");
+          const b = all(labels[0]).find((n) => n.tag === "button");
+          const out = [labels.map((n) => n.textContent), b.attrs["aria-checked"]];
+          b.fire("click");
+          await new Promise((r) => setTimeout(r));
+          out.push(b.attrs["aria-checked"], asked, calls.filter((c) => c[0] === "POST"));
+          STATE.role = "device";
+          const ro = card(el("div", {}, ...projectPageReadOnly({ ...p, agents_private: true }, members, prs)));
+          out.push(ro.textContent, all(ro).some((n) => n.attrs?.role === "switch"));
+          console.log(JSON.stringify(out));
+        """)
+        self.assertEqual(got[0][0], "Keep this project's agents to themselves"
+                                    "Agents here only know, and can only hand work to, the other agents in this project.")
+        self.assertTrue(got[0][1].startswith("Agents here may hand work to each other without my review"))
+        self.assertEqual(got[1:5], ["true", "false", [], [["POST", "/api/projects/p1", {"agents_private": False}]]])
+        self.assertEqual(got[5:], ["HandoffsKept to themselvesOnWithout my reviewOff", False])
 
     def test_a_handoff_sent_without_review_is_a_record_not_a_wait(self):
         got = self.run_js(self.BACKLOG_PRELUDE + """

@@ -198,7 +198,7 @@ def owner_tz(tz) -> ZoneInfo | None:
         return None
 
 
-def vm_notes(meta: dict, toolchains=(), cfg: dict | None = None, peers=(), handoff_auto: bool = False) -> str:
+def vm_notes(meta: dict, toolchains=(), cfg: dict | None = None, peers=(), handoff_auto: bool = False, private: bool = False) -> str:
     """The "About this machine" section added to an agent's CLAUDE.md, so it
     knows where things are and what it can't do (and doesn't burn turns finding out)."""
     research = meta.get("profile") == "research"
@@ -282,7 +282,7 @@ def vm_notes(meta: dict, toolchains=(), cfg: dict | None = None, peers=(), hando
                f"other files (a jar, a zip, an image) up to {H.size_text(ho.get('max_file_bytes', 64 << 20))} each and refused if they hold one, "
                f"and {H.size_text(ho.get('max_bytes', 128 << 20))} together. \"why\" "
                f"is up to {H.WHY_MAX} characters and \"message\" up to {H.MESSAGE_MAX}. "
-               + (handoff_auto_note((cfg or {}).get("research", {}).get("yolo_rounds", 3)) if handoff_auto else
+               + (handoff_auto_note((cfg or {}).get("research", {}).get("yolo_rounds", 3), private) if handoff_auto else
                   "The user approves each handoff before anything is sent, and may send it to another agent. ")
                + "With \"reply\": true, the other agent can answer, and its reply arrives as a message"
                + ("" if handoff_auto else " once the user approves it")
@@ -296,12 +296,12 @@ def vm_notes(meta: dict, toolchains=(), cfg: dict | None = None, peers=(), hando
                f"and \"instructions\" (its own CLAUDE.md) up to {NEW_AGENT_INSTRUCTIONS_MAX}. The user decides, and may change any of "
                "it. Your chat says when it's created or dismissed. Once it's created, you can hand work to it.")
     if peers:
+        who = ("- The other coding agents in your project, which can take a handoff" if private else
+               "- The user's other coding agents, which can take a handoff (the ones in your project first)")
         if any("(" in p or ": " in p for p in peers):  # roles or notes (names have neither): one line each, so their commas stay theirs
-            out.append("- The user's other coding agents, which can take a handoff (the ones in your project first). "
-                       "Use the exact name:\n" + "\n".join("  - " + p for p in peers))
+            out.append(who + ". Use the exact name:\n" + "\n".join("  - " + p for p in peers))
         else:
-            out.append("- The user's other coding agents, which can take a handoff (the ones in your project first): "
-                       + ", ".join(peers) + ". Use the exact name.")
+            out.append(who + ": " + ", ".join(peers) + ". Use the exact name.")
     if meta.get("repo"):
         out.append(f"- Your working folder is a git checkout of {meta['repo']}. Commit your work on the branch "
                    "you start on. When your turn ends, cilly commits anything left over, pushes the branch and "
@@ -327,11 +327,11 @@ def vm_notes(meta: dict, toolchains=(), cfg: dict | None = None, peers=(), hando
     return "\n".join(out + _panel_notes(meta, toolchains, research)) + "\n"
 
 
-def handoff_auto_note(limit) -> str:
+def handoff_auto_note(limit, private: bool = False) -> str:
     return ("Your project lets its coding agents hand work to each other without the user's review: a handoff to "
             "another coding agent in your project is sent at once, still with its files checked. "
             + (f"After {limit} in a row, replies included, the next one waits for the user until they write to one of you. " if limit is not None else "")
-            + "A handoff to an agent outside your project waits for the user. ")
+            + ("" if private else "A handoff to an agent outside your project waits for the user. "))
 
 
 def _panel_notes(meta: dict, toolchains, research: bool) -> list:
@@ -791,7 +791,8 @@ class App:
         if pol.pop("vm_notes", True):
             tools = image_info(self._image_of(ag))["toolchains"] if self._image_of(ag) else []
             auto = bool(p and p["handoff_auto"]) and ag.meta.get("profile") != "research"
-            pol["claude_md"] = (pol.get("claude_md") or "").rstrip("\n") + "\n\n" + vm_notes(ag.meta, tools, self.cfg(), self._peers_of(ag), auto)
+            pol["claude_md"] = (pol.get("claude_md") or "").rstrip("\n") + "\n\n" + vm_notes(ag.meta, tools, self.cfg(), self._peers_of(ag), auto,
+                                                                                            bool(p and p["agents_private"]))
         if ag.meta.get("profile") != "research":
             with ag.lock:
                 pol["claude_md"] = (pol.get("claude_md") or "").rstrip("\n") + "\n\n" + BL.notes(ag.meta)
@@ -806,18 +807,21 @@ class App:
             ag.send({"type": "policy", "policy": self.policy_for(ag)})
 
     def _peers_of(self, ag) -> list:
-        """The other coding agents, which this one may hand work to, as "name (role): note": its project's first."""
+        """The other coding agents, which this one may hand work to, as "name (role): note": its project's first.
+        Across a project that keeps its agents to themselves, neither side sees the other."""
         if ag.meta.get("profile") == "research":
             return []
+        mine, private = ag.meta.get("project"), self._private_projects()
         others = [a for a in self.manager.agents.values()
-                  if a.id != ag.id and a.meta.get("profile") != "research" and not a.meta.get("archived")]
-        mine = ag.meta.get("project")
+                  if a.id != ag.id and a.meta.get("profile") != "research" and not a.meta.get("archived")
+                  and not self._kept_apart(ag, a, private)]
         return [a.meta["name"] + (f" ({a.meta['role']})" if a.meta.get("role") else "")
                 + (f": {a.meta['role_note']}" if a.meta.get("role_note") else "")
                 for a in sorted(others, key=lambda a: (a.meta.get("project") != mine, a.meta["name"].lower()))]
 
     def _push_peers(self) -> None:
-        """An agent was made, renamed, moved or deleted: the others' notes name it, so they get the policy again."""
+        """An agent was made, renamed, moved or deleted, or a project started or stopped keeping its agents to
+        themselves: the others' notes name it, so they get the policy again."""
         for a in list(self.manager.agents.values()):
             if a.meta.get("profile") != "research":
                 self._push_policy(a)
@@ -3214,6 +3218,8 @@ class App:
             raise H.HandoffError("there's no agent with that name")
         if len(hits) > 1:
             raise H.HandoffError(f"{len(hits)} agents have that name, so give its id")
+        if self._kept_apart(sender, hits[0], self._private_projects()):
+            raise H.HandoffError(f"{hits[0].meta.get('name') or hits[0].id} isn't in this project, which keeps its agents to itself")
         return self._handoff_receiver(sender, hits[0].id)
 
     def _handoff_receiver(self, sender, aid: str):
@@ -3513,6 +3519,16 @@ class App:
         except PJ.ProjectError:
             return None
 
+    def _private_projects(self) -> set:
+        return {p["id"] for p in self.projects.list() if p["agents_private"]}
+
+    @staticmethod
+    def _kept_apart(a, b, private: set) -> bool:
+        """Whether a and b are in different projects and one of them keeps its agents to themselves.
+        Only what agents ask for: you may still send a handoff anywhere from its review page."""
+        pa, pb = a.meta.get("project"), b.meta.get("project")
+        return pa != pb and (pa in private or pb in private)
+
     def _members(self, pid: str) -> list:
         return [a for a in list(self.manager.agents.values()) if a.meta.get("project") == pid]
 
@@ -3526,7 +3542,7 @@ class App:
             if not g:
                 continue
             try:
-                p = self.projects.find(g) or self.projects.create(g)
+                p = self.projects.find(g) or self.projects.create(g, agents_private=False)  # as open as the group was
                 ag.set(project=p["id"], group=None)
             except PJ.ProjectError:
                 ag.set(group=None)
@@ -3657,16 +3673,22 @@ class App:
             if not isinstance(body["handoff_auto"], bool):
                 raise ApiError("handoff_auto must be true or false")
             change.update(handoff_auto=body["handoff_auto"], handoff_rounds=0, handoff_paused=False)
+        if "agents_private" in body:
+            if not isinstance(body["agents_private"], bool):
+                raise ApiError("agents_private must be true or false")
+            change["agents_private"] = body["agents_private"]
         try:
             p = self.projects.update(pid, **change)
         except PJ.ProjectError as e:
             raise ApiError(str(e)) from None
         self._apply_project(p, research=research)
+        if p["agents_private"] != cur["agents_private"]:
+            self._push_peers()  # agents outside it gain or lose its agents in their notes
         return dict(self._project_public(p), skipped=skipped[:50])
 
     def api_project_delete(self, pid: str) -> dict:
         """The project goes; its agents stay, with their own settings, under Other Agents."""
-        self._project(pid)
+        private = self._project(pid)["agents_private"]
         members = self._members(pid)
         try:
             self.projects.delete(pid)
@@ -3677,6 +3699,8 @@ class App:
             if ag.meta.get("profile") != "research":
                 self.manager.write_allowlist(ag, self._allowlist(ag))
             self._push_policy(ag)
+        if private:
+            self._push_peers()  # its agents are open to everyone now
         return self.api_projects({})
 
     def api_project_file(self, pid: str, body) -> dict:
@@ -3964,7 +3988,10 @@ class App:
         with ag.lock:
             rec.update(state="created", agent=new["id"], name=new["name"])
             ag.save_meta()
-        self._handoff_status(ag, rec["task"], f"New agent {new['name']} created. It's among your other coding agents now.")
+        if self._kept_apart(ag, self.manager.get(new["id"]), self._private_projects()):
+            self._handoff_status(ag, rec["task"], f"New agent {new['name']} created, in a project that keeps its agents to itself.")
+        else:
+            self._handoff_status(ag, rec["task"], f"New agent {new['name']} created. It's among your other coding agents now.")
         return {"agent": new}
 
     def _backlog_dropped(self, ag) -> None:

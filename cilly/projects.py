@@ -1,9 +1,9 @@
 """Projects: a reusable setup for agents that work on the same thing.
 
 A project holds instructions for CLAUDE.md, extra allowed hosts, its repositories,
-defaults for new agents, a research agent, whether its coding agents may hand work to
-each other without your review, files every agent gets read-only, and notes: things
-worth remembering that agents suggest and you approve.
+defaults for new agents, a research agent, whether its agents keep to themselves, whether
+its coding agents may hand work to each other without your review, files every agent gets
+read-only, and notes: things worth remembering that agents suggest and you approve.
 
 Settings live in projects.json (config dir, mode 0600, no secrets in it); files in
 <data dir>/projects/<id>/files/.  Everything here is checked again on load, because
@@ -109,7 +109,7 @@ def _blank(pid: str, name: str) -> dict:
             "defaults": {"mode": None, "auto_stop": None, "image": None, "model": None, "effort": None, "mcp": [], "plugins": [], "skills": [], "keep_outbox": None,
                          "model_server": None, "skip_global": [], "account": None, "disk_gb": None},
             "research_agent": None, "research_auto": False, "route": None,
-            "handoff_auto": False, "handoff_rounds": 0, "handoff_paused": False,
+            "agents_private": True, "handoff_auto": False, "handoff_rounds": 0, "handoff_paused": False,
             "notes": [], "pending": [], "seen": [], "files": []}
 
 
@@ -152,6 +152,9 @@ def _checked(p: dict) -> dict | None:
     ra = p.get("research_agent")
     out["research_agent"] = ra if isinstance(ra, str) and re.fullmatch(r"[0-9a-f]{8}", ra) else None
     out["research_auto"] = p.get("research_auto") is True and bool(out["research_agent"])
+    # its agents only know, and hand work to, each other.  Missing means a project saved before the
+    # switch existed, which stays open until you turn it on; new ones start with it on (_blank)
+    out["agents_private"] = p.get("agents_private") is True
     # handoffs between its coding agents without your review, so many rounds in a row (the panel counts them)
     out["handoff_auto"] = p.get("handoff_auto") is True
     hr = p.get("handoff_rounds")
@@ -250,7 +253,7 @@ class ProjectStore:
         with self._lock:
             return next((json.loads(json.dumps(p)) for p in self._projects.values() if p["name"].lower() == name.lower()), None)
 
-    def create(self, name: str) -> dict:
+    def create(self, name: str, agents_private: bool = True) -> dict:
         name = clean_name(name)
         with self._lock:
             if self.find(name):
@@ -258,7 +261,7 @@ class ProjectStore:
             if len(self._projects) >= MAX_PROJECTS:
                 raise ProjectError(f"At most {MAX_PROJECTS} projects.")
             pid = secrets.token_hex(4)
-            self._projects[pid] = _blank(pid, name)
+            self._projects[pid] = dict(_blank(pid, name), agents_private=agents_private is True)
             self._save()
             return self.get(pid)
 

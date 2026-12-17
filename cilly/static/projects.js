@@ -185,7 +185,8 @@ function projectReadParts(p) {
       roRow("Left out of the global allowlist", list(d.skip_global || [])))] },
     research: { title: "Web research", card: true, yolo: !!(p.research_agent && p.research_auto),
       body: [roRow("Answered by", research ? research.name : none()), p.research_agent ? roRow("YOLO mode", on(!!p.research_auto)) : ""] },
-    handoffs: { title: "Handoffs", card: true, yolo: p.handoff_auto, body: [roRow("Without my review", on(!!p.handoff_auto)), handoffPaused(p)] },
+    handoffs: { title: "Handoffs", card: true, yolo: p.handoff_auto, body: [roRow("Kept to themselves", on(!!p.agents_private)),
+      roRow("Without my review", on(!!p.handoff_auto)), handoffPaused(p)] },
     sites: { title: "Allowed sites", card: true, body: [roRow("Route", routeLabel(p.route || STATE.routes?.standard)),
       el("div", { class: "note-row" }, p.allow.length ? el("pre", { class: "ro-sites" }, p.allow.join("\n")) : el("span", { class: "muted" }, "None yet."))] },
   };
@@ -354,6 +355,9 @@ function projectParts(p, drafts) {
         setSw(b, on); updateProject(p.id, { research_auto: on });
       }, "yolo")) : ""] },
     handoffs: { title: "Handoffs", card: true, yolo: p.handoff_auto, body: [
+      el("label", { class: "opt-sec row nowrap" }, el("div", { class: "grow stack0" }, el("span", {}, "Keep this project's agents to themselves"),
+        el("span", { class: "muted small pretty" }, "Agents here only know, and can only hand work to, the other agents in this project.")),
+      sw(p.agents_private, (on, b) => { setSw(b, on); updateProject(p.id, { agents_private: on }); })),
       el("label", { class: "opt-sec row nowrap" }, el("div", { class: "grow stack0" }, el("span", {}, "Agents here may hand work to each other without my review"),
         el("span", { class: "muted small pretty" }, "Only between coding agents in this project. " + (STATE.yolo_rounds == null
           ? "Their files are still checked. There's no round limit in Settings, so they never wait for you."

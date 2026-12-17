@@ -1161,7 +1161,7 @@ class ServerTests(unittest.TestCase):
         self.assertNotIn("other coding agents", vm_notes({"repo": None}))
         self.assertIn("other coding agents, which can take a handoff (the ones in your project first): omni-events, web-fixer. Use the exact name.",
                       vm_notes({"repo": None}, peers=["omni-events", "web-fixer"]))
-        p = self.app.api_project_create({"name": "Lantern"})
+        p = self.app.api_project_update(self.app.api_project_create({"name": "Lantern"})["id"], {"agents_private": False})
         mk = lambda name, **kw: self.app.manager.create(name=name, mode="persistent", repo=None, agent="claude", cpus=1, memory_mb=1024,  # noqa: E731
                                                         auto_stop=False, branch_prefix="agent/", **kw)
         a, b, c, r = mk("coder"), mk("zeta"), mk("alpha"), mk("finder", profile="research")
@@ -1178,6 +1178,49 @@ class ServerTests(unittest.TestCase):
         finally:
             for x in (a, b, c, r):
                 self.app.manager.delete(x.id)
+
+    def test_a_project_that_keeps_to_itself_hides_its_agents_both_ways(self):
+        from cilly.server import ApiError
+        p = self.app.api_project_create({"name": "Hideaway"})
+        q = self.app.api_project_update(self.app.api_project_create({"name": "Open house"})["id"], {"agents_private": False})
+        mk = lambda name: self.app.manager.create(name=name, mode="persistent", repo=None, agent="claude", cpus=1, memory_mb=1024,  # noqa: E731
+                                                  auto_stop=False, branch_prefix="agent/")
+        a, b, c, d = mk("coder"), mk("zeta"), mk("alpha"), mk("open-one")
+        a.set(project=p["id"])
+        b.set(project=p["id"])
+        d.set(project=q["id"])
+        pushed = []
+        try:
+            self.assertTrue(p["agents_private"])
+            self.assertEqual(self.app._peers_of(a), ["zeta"])  # nobody from outside
+            self.assertEqual(self.app._peers_of(c), ["open-one"])  # in no project: Lantern's agents are left out
+            self.assertEqual(self.app._peers_of(d), ["alpha"])  # in another project too
+            md = self.app.policy_for(a)["claude_md"]
+            self.assertIn("- The other coding agents in your project, which can take a handoff: zeta. Use the exact name.", md)
+            self.assertNotIn("the user's other coding agents", md.lower())
+            with self.assertRaises(ApiError):
+                self.app.api_project_update(p["id"], {"agents_private": "no"})
+            with mock.patch.object(self.app, "_push_policy", lambda ag: pushed.append(ag.meta["name"])):
+                self.app.api_project_update(p["id"], {"agents_private": False})
+                self.assertEqual(sorted(pushed), ["alpha", "coder", "coder", "open-one", "zeta", "zeta"])  # outside ones too
+                pushed.clear()
+                self.app.api_project_update(p["id"], {"instructions": "x"})
+                self.assertEqual(sorted(pushed), ["coder", "zeta"])  # the switch didn't change: only its own
+            self.assertEqual(self.app._peers_of(a), ["zeta", "alpha", "open-one"])
+            self.assertEqual(self.app._peers_of(c), ["coder", "open-one", "zeta"])
+            self.assertIn("(the ones in your project first): zeta, alpha, open-one.", self.app.policy_for(a)["claude_md"])
+            self.app.api_project_update(p["id"], {"agents_private": True})
+            with mock.patch.object(self.app, "_push_policy", lambda ag: pushed.append(ag.meta["name"])):
+                pushed.clear()
+                self.app.api_project_delete(p["id"])  # its agents are open to everyone now
+                self.assertIn("alpha", pushed)
+            self.assertEqual(self.app._peers_of(c), ["coder", "zeta", "open-one"])  # in no project now, like alpha
+        finally:
+            for x in (a, b, c, d):
+                self.app.manager.delete(x.id)
+            for x in (p, q):
+                if any(y["id"] == x["id"] for y in self.app.projects.list()):
+                    self.app.api_project_delete(x["id"])
 
     def test_roles_are_set_by_organize_and_named_in_the_notes(self):
         from cilly.server import ApiError, vm_notes

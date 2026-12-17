@@ -56,6 +56,18 @@ class ProjectStoreTests(unittest.TestCase):
         again = ProjectStore(self.path, "").get(pid)
         self.assertEqual((again["handoff_auto"], again["handoff_rounds"], again["handoff_paused"]), (True, 2, True))
 
+    def test_new_projects_keep_their_agents_to_themselves_and_saved_ones_stay_open(self):
+        pid = self.store.create("Lantern")["id"]
+        self.assertTrue(self.store.get(pid)["agents_private"])
+        self.assertFalse(self.store.create("Old group", agents_private=False)["agents_private"])
+        for bad in ("yes", 1, "true", None, [True]):
+            self.assertFalse(self.store.update(pid, agents_private=bad)["agents_private"], bad)
+        self.store.update(pid, agents_private=True)
+        self.assertTrue(ProjectStore(self.path, "").get(pid)["agents_private"])
+        with open(self.path, "w") as f:  # saved before the switch existed
+            json.dump({"projects": [{"id": "deadbeef", "name": "old"}]}, f)
+        self.assertFalse(ProjectStore(self.path, "").get("deadbeef")["agents_private"])
+
     def test_a_file_saved_by_an_earlier_version_is_renamed_and_kept(self):
         """main stored "Guide (v2).md", which the VM refuses: it's renamed on disk and stays in the project."""
         d = os.path.join(self.files_root, "deadbeef", "files")
