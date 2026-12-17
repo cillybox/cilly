@@ -1001,14 +1001,14 @@ class UiTests(unittest.TestCase):
           const rows = (list) => list.map((k) => k.className + ":" + k.textContent);
           VIEWS.agents.mount(new Node("main")); VIEWS.agents.update();
           const out = [rows(VIEWS.agents.p.list.kids)];
-          const working = VIEWS.agents.p.list.kids[3];
+          const working = VIEWS.agents.p.list.kids[5];
           out.push(find(working, "st").attrs.title, find(VIEWS.agents.p.list.kids[7], "attn").attrs["aria-label"]);
           UI.showArchived = true; VIEWS.agents.update();
           out.push(rows(VIEWS.agents.p.list.kids).slice(-2));
           console.log(JSON.stringify(out));
         """)
-        self.assertEqual(got[0], ["sb-div:Needs you1", "sb-row:askerLanternme/app⋮", "sb-div:Working1", "sb-row:member3 queuedLanternme/app⋮",
-                                  "sb-div:Pinned1", "sb-row:pinnedLanternme/app⋮", "sb-div:Projects1+",
+        self.assertEqual(got[0], ["sb-div:Pinned1", "sb-row:pinnedLanternme/app⋮", "sb-div:Needs you1", "sb-row:askerLanternme/app⋮",
+                                  "sb-div:Working1", "sb-row:member3 queuedLanternme/app⋮", "sb-div:Projects1+",
                                   "m-project-line:Lantern1 suggested note13 agents▸", "sb-div:Other agents1",
                                   "sb-row:looseme/app⋮", "sb-caption sb-group:Archived (1)▸"])
         self.assertEqual(got[1], "Running and 3 queued")  # the full phrase is in the title
@@ -1061,7 +1061,7 @@ class UiTests(unittest.TestCase):
           go = (view, opts) => went.push([view, opts?.agentId]);
           renderSidebar();
           const out = { first: rows() };
-          box.kids[1].kids[0].fire("click");                              // a row in Needs you opens its agent
+          box.kids[4].kids[0].fire("click");                              // a row in Needs you opens its agent
           out.went = went;
           const lantern = box.kids.find((k) => k.textContent.startsWith("Lantern"));
           out.badge = find(lantern, "attn").attrs["aria-label"];
@@ -1075,9 +1075,9 @@ class UiTests(unittest.TestCase):
           out.folded = [...UI.openGroups];
           console.log(JSON.stringify(out));
         """)
-        self.assertEqual(got["first"], ["sb-div:Needs you3", "row:asker@Lantern", "row:pinwait@Web", "row:loosewait",
+        self.assertEqual(got["first"], ["sb-div:Pinned2", "row:pin@Lantern", "row:pinwait@Web",  # a pin shows on top whatever the state
+                                        "sb-div:Needs you2", "row:asker@Lantern", "row:loosewait",
                                         "sb-div:Working2", "row:builder@Web", "row:booter",
-                                        "sb-div:Pinned1", "row:pin@Lantern",
                                         "sb-div:Projects2+", "sb-project:Lantern13 ▸", "sb-project:Web12 ▸",
                                         "sb-div:Other agents1", "row:loose", "sb-caption:Archived (1)▸"])
         self.assertEqual(got["went"], [["agent", "a1"]])

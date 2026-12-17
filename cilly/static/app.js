@@ -997,9 +997,10 @@ const isWorking = (a) => ["running", "starting"].includes(statusKey(a));
 // The agent list's groups: what needs you and what works, from any project, then pinned, each project (all of
 // its agents), the rest and the archived ones
 function agentGroups(list) {
-  const live = list.filter((a) => !a.archived), needs = live.filter(needsYou), working = live.filter(isWorking);
-  const above = new Set([...needs, ...working]);
-  const pinned = live.filter((a) => a.pinned && !above.has(a));
+  // pinned agents stay on top whatever their state, so a pin always shows
+  const live = list.filter((a) => !a.archived), pinned = live.filter((a) => a.pinned);
+  const needs = live.filter((a) => needsYou(a) && !a.pinned), working = live.filter((a) => isWorking(a) && !a.pinned);
+  const above = new Set([...pinned, ...needs, ...working]);
   return { needs, working, pinned, archived: list.filter((a) => a.archived),
     projects: (STATE.projects || []).map((p) => { const agents = live.filter((a) => a.project === p.id); return { p, agents, waiting: agents.filter(needsYou).length }; }),
     other: live.filter((a) => !above.has(a) && !a.pinned && !projectById(a.project)) };
@@ -1047,9 +1048,9 @@ function renderSidebar() {
     } else {
       const G = agentGroups(list);
       const group = (title, agents, tag) => { if (agents.length) box.append(sbDivider(title, agents.length), ...agents.map((a) => row(a, { tag }))); };
+      group("Pinned", G.pinned, true);
       group("Needs you", G.needs, true);
       group("Working", G.working, true);
-      group("Pinned", G.pinned, true);
       if (G.projects.length || isOwner()) box.append(sbDivider("Projects", G.projects.length,
         isOwner() ? el("button", { class: "icon-btn sb-add", title: "New project", "aria-label": "New project", onclick: () => newProject() }, "+") : ""));
       // the name opens the project, the count unfolds its agents

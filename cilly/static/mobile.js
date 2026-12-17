@@ -79,9 +79,9 @@ VIEWS.agents = {
         // the sidebar's groups, with each project's row opening it and its arrow unfolding its agents
         const G = agentGroups(all);
         const group = (title, agents) => { if (agents.length) parts.push(sbDivider(title, agents.length), ...agents.map(row)); };
+        group("Pinned", G.pinned);
         group("Needs you", G.needs);
         group("Working", G.working);
-        group("Pinned", G.pinned);
         if (G.projects.length || isOwner()) parts.push(sbDivider("Projects", G.projects.length,
           isOwner() ? el("button", { class: "icon-btn sb-add", title: "New project", "aria-label": "New project", onclick: () => newProject() }, "+") : ""));
         for (const { p, agents, waiting } of G.projects) {
