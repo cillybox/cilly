@@ -363,7 +363,7 @@ function reviewHandoff(it, parts) {
   if (coders.some((c) => c.id === it.to)) to.value = it.to;
   const body = el("div", {}, el("div", { class: "card-body muted" }, "Loading..."));
   api("GET", `/api/agents/${it.agent}/handoffs/${it.id}`).then((r) => {
-    body.replaceChildren(...r.files.map((f) => el("div", {}, el("div", { class: "card-head mono" }, f.path), fileBody(f))));
+    body.replaceChildren(...r.files.map((f) => el("div", {}, el("div", { class: "card-head mono" }, f.path), f.kind ? blobBody(f) : fileBody(f))));
   }).catch((e) => body.replaceChildren(el("div", { class: "card-body err" }, e.message)));
   const box = it.reply_to || it.id;
   if (it.done) parts.splice(3, 1, el("div", { class: "muted pretty" }, `Sent ${ago(it.sent || it.created)} without your review, because ${projectName(it.project) || "the project"} lets its agents hand work to each other.`));
@@ -388,6 +388,8 @@ function reviewHandoff(it, parts) {
   } }, isPhone() ? "Approve and send" : "Approve");
   return [el("button", { class: "btn", onclick: async () => done(await decideHandoff(it, false)) }, "Dismiss"), approve];
 }
+// A file that isn't text is never shown, only what it is: "zip, 12.4 MiB"
+const blobBody = (f) => el("div", { class: "card-body muted" }, `${f.kind}, ${fmtBytes(f.size)}`);
 // Every field as the agent asked, for you to change before Create. It's persistent, with the project's defaults.
 function reviewNewAgent(it, parts) {
   const owner = isOwner(), field = (label, node) => el("label", { class: "field" }, el("span", { class: "label" }, label), node);

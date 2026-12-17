@@ -3576,6 +3576,21 @@ class UiTests(unittest.TestCase):
                                   ["Dismiss", "Approve"], False, True, ["Review", "", "", ""]])
         self.assertEqual(got[1], [["POST", "/api/agents/a1/handoffs/h1/approve", {"to": "a3"}], ["POST", "/api/agents/a2/handoffs/h2/dismiss", {}]])
 
+    def test_a_file_that_isnt_text_shows_its_kind_and_size_never_its_bytes(self):
+        got = self.run_js(self.BACKLOG_PRELUDE + """
+          const files = [{ path: "plugin.zip", size: 13002342, kind: "zip" }, { path: "notes.txt", size: 2048 }];
+          const it = { kind: "handoff", key: "hand:a1:h1", id: "h1", agent: "a1", created: "", to: "a2", reply_to: null,
+            why: "It owns the parser.", message: "", reply: false, files };
+          globalThis.api = async () => ({ files: [files[0], { path: "notes.txt", content: "Plain notes" }] });
+          const parts = [el("div"), el("div"), el("h1"), el("div")];
+          reviewHandoff(it, parts);
+          await new Promise((r) => setTimeout(r, 10));
+          const page = el("div", {}, ...parts).textContent;
+          const row = handoffRow(STATE.agents_list[0], { id: "h1", kind: "send", to: "a2", why: "x", files, state: "sent", created: "" }).textContent;
+          console.log(JSON.stringify([page.includes("zip, 12.4 MiB"), page.includes("Plain notes"), row.includes("12.4 MiB")]));
+        """)
+        self.assertEqual(got, [True, True, True])
+
     def test_roles_show_in_the_header_the_sidebar_and_the_project_rows(self):
         got = self.run_js(self.BACKLOG_PRELUDE + """
           Object.assign(coder, { role: "Reviewer", role_note: "Reviews every PR.", repo: "me/app", branch: "agent/x", mode: "persistent" });

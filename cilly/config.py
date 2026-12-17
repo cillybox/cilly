@@ -299,6 +299,9 @@ DEFAULT_CONFIG: dict = {
     "exports": {"max_bytes": 512 * 1024**2, "max_files": 20_000},
     # Files you attach to a message: copied into the VM, read-only, at /attachments/<id>/
     "attachments": {"max_file_bytes": 25 * 1024**2, "max_files": 10},
+    # Files a coding agent hands to another (~/outbox/handoff/): each file that isn't text, and all of
+    # one handoff together.  Text files stay at 1 MB each.  A VM's runner reads at most 64 MiB of a file.
+    "handoff": {"max_file_bytes": 64 * 1024**2, "max_bytes": 128 * 1024**2},
     # First-run setup: whether the wizard was finished, which steps you went
     # through, and whether you hid the "Finish setting up" checklist.
     "setup": {"done": False, "steps": [], "checklist_hidden": False},
@@ -792,6 +795,10 @@ def validate(cfg: dict) -> None:
         for k in keys:
             if not isinstance(cfg[sect][k], int) or cfg[sect][k] <= 0:
                 raise ValueError(f"{sect}.{k} must be a positive integer")
+    ho = cfg["handoff"]
+    for k, most in (("max_file_bytes", 64 * 1024**2), ("max_bytes", 1024**3)):
+        if not isinstance(ho.get(k), int) or isinstance(ho[k], bool) or not 0 < ho[k] <= most:
+            raise ValueError(f"handoff.{k} must be a number of bytes from 1 to {most}")
     su = cfg["setup"]
     if not isinstance(su.get("done"), bool) or not isinstance(su.get("checklist_hidden"), bool) or \
             not isinstance(su.get("steps"), list) or not all(s in SETUP_STEPS for s in su["steps"]):

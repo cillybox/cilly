@@ -273,17 +273,20 @@ def vm_notes(meta: dict, toolchains=(), cfg: dict | None = None, peers=(), hando
                "\"+<N>h\" or \"+<N>m\" from now, or a UTC time like \"2026-12-16T18:00:00Z\", at most 30 days ahead. \"prompt\" "
                f"is the message you'll get, up to {SC.PROMPT_MAX} characters. The user approves it first. It arrives as a normal "
                "message once your turn is over, so it never interrupts you.")
+    ho = (cfg or {}).get("handoff", {})
     out.append(f"- To hand work to another of the user's coding agents, write ~/outbox/handoff/<name>.json before your "
                "turn ends, as JSON: {\"to\": \"<agent name>\", \"why\": \"<one or two sentences>\", \"files\": "
                "[\"<path under ~/outbox>\", ...], \"message\": \"<what it should do>\", \"reply\": true}. Put the files in "
                "~/outbox first. Up to "
-               f"{H.HANDOFF_FILES} UTF-8 text files, at most {H.MAX_FILE >> 20} MB each and {(cfg or {}).get('research', {}).get('max_delivery_bytes', 2 << 20) // (1 << 20)} MB together. \"why\" "
+               f"{H.HANDOFF_FILES} files of any kind: UTF-8 text up to {H.size_text(H.MAX_FILE)} each, with secrets the panel knows hidden, "
+               f"other files (a jar, a zip, an image) up to {H.size_text(ho.get('max_file_bytes', 64 << 20))} each and refused if they hold one, "
+               f"and {H.size_text(ho.get('max_bytes', 128 << 20))} together. \"why\" "
                f"is up to {H.WHY_MAX} characters and \"message\" up to {H.MESSAGE_MAX}. "
                + (handoff_auto_note((cfg or {}).get("research", {}).get("yolo_rounds", 3)) if handoff_auto else
                   "The user approves each handoff before anything is sent, and may send it to another agent. ")
                + "With \"reply\": true, the other agent can answer, and its reply arrives as a message"
                + ("" if handoff_auto else " once the user approves it")
-               + ". Use a new name for each handoff, because a file "
+               + ". It can send files back the same way, and they arrive in your /inbox/<id>/. Use a new name for each handoff, because a file "
                "left as it was is read only once. Research agents can't send or receive handoffs, because they have the open web.")
     out.append("- To ask the user for a new permanent coding agent (a reviewer, someone to own one part of the work), "
                f"write ~/outbox/{NEW_AGENT_FILE} before your turn ends, as JSON: {{\"name\": \"...\", \"role\": \"...\", "
@@ -3080,7 +3083,7 @@ class App:
         for p in pend:
             try:
                 ra = self.manager.get(p["from"])
-                files = H.read_files(ra.paths.vm_dir, p["did"])
+                files = H.read_files(ra.paths.vm_dir, p["did"], local=True)
                 d = H.get(ra.paths.vm_dir, p["did"])
                 if not self.manager.send_inbox(ag.id, p.get("box") or p["did"], d.get("instructions", ""), files):
                     left.append(p)
@@ -3148,11 +3151,11 @@ class App:
         names = sorted(e["name"] for e in entries if e["kind"] == "file")
         read = 0
         for n in names:
-            if n.endswith(".json") and read < self.HANDOFF_READS:  # the others after the next task
+            if n.endswith(".json") and not H.REPLY_NAME.fullmatch(n) and read < self.HANDOFF_READS:  # the others after the next task
                 read += self._handoff_request(ag, tid, n)
         for n in names:
             if m := H.REPLY_NAME.fullmatch(n):
-                self._handoff_reply(ag, tid, m.group(1))
+                self._handoff_reply(ag, tid, m.group(1), m.group(2))
 
     def _handoff_status(self, ag, tid: str, text: str) -> None:
         self.manager._chat_append(ag, tid, [{"k": "status", "text": text}])
@@ -3170,24 +3173,38 @@ class App:
         return False
 
     def _handoff_files(self, ag, paths: list) -> list:
-        """The files of ~/outbox a handoff names, checked as findings are, with secrets hidden."""
-        files = []
-        for p in paths:
-            try:
-                r = self.manager.read_file(ag.id, "outbox", p, H.MAX_FILE)
-            except VMError as e:
-                raise H.HandoffError(f"{p} is larger than {H.MAX_FILE // (1024 * 1024)} MB" if file_too_big(e)
-                                     else f"{p} isn't a file in ~/outbox") from None
-            if r.get("truncated"):
-                raise H.HandoffError(f"{p} is larger than {H.MAX_FILE // (1024 * 1024)} MB")
-            try:
-                files.append({"path": p, "content": self.manager.redact_bytes(ag, r["data"]).decode("utf-8")})
-            except UnicodeError:
-                raise H.HandoffError(f"{p} isn't UTF-8 text") from None
+        """The files of ~/outbox a handoff names, as (path, text or H.Blob), each read to a file on the host.
+        Text has secrets hidden, as in findings.  A file that isn't text can't be changed without breaking
+        it, so one that holds a secret is refused.  The caller stores the Blobs or discards them."""
+        lim, files, total = self.cfg()["handoff"], [], 0
         try:
-            return H.validate_files(files, self.cfg()["research"]["max_delivery_bytes"])[0]
-        except UnicodeError:
-            raise H.HandoffError("a file isn't UTF-8 text") from None
+            for p in paths:
+                tmp = H.spool(ag.paths.vm_dir)
+                files.append((p, H.Blob(tmp, 0, "")))
+                try:
+                    with open(tmp, "wb") as fh:
+                        r = self.manager.read_file(ag.id, "outbox", p, lim["max_file_bytes"], into=fh)
+                except VMError as e:
+                    raise H.HandoffError(f"{p} is larger than {H.size_text(lim['max_file_bytes'])}" if file_too_big(e)
+                                         else f"{p} isn't a file in ~/outbox") from None
+                total += r["bytes"]
+                if total > lim["max_bytes"]:
+                    raise H.HandoffError(f"the files are larger than {H.size_text(lim['max_bytes'])} together")
+                if H.is_text(tmp):
+                    if r["bytes"] > H.MAX_FILE:
+                        raise H.HandoffError(f"{p} is text larger than {H.size_text(H.MAX_FILE)}")
+                    with open(tmp, "rb") as f:
+                        files[-1] = (p, self.manager.redact_bytes(ag, f.read()).decode("utf-8"))
+                    os.unlink(tmp)
+                    continue
+                if self.manager.has_secret(ag, tmp):
+                    raise H.HandoffError(f"{p} contains a secret the panel knows")
+                with open(tmp, "rb") as f:
+                    files[-1] = (p, H.Blob(tmp, r["bytes"], H.kind_of(f.read(512))))
+            return H.check_handoff(files)
+        except BaseException:
+            H.discard(files)
+            raise
 
     def _handoff_target(self, sender, to: str):
         """The coding agent a handoff goes to, by its name or id."""
@@ -3237,7 +3254,10 @@ class App:
         except H.HandoffError as e:
             self._handoff_status(ag, tid, f"Handoff in {where} refused: {str(e).rstrip('.')}.")
             return True
-        d = H.store(ag.paths.vm_dir, files, {"handoff": name})
+        try:
+            d = H.store(ag.paths.vm_dir, files, {"handoff": name})
+        finally:
+            H.discard(files)
         rec = {"id": d["id"], "kind": "send", "task": tid, "created": d["created"], "name": name, "to": target.id,
                "why": req["why"], "message": req["message"], "reply": req["reply"], "files": d["files"], "state": "waiting"}
         with ag.lock:
@@ -3246,38 +3266,57 @@ class App:
         self._handoff_auto(ag, rec)
         return True
 
-    def _handoff_reply(self, ag, tid: str, hid: str) -> None:
-        """A reply to a handoff that asked for one, once, and again only when the file changes."""
+    def _handoff_reply(self, ag, tid: str, hid: str, ext: str = "md") -> None:
+        """A reply to a handoff that asked for one, once, and again only when the file changes: reply-<id>.md
+        with text, or reply-<id>.json with a message and files from ~/outbox."""
         with ag.lock:
             got = next((e for e in ag.meta.get("handoffs_in", []) if e["id"] == hid and e["state"] == "open"), None)
         if got is None:
             return
-        path = f"{self.HANDOFF_DIR}/reply-{hid}.md"
-        try:
-            r = self.manager.read_file(ag.id, "outbox", path, H.MAX_FILE)
-            data = None if r.get("truncated") else self.manager.redact_bytes(ag, r["data"])
-        except VMError as e:
-            if not file_too_big(e):
+        path = f"{self.HANDOFF_DIR}/reply-{hid}.{ext}"
+        if ext == "json":
+            text, too_big = self._outbox_read(ag, path)
+            if text is None and not too_big:
                 return
-            data = None
-        text = data.decode("utf-8", "surrogateescape") if data is not None else None
-        if self._handoff_seen(ag, f"reply-{hid}", text):
+            data = None if too_big else text.encode("utf-8", "surrogateescape")
+            most = self.OUTBOX_TEXT_MAX
+        else:
+            try:
+                r = self.manager.read_file(ag.id, "outbox", path, H.MAX_FILE)
+                data = None if r.get("truncated") else self.manager.redact_bytes(ag, r["data"])
+            except VMError as e:
+                if not file_too_big(e):
+                    return
+                data = None
+            text = data.decode("utf-8", "surrogateescape") if data is not None else None
+            most = H.MAX_FILE
+        if self._handoff_seen(ag, f"reply-{hid}" + (".json" if ext == "json" else ""), text):
             return
         sender = self.manager.agents.get(got["from"])
+        files = []
         try:
             if data is None:
-                raise H.HandoffError(f"the file is larger than {H.MAX_FILE // (1024 * 1024)} MB")
+                raise H.HandoffError(f"the file is larger than {H.size_text(most)}")
             if sender is None:
                 raise H.HandoffError("the agent that sent the handoff was deleted")
             if self._handoff_waiting(ag) >= self.MAX_WAITING_HANDOFFS:
                 raise H.HandoffError(f"{self._handoff_waiting(ag)} handoffs already wait for the user")
-            files = H.validate_files([{"path": "reply.md", "content": data.decode("utf-8")}],
-                                     self.cfg()["research"]["max_delivery_bytes"])[0]
+            if ext == "json":
+                req = self.manager.redact_obj(ag, H.parse_reply(data.decode("utf-8")))
+                files = self._handoff_files(ag, req["files"]) if req["files"] else []
+                files = ([("reply.md", req["message"])] if req["message"] else []) + files
+            else:
+                files = H.validate_files([{"path": "reply.md", "content": data.decode("utf-8")}],
+                                         self.cfg()["research"]["max_delivery_bytes"])[0]
         except (H.HandoffError, UnicodeError) as e:
+            H.discard(files)
             why = "it isn't UTF-8 text" if isinstance(e, UnicodeError) else str(e)
             self._handoff_status(ag, tid, f"Reply in ~/outbox/{path} refused: {why.rstrip('.')}.")
             return
-        d = H.store(ag.paths.vm_dir, files, {"handoff": f"reply-{hid}"})
+        try:
+            d = H.store(ag.paths.vm_dir, files, {"handoff": f"reply-{hid}"})
+        finally:
+            H.discard(files)
         rec = {"id": d["id"], "kind": "reply", "reply_to": hid, "task": tid, "created": d["created"], "to": sender.id,
                "why": "", "message": "", "reply": False, "files": d["files"], "state": "waiting"}
         with ag.lock:
@@ -3333,16 +3372,20 @@ class App:
     def handoff_message(self, sender, rec: dict, auto: bool = False) -> str:
         """What the receiver gets.  "Handoff" first, so the agent's text is never read as a command like /clear."""
         name, box = sender.meta.get("name") or sender.id, rec.get("reply_to") or rec["id"]
-        if rec["kind"] == "reply":
-            return f"Reply from {name} to your handoff {box}: see /inbox/{box}/reply.md"
         files = ", ".join(f"/inbox/{box}/{f['path']}" for f in rec["files"])
+        if rec["kind"] == "reply" and [f["path"] for f in rec["files"]] == ["reply.md"]:
+            return f"Reply from {name} to your handoff {box}: see /inbox/{box}/reply.md"
+        if rec["kind"] == "reply":
+            return f"Reply from {name} to your handoff {box}, read-only: {files}."
         out = [f"Handoff {box}: {name} sent you these files, read-only: {files}.", f"Why: {rec['why']}"]
         if rec["message"]:
             out.append(rec["message"])
         if rec["reply"]:
             out.append(f"Reply by writing ~/outbox/{self.HANDOFF_DIR}/reply-{box}.md before your turn ends. "
                        + (f"Your project may send it to {name} without the user's review." if auto
-                          else f"The user approves it before {name} gets it."))
+                          else f"The user approves it before {name} gets it.")
+                       + f" To send files back, write ~/outbox/{self.HANDOFF_DIR}/reply-{box}.json instead, as "
+                       '{"message": "...", "files": ["<path under ~/outbox>", ...]}.')
         return "\n\n".join(out)
 
     def api_handoff_get(self, aid: str, hid: str) -> dict:
@@ -3415,10 +3458,15 @@ class App:
                                  else f"Handoff to {tname} approved. The files are in its /inbox/{hid}/.")
         return {"task": sent["task"], "agent": ag.public()}
 
+    HANDOFF_RESTART = ("The receiving agent's VM needs a restart before it can take files that aren't text. "
+                       "Restart it, then approve again.")
+
     def _handoff_send(self, ag, rec: dict, target, auto: bool = False) -> dict:
         """The files into the receiver's /inbox/<id>/ as findings go (now, or when it's next ready), then the message."""
         box = rec.get("reply_to") or rec["id"]
-        files = H.read_files(ag.paths.vm_dir, rec["id"])
+        files = H.read_files(ag.paths.vm_dir, rec["id"], local=True)
+        if any("local" in f for f in files) and target.ready.is_set() and not target.can_inbox_binary:
+            raise H.HandoffError(self.HANDOFF_RESTART)  # its runner came before them; a new one comes with each start
         if not self.manager.send_inbox(target.id, box, "", files):
             with target.lock:
                 pend = target.meta.setdefault("inbox_pending", [])

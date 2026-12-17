@@ -651,6 +651,7 @@ class Agent:
         self.delivering = threading.Lock()  # queued messages go into a running session one at a time, in order
         self.can_deliver = False      # this VM's runner takes messages into a running session (it said so when ready)
         self.can_export_path = False  # this VM's runner exports one file or folder when asked (it said so when ready)
+        self.can_inbox_binary = False  # this VM's runner takes files that aren't text into /inbox (it said so when ready)
         self.chat_lock = threading.Lock()
         self.chat_recent: list | None = None  # newest chat events (loaded from chat.jsonl on first use)
         self.chat_seq = 0
@@ -1363,6 +1364,7 @@ class Manager:
             a.ready.clear()
             a.can_deliver = False
             a.can_export_path = False
+            a.can_inbox_binary = False
             for rt in readers:
                 rt.join(5)
             try:
@@ -1526,6 +1528,23 @@ class Manager:
     def redact_bytes(self, a: Agent, data: bytes) -> bytes:
         return self.redact_stream(a, data)[0]
 
+    def has_secret(self, a: Agent, path: str) -> bool:
+        """Whether the file holds a secret redact_bytes would hide, read a piece at a time."""
+        hidden, rest = self._hidden(a), b""
+        if not hidden:
+            return False
+        with open(path, "rb") as f:
+            while True:
+                chunk = f.read(1 << 20)
+                data = rest + chunk
+                text = data.decode("utf-8", "surrogateescape")
+                out, held = hide_secrets(text, hidden, hold=bool(chunk))
+                if out + held != text:
+                    return True
+                if not chunk:
+                    return False
+                rest = held.encode("utf-8", "surrogateescape")
+
     def redact_stream(self, a: Agent, data: bytes, hold: bool = False) -> tuple[bytes, bytes]:
         out, rest = hide_secrets(data.decode("utf-8", "surrogateescape"), self._hidden(a), hold)
         return out.encode("utf-8", "surrogateescape"), rest.encode("utf-8", "surrogateescape")
@@ -1568,6 +1587,7 @@ class Manager:
         if typ == "ready":
             a.can_deliver = msg.get("deliver") is True and a.meta.get("profile") != "research"
             a.can_export_path = msg.get("export_path") is True
+            a.can_inbox_binary = msg.get("inbox_binary") is True
             a.ready.set()
             with a.lock:
                 self.write_denied(a)
@@ -2202,13 +2222,30 @@ class Manager:
         a.send({"type": "attach_end", "set": set_id, "name": att["name"], "chunks": seq, "sha256": h.hexdigest()})
 
     def send_inbox(self, aid: str, did: str, title: str, files: list[dict]) -> bool:
-        """Deliver research results into a running agent's /inbox/<did>/.
-        Returns False if the agent isn't running (the caller queues it)."""
+        """Deliver research results or a handoff into a running agent's /inbox/<did>/.  Text goes in the
+        message, as older runners take it; a file that isn't text ("local": where it is on the host)
+        goes ahead of it in pieces.  Returns False if the agent isn't running, or its runner can't
+        take those (the caller queues it)."""
         a = self.get(aid)
         if not a.running or not a.ready.is_set():
             return False
-        a.send({"type": "inbox", "id": did, "title": title, "files": files})
+        blobs = [f for f in files if "local" in f]
+        if blobs and not a.can_inbox_binary:
+            return False
+        binary = [{"path": f["path"], **self._send_inbox_file(a, did, f)} for f in blobs]
+        a.send({"type": "inbox", "id": did, "title": title, "files": [f for f in files if "local" not in f],
+                **({"binary": binary} if binary else {})})
         return True
+
+    @staticmethod
+    def _send_inbox_file(a: Agent, did: str, f: dict) -> dict:
+        h, seq = hashlib.sha256(), 0
+        with os.fdopen(os.open(f["local"], os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC), "rb") as fh:
+            while chunk := fh.read(ATTACH_CHUNK):
+                h.update(chunk)
+                a.send({"type": "inbox_chunk", "id": did, "path": f["path"], "seq": seq, "data": base64.b64encode(chunk).decode()})
+                seq += 1
+        return {"chunks": seq, "sha256": h.hexdigest()}
 
     def _attach_failed(self, a: Agent, tid: str) -> None:
         with a.lock:
@@ -2346,10 +2383,11 @@ class Manager:
             raise VMError("bad path")
         return "/".join(parts)
 
-    def _fileop(self, a: Agent, msg: dict, timeout: float) -> dict:
+    def _fileop(self, a: Agent, msg: dict, timeout: float, into=None) -> dict:
+        """With into (a file open for writing), a file read lands there instead of in memory."""
         rid = _secrets.token_hex(6)
         st = {"event": threading.Event(), "chunks": [], "bytes": 0, "seq": 0, "sha": hashlib.sha256(),
-              "cap": msg.get("max_bytes", 0), "result": None}
+              "cap": msg.get("max_bytes", 0), "result": None, "into": into}
         with a.lock:
             if len(a.fileops) >= 8:
                 raise VMError("Too many file requests at once. Try again.")
@@ -2396,10 +2434,18 @@ class Manager:
             if st["bytes"] > st["cap"]:
                 return done({"error": f"larger than {st['cap']} bytes"})
             st["sha"].update(data)
-            st["chunks"].append(data)
+            if st["into"] is not None:
+                try:
+                    st["into"].write(data)
+                except (OSError, ValueError) as e:
+                    return done({"error": f"couldn't write it on this PC: {e}"})
+            else:
+                st["chunks"].append(data)
             return None
         if msg.get("chunks") != st["seq"] or msg.get("sha256") != st["sha"].hexdigest():
             return done({"error": "transfer incomplete"})
+        if st["into"] is not None:
+            return done({"bytes": st["bytes"], "sha256": st["sha"].hexdigest()})
         return done({"data": b"".join(st["chunks"]), "sha256": st["sha"].hexdigest()})
 
     def list_files(self, aid: str, what: str, path: str) -> dict:
@@ -2410,12 +2456,14 @@ class Manager:
             raise VMError(r["error"])
         return {"path": rel, **r}
 
-    def read_file(self, aid: str, what: str, path: str, max_bytes: int) -> dict:
+    def read_file(self, aid: str, what: str, path: str, max_bytes: int, into=None) -> dict:
+        """One file from the VM, in memory, or with into written to that file (then "bytes", no "data")."""
         a = self.get(aid)
         rel = self._file_source(a, what, path)
         if not rel:
             raise VMError("pick a file")
-        r = self._fileop(a, {"type": "read_file", "what": what, "path": rel, "max_bytes": max_bytes}, 120)
+        r = self._fileop(a, {"type": "read_file", "what": what, "path": rel, "max_bytes": max_bytes},
+                         120 + max_bytes // (1 << 20), into)
         if r.get("error"):
             raise VMError(r["error"])
         return {"path": rel, **r}

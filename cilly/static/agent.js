@@ -2722,7 +2722,8 @@ function handoffRow(a, h) {
     el("div", { class: "row" }, el("strong", {}, h.kind === "reply" ? `Reply to ${agentName(h.to)}` : `To ${agentName(h.to)}`),
       el("span", { class: "tag " + (HANDOFF_TAG[h.state] || "") }, state), el("span", { class: "grow" }), el("span", { class: "muted" }, ago(h.created))),
     h.why ? el("div", { class: "pretty" }, h.why) : "",
-    el("div", { class: "muted small ellipsis" }, h.files.map((f) => f.path).join(", ")),
+    el("div", { class: "row nowrap" }, el("span", { class: "muted small ellipsis grow" }, h.files.map((f) => f.path).join(", ")),
+      el("span", { class: "muted small nowrap" }, fmtBytes(h.files.reduce((n, f) => n + (f.size || 0), 0)))),
     state === "waiting" ? el("div", { class: "row" }, el("button", { class: "btn small", onclick: () => review(`hand:${a.id}:${h.id}`) }, "Review")) : "");
 }
 // ---- backlog: work you plan for this agent. Only you send it an item, and only you close one ----

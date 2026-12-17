@@ -335,22 +335,30 @@ The agent writes the files it wants to send to `~/outbox/`, then `~/outbox/hando
 
 - `to` is the other agent's name, as you typed it, or its id. It can be in any project. The agent's notes list your other coding agents by name, with their [role](#roles), the ones in its project first, so it knows who there is. The list is refreshed when you make, rename, move, archive or delete an agent, or change its role.
 - `why` is one or two sentences, at most 500 characters. `message` says what the other agent should do, at most 4000.
-- `files` lists up to 10 paths under `~/outbox/`. They're checked like findings: UTF-8 text only, safe names, at most 1 MB each and 2 MB together (`research.max_delivery_bytes`). Secrets the panel knows are hidden in them, and in `why` and `message`.
+- `files` lists up to 10 paths under `~/outbox/`, with safe names. They can be any kind of file, told apart by their content, not their name:
+  - A text file (valid UTF-8) can be at most 1 MB. Secrets the panel knows are hidden in it, as they are in `why` and `message`.
+  - Any other file, such as a jar, a zip or an image, can be at most 64 MB (`handoff.max_file_bytes`). It goes as it is, because changing a single byte could break it. So if it holds a secret the panel knows, the handoff is refused: "contains a secret the panel knows".
+  - All the files of one handoff together can be at most 128 MB (`handoff.max_bytes`).
 - `reply` is true when the sender wants an answer.
 - After a task, the panel reads at most 5 new handoff files, and the others after the next task. A file left as it was is read only once, so each handoff gets a new name.
 - A file that doesn't fit is refused, and the sender's chat says why. So does a handoff to an agent that doesn't exist, to itself, or to a research agent. Research agents can't send or receive handoffs, because they have the open web.
 
-The handoff waits in your inbox: "coder wants to send 2 files to omni-events". **Review** shows who sent it, why, the message and each file with its size. You can pick another receiver before you approve it. **Approve** works from your PC and from a paired phone, but only on the review page. Then:
+The handoff waits in your inbox: "coder wants to send 2 files to omni-events". **Review** shows who sent it, why, the message and each file with its size. A text file shows its content. Any other file shows only what it is and its size, such as "zip, 12.4 MiB". You can pick another receiver before you approve it. **Approve** works from your PC and from a paired phone, but only on the review page. Then:
 
-- The files go read-only to the receiver's `/inbox/<id>/`, the same way findings do. If the receiver is stopped, it starts, and the files are in place before its message.
-- The receiver gets a queued message: "Handoff <id>: coder sent you these files, read-only: ... Why: ...", then the sender's message. When a reply was asked for, it says to write `~/outbox/handoff/reply-<id>.md`.
+- The files go read-only to the receiver's `/inbox/<id>/`, the same way findings do, and none of them is executable. If the receiver is stopped, it starts, and the files are in place before its message.
+- A receiver that was already running before cilly was updated may not take files that aren't text yet. Then **Approve** says "The receiving agent's VM needs a restart before it can take files that aren't text." Restart that agent's VM once, then approve again. The handoff waits in your inbox meanwhile.
+- The receiver gets a queued message: "Handoff <id>: coder sent you these files, read-only: ... Why: ...", then the sender's message. When a reply was asked for, it says to write `~/outbox/handoff/reply-<id>.md`, or `~/outbox/handoff/reply-<id>.json` to send files back:
+
+  ```json
+  {"message": "Fixed. The new build is attached.", "files": ["build/plugin.jar"]}
+  ```
 - The receiver's Tasks tab shows **From coder** on that task. The sender's chat says the handoff was approved, or that you dismissed it and nothing was sent.
 
-A reply goes back the same way. It waits in your inbox as "omni-events replies to coder", and once you approve it, the sender finds it in `/inbox/<id>/reply.md` with the message "Reply from omni-events to your handoff <id>". If you dismiss a reply, the receiver can write the file again with something else. The sender's Research tab lists its handoffs and replies with their state: waiting, sent, replied or dismissed.
+A reply goes back the same way. It waits in your inbox as "omni-events replies to coder", and once you approve it, the sender finds it in `/inbox/<id>/reply.md` with the message "Reply from omni-events to your handoff <id>". A reply's files go through the same checks as a handoff's, and land next to `reply.md`. If you dismiss a reply, the receiver can write the file again with something else. The sender's Research tab lists its handoffs and replies with their files, their total size and their state: waiting, sent, replied or dismissed.
 
 **Without your review.** A project's Settings tab has a switch, **Agents here may hand work to each other without my review**. It's off unless you turn it on, and only the PC can change it. When it's on, a handoff whose sender and receiver are both coding agents in that project is approved as soon as the panel has checked it, exactly as your **Approve** would, to the agent it names. A reply that goes back between them is sent the same way. Every file check above still applies. A handoff to an agent in another project or in none, or from a project without the switch, waits for you as before, and research agents never send or receive handoffs. The sender's chat says "Handoff <id> to omni-events was sent without review (round 2 of 3).", its Research tab shows the state "sent (no review)", and the inbox keeps the handoff marked "Sent without review", without counting it as waiting, until you dismiss it. The project counts these rounds like YOLO mode does, with the same limit (`research.yolo_rounds`, 3 by default). After that many in a row, the next handoff waits in your inbox and the project's Settings tab says it's paused. A message from you to any agent in the project, or a handoff you approve or dismiss yourself, starts the count again.
 
-This works with any VM image, because it uses only the panel's file reads and the `/inbox/` delivery that findings use.
+This works with any VM image, because it uses only the panel's file reads and the `/inbox/` delivery that findings use. The part that takes files that aren't text is in the runner, which the panel sends to each VM when it starts, so no image rebuild is needed.
 
 ### Asking for a new agent
 

@@ -2395,6 +2395,44 @@ if [ -f {self.d}/slow ]; then exec sleep 30; fi
         for dp, _, _ in os.walk(root):
             os.chmod(dp, 0o755)  # let tempdir cleanup work
 
+    def test_inbox_files_that_arent_text_land_whole_read_only_and_checked(self):
+        import base64
+        import hashlib
+        inbox, staging = os.path.join(self.d, "inbox"), os.path.join(self.d, "staging")
+        jar, bad = os.urandom(3000), os.urandom(100)
+        with mock.patch.object(self.r, "INBOX", inbox), mock.patch.object(self.r, "INBOX_STAGING", staging):
+            parts = self.r.InboxParts()
+            send = lambda path, data, did="ab12cd34": [parts.chunk({"id": did, "path": path, "seq": i, "data": base64.b64encode(c).decode()})  # noqa: E731
+                                                       for i, c in enumerate((data[:1000], data[1000:]))]
+            send("build/plugin.jar", jar)
+            send("bad.bin", bad)
+            send("../up.bin", bad)
+            send("left.bin", bad)  # never named in the message: dropped with it
+            self.r.write_inbox({"id": "ab12cd34", "title": "", "files": [{"path": "a.md", "content": "text"}], "binary": [
+                {"path": "build/plugin.jar", "chunks": 2, "sha256": hashlib.sha256(jar).hexdigest()},
+                {"path": "bad.bin", "chunks": 2, "sha256": "0" * 64},
+                {"path": "../up.bin", "chunks": 2, "sha256": hashlib.sha256(bad).hexdigest()}]}, parts)
+        root = os.path.join(inbox, "ab12cd34")
+        p = os.path.join(root, "build", "plugin.jar")
+        with open(p, "rb") as f:
+            self.assertEqual(f.read(), jar)
+        self.assertEqual(os.stat(p).st_mode & 0o777, 0o444)
+        self.assertEqual(sorted(os.listdir(root)), ["a.md", "build"])
+        self.assertEqual(os.listdir(staging), [])
+        self.assertEqual(parts.partial, {})
+        self.assertFalse(os.path.exists(os.path.join(inbox, "up.bin")))
+        for dp, _, _ in os.walk(root):
+            os.chmod(dp, 0o755)
+
+    def test_a_file_named_without_its_pieces_is_left_out(self):
+        inbox = os.path.join(self.d, "inbox")
+        with mock.patch.object(self.r, "INBOX", inbox):
+            self.r.write_inbox({"id": "ab12cd34", "title": "", "files": [{"path": "f.md", "content": "x"}],
+                                "binary": [{"path": "x.bin", "chunks": 1, "sha256": "0" * 64}]})
+        self.assertEqual(os.listdir(os.path.join(inbox, "ab12cd34")), ["f.md"])
+        for dp, _, _ in os.walk(inbox):
+            os.chmod(dp, 0o755)
+
 
 @unittest.skipUnless(os.getuid() == 0, "needs root to switch to a real unprivileged user")
 class RootNeverFollowsAgentSymlinksTests(unittest.TestCase):

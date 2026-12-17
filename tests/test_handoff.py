@@ -869,7 +869,6 @@ class AgentHandoffTests(unittest.TestCase):
         coder = self.coder
         self.agent("researcher", profile="research")
         self.write(coder, "handoff/bad name!.json", "{}")
-        self.ask(coder, name="binary.json", files=["screenshot.png"])
         self.ask(coder, name="many.json", files=[f"f{i}.md" for i in range(11)])
         self.ask(coder, name="nobody.json", to="nobody")
         self.ask(coder, name="web.json", to="researcher")
@@ -880,7 +879,6 @@ class AgentHandoffTests(unittest.TestCase):
         st = self.status(coder)
         where = "Handoff in ~/outbox/handoff/"
         for line in ["A handoff file was refused: its name must be letters, digits, dots, dashes or underscores, ending in .json.",
-                     f"{where}binary.json refused: screenshot.png isn't UTF-8 text.",
                      f"{where}many.json refused: it lists more than 10 files.",
                      f"{where}nobody.json refused: there's no agent with that name.",
                      f"{where}web.json refused: research agents can't receive handoffs, because they have the open web.",
@@ -908,6 +906,186 @@ class AgentHandoffTests(unittest.TestCase):
         self.assertIn("[hidden]", it["why"])
         files = self.app.api_handoff_get(coder.id, it["id"])["files"]
         self.assertEqual(files[0]["content"], "token [hidden] here")
+
+
+    def write_binary(self, a, name, data):
+        import base64
+        self.run_task(a, f"write binary {name}\n{base64.b64encode(data).decode()}")
+
+    def limits(self, **kw):
+        cfg = json.loads(json.dumps(self.app.cfg()))
+        cfg["handoff"].update(kw)
+        self.app.set_cfg(cfg)
+
+    def test_a_file_that_isnt_text_arrives_whole_and_never_shown(self):
+        import hashlib
+        app, coder, events = self.app, self.coder, self.events
+        plugin = zipped({"plugin.yml": "name: Omni\n", "Main.class": bytes(range(256)) * 40})
+        self.write_binary(coder, "build/plugin.zip", plugin)
+        self.ask(coder, files=["build/plugin.zip", "report.md"])
+        self.wait(lambda: self.handoffs(), "the inbox item")
+        it = self.handoffs()[0]
+        self.assertEqual(it["files"][0], {"path": "build/plugin.zip", "size": len(plugin), "kind": "zip"})
+        got = app.api_handoff_get(coder.id, it["id"])["files"]
+        self.assertEqual(got[0], {"path": "build/plugin.zip", "size": len(plugin), "kind": "zip"})  # no content, no host path
+        self.assertIn("content", got[1])
+        root = os.path.join(coder.paths.vm_dir, "deliveries")
+        stored = os.path.join(root, it["id"], "files", "build", "plugin.zip")
+        with open(stored, "rb") as f:
+            self.assertEqual(f.read(), plugin)
+        self.assertEqual(os.stat(stored).st_mode & 0o777, 0o600)
+        self.assertEqual([n for n in os.listdir(root) if n.startswith("tmp-")], [])
+        app.api_handoff_action(coder.id, it["id"], "approve", {})
+        self.wait(lambda: f"inbox {it['id']} binary build/plugin.zip" in self.log(events), "the delivery")
+        self.assertIn(f"inbox {it['id']} files=report.md ", self.log(events))
+        self.assertIn(f"inbox {it['id']} binary build/plugin.zip sha256={hashlib.sha256(plugin).hexdigest()} sha_ok=True", self.log(events))
+        self.assertIn(f"/inbox/{it['id']}/build/plugin.zip, /inbox/{it['id']}/report.md.", events.meta["tasks"][-1]["instructions"])
+
+    def test_text_keeps_its_rules_and_secrets_stay_hidden_beside_a_binary(self):
+        coder = self.coder
+        self.write(coder, "creds.md", "token sk-ant-oat-coding here")
+        self.write_binary(coder, "app.png", b"\x89PNG\r\n\x1a\n" + bytes(300))
+        self.ask(coder, files=["creds.md", "app.png"])
+        self.wait(lambda: self.handoffs(), "the inbox item")
+        got = self.app.api_handoff_get(coder.id, self.handoffs()[0]["id"])["files"]
+        self.assertEqual(got, [{"path": "creds.md", "content": "token [hidden] here"}, {"path": "app.png", "size": 308, "kind": "png"}])
+
+    def test_files_that_dont_fit_or_hold_a_secret_are_refused_with_the_reason(self):
+        coder = self.coder
+        self.limits(max_file_bytes=1000, max_bytes=3000)
+        self.write_binary(coder, "big.bin", b"\x00" * 1001)
+        self.write_binary(coder, "a.bin", b"\x00" * 900)
+        self.write_binary(coder, "b.bin", b"\x01\x00" * 450)
+        self.write_binary(coder, "c.bin", b"\x02\x00" * 450)
+        self.write_binary(coder, "d.bin", b"\x03\x00" * 450)
+        self.write_binary(coder, "s.jar", zipped({"META-INF/MANIFEST.MF": "x", "a.properties": "key=sk-ant-oat-coding\n"}, stored=True))
+        self.run_task(coder, f"write long text long.md {1024 * 1024 + 1}")
+        self.limits(max_file_bytes=2 * 1024 * 1024, max_bytes=4 * 1024 * 1024)
+        self.ask(coder, name="long.json", files=["long.md"])
+        self.limits(max_file_bytes=1000, max_bytes=3000)
+        self.ask(coder, name="big.json", files=["big.bin"])
+        self.ask(coder, name="total.json", files=["a.bin", "b.bin", "c.bin", "d.bin"])
+        self.ask(coder, name="secret.json", files=["s.jar"])
+        where = "Handoff in ~/outbox/handoff/"
+        st = self.status(coder)
+        for line in [f"{where}big.json refused: big.bin is larger than 1000 bytes.",
+                     f"{where}total.json refused: the files are larger than 2.9 KB together.",
+                     f"{where}secret.json refused: s.jar contains a secret the panel knows.",
+                     f"{where}long.json refused: long.md is text larger than 1 MB."]:
+            self.assertIn(line, st)
+        self.assertEqual(self.handoffs(), [])
+        root = os.path.join(coder.paths.vm_dir, "deliveries")
+        self.assertEqual(os.listdir(root) if os.path.isdir(root) else [], [])  # nothing half-kept
+
+    def test_a_reply_brings_files_back(self):
+        import hashlib
+        app, coder, events = self.app, self.coder, self.events
+        self.ask(coder)
+        self.wait(lambda: self.handoffs(), "the inbox item")
+        hid = self.handoffs()[0]["id"]
+        app.api_handoff_action(coder.id, hid, "approve", {})
+        self.wait(lambda: events.meta["tasks"] and events.meta["tasks"][-1]["state"] == "done", "the receiver's task")
+        self.assertIn(f"~/outbox/handoff/reply-{hid}.json instead", events.meta["tasks"][-1]["instructions"])
+        jar = zipped({"META-INF/MANIFEST.MF": "Main-Class: Omni\n", "Omni.class": bytes(range(256))})
+        self.write_binary(events, "fixed.jar", jar)
+        self.write(events, f"handoff/reply-{hid}.json", json.dumps({"message": "Fixed, see the jar.", "files": ["fixed.jar"]}))
+        self.wait(lambda: self.handoffs(), "the reply in the inbox")
+        rep = self.handoffs()[0]
+        self.assertEqual(rep["reply_to"], hid)
+        self.assertEqual(app.api_handoff_get(events.id, rep["id"])["files"],
+                         [{"path": "reply.md", "content": "Fixed, see the jar."}, {"path": "fixed.jar", "size": len(jar), "kind": "jar"}])
+        app.api_handoff_action(events.id, rep["id"], "approve", {})
+        self.wait(lambda: f"inbox {hid} binary fixed.jar" in self.log(coder), "the reply delivered")
+        self.assertIn(f"inbox {hid} files=reply.md ", self.log(coder))
+        self.assertIn(f"inbox {hid} binary fixed.jar sha256={hashlib.sha256(jar).hexdigest()} sha_ok=True", self.log(coder))
+        self.assertEqual(coder.meta["tasks"][-1]["instructions"],
+                         f"Reply from omni-events to your handoff {hid}, read-only: /inbox/{hid}/reply.md, /inbox/{hid}/fixed.jar.")
+        self.assertEqual(coder.meta["handoffs"][0]["state"], "replied")
+
+    def test_a_reply_that_doesnt_fit_is_refused_and_it_may_try_again(self):
+        app, coder, events = self.app, self.coder, self.events
+        self.ask(coder)
+        self.wait(lambda: self.handoffs(), "the inbox item")
+        hid = self.handoffs()[0]["id"]
+        app.api_handoff_action(coder.id, hid, "approve", {})
+        self.wait(lambda: events.meta["tasks"] and events.meta["tasks"][-1]["state"] == "done", "the receiver's task")
+        self.write(events, f"handoff/reply-{hid}.json", json.dumps({"message": "Here.", "files": ["reply.md"]}))
+        self.assertIn(f"Reply in ~/outbox/handoff/reply-{hid}.json refused: reply.md is where the message goes, "
+                      "so give that file another name.", self.status(events))
+        self.write(events, f"handoff/reply-{hid}.json", json.dumps({"files": ["notes/todo.txt"]}))
+        self.wait(lambda: self.handoffs(), "the reply in the inbox")
+        self.assertEqual([f["path"] for f in self.handoffs()[0]["files"]], ["notes/todo.txt"])
+
+    def test_an_older_receiver_is_asked_to_restart_and_the_handoff_waits(self):
+        app, coder, events = self.app, self.coder, self.events
+        from cilly.server import ApiError
+        app.api_agent_action(events.id, "stop", {})
+        self.wait(lambda: events.meta["state"] == "stopped" and not events.running, "stopped")
+        with mock.patch.dict(os.environ, {"FAKE_NO_INBOX_BINARY": "1"}):
+            app.api_agent_start(events.id, {"inject": None})
+            self.wait(lambda: events.meta["state"] == "ready", "ready")
+        self.write_binary(coder, "plugin.zip", zipped({"a.txt": "a"}))
+        self.ask(coder, files=["plugin.zip"])
+        self.wait(lambda: self.handoffs(), "the inbox item")
+        hid = self.handoffs()[0]["id"]
+        with self.assertRaises(ApiError) as e:
+            app.api_handoff_action(coder.id, hid, "approve", {})
+        self.assertEqual(str(e.exception), "The receiving agent's VM needs a restart before it can take files that aren't text. "
+                                           "Restart it, then approve again.")
+        self.assertEqual([i["id"] for i in self.handoffs()], [hid])
+        self.assertEqual(coder.meta["handoffs"][0]["state"], "waiting")
+        self.assertNotIn(f"inbox {hid}", self.log(events))
+        app.api_agent_action(events.id, "stop", {})
+        self.wait(lambda: events.meta["state"] == "stopped" and not events.running, "stopped")
+        app.api_agent_start(events.id, {"inject": None})
+        self.wait(lambda: events.meta["state"] == "ready", "ready")
+        app.api_handoff_action(coder.id, hid, "approve", {})
+        self.wait(lambda: f"inbox {hid} binary plugin.zip" in self.log(events), "the delivery")
+
+    def test_the_two_caps_are_checked(self):
+        from cilly import config as C
+        cfg = json.loads(json.dumps(self.app.cfg()))
+        self.assertEqual(cfg["handoff"], {"max_file_bytes": 64 * 1024 * 1024, "max_bytes": 128 * 1024 * 1024})
+        for k, bad in (("max_file_bytes", 0), ("max_file_bytes", 65 * 1024 * 1024), ("max_file_bytes", True),
+                       ("max_bytes", -1), ("max_bytes", "1"), ("max_bytes", 2 * 1024 ** 3)):
+            c = json.loads(json.dumps(cfg))
+            c["handoff"][k] = bad
+            with self.assertRaisesRegex(ValueError, f"handoff.{k} must be"):
+                C.validate(c)
+        self.assertIn("other files (a jar, a zip, an image) up to 64 MB each", self.app.policy_for(self.coder)["claude_md"])
+
+
+def zipped(files: dict, stored: bool = False) -> bytes:
+    import io
+    import zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED if stored else zipfile.ZIP_DEFLATED) as z:
+        for name, data in files.items():
+            z.writestr(name, data)
+    return buf.getvalue()
+
+
+class KindTests(unittest.TestCase):
+    def test_a_file_that_isnt_text_is_named_by_its_first_bytes(self):
+        from cilly import handoff as H
+        tar = bytes(257) + b"ustar\x0000"
+        cases = [(zipped({"a": "b"}), "zip"), (zipped({"META-INF/MANIFEST.MF": "x"}), "jar"), (b"\x89PNG\r\n\x1a\nxx", "png"),
+                 (b"\xff\xd8\xff\xe0", "jpg"), (b"%PDF-1.7", "pdf"), (b"\x1f\x8b\x08", "gz"), (tar, "tar"), (b"\x00\x01", "binary")]
+        self.assertEqual([H.kind_of(d) for d, _ in cases], [k for _, k in cases])
+
+    def test_text_is_utf8_without_nul(self):
+        from cilly import handoff as H
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "f")
+            for data, text in ((b"plain", True), ("Gr\u00f6\u00dfe".encode() * 400_000, True), (b"a\x00b", False), (b"\xff\xfe", False)):
+                with open(p, "wb") as f:
+                    f.write(data)
+                self.assertEqual(H.is_text(p), text, data[:20])
+
+    def test_research_findings_can_never_name_a_host_file(self):
+        from cilly import handoff as H
+        with self.assertRaises(H.HandoffError):
+            H.validate_files([{"path": "x", "tmp": "/etc/passwd", "size": 1}], 1000)
 
 
 class NewAgentRequestTests(unittest.TestCase):

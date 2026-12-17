@@ -4,7 +4,8 @@ command line and plays the guest runner's side of the control protocol.
 
 Behaviour knobs (environment): FAKE_MEMOUT=good|evil|none,
 FAKE_EXPORT=good|evil|badseq|git, FAKE_EXPORT_PATH=old|ignore (a runner from before an export's
-"path", or one that says it takes it and sends everything anyway), FAKE_ATTACH=ok|fail.  FAKE_NO_LIVE=1: a Claude Code that
+"path", or one that says it takes it and sends everything anyway), FAKE_ATTACH=ok|fail.  FAKE_NO_INBOX_BINARY=1: a runner
+from before inbox files that aren't text.  FAKE_NO_LIVE=1: a Claude Code that
 doesn't take messages while it works.  FAKE_BUILD=ok|stuck: an image build VM, which finishes, or
 whose apt repeats the same retry until it's killed.  A message sent into a running task that says "refuse" is refused."""
 import base64
@@ -246,11 +247,14 @@ def read_file(msg):
     if data is None:
         send(type="file_failed", id=msg["id"], error="not a regular file")
         return
-    send(type="file_chunk", id=msg["id"], seq=0, data=base64.b64encode(data).decode())
-    send(type="file_end", id=msg["id"], chunks=1, bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+    step = 512 * 1024  # as the runner's EXPORT_CHUNK: one line each stays under the panel's cap
+    chunks = [data[i:i + step] for i in range(0, len(data), step)] or [b""]
+    for seq, c in enumerate(chunks):
+        send(type="file_chunk", id=msg["id"], seq=seq, data=base64.b64encode(c).decode())
+    send(type="file_end", id=msg["id"], chunks=len(chunks), bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
 
 
-attached = {}
+attached, inbox_parts = {}, {}
 while True:
     line = PENDING.pop(0) if PENDING else read_line()
     if not line:
@@ -259,6 +263,9 @@ while True:
     t = msg.get("type")
     if t == "attach_chunk":
         attached.setdefault((msg["set"], msg["name"]), []).append(base64.b64decode(msg["data"]))
+        continue
+    if t == "inbox_chunk":
+        inbox_parts.setdefault((msg["id"], msg["path"]), []).append(base64.b64decode(msg["data"]))
         continue
     if t == "attach_end":
         data = b"".join(attached.pop((msg["set"], msg["name"]), []))
@@ -328,6 +335,8 @@ while True:
         ready = {} if OLD_RUNNER else {"deliver": True}
         if not OLD_RUNNER and os.environ.get("FAKE_EXPORT_PATH") != "old":
             ready["export_path"] = True
+        if not OLD_RUNNER and not os.environ.get("FAKE_NO_INBOX_BINARY"):
+            ready["inbox_binary"] = True
         send(type="ready", selftest={"direct TCP blocked": True}, **ready)
         if os.environ.get("FAKE_READY_AGAIN"):  # a hostile guest: "ready" again, later
             time.sleep(float(os.environ["FAKE_READY_AGAIN"]))
@@ -341,6 +350,10 @@ while True:
         say(f"outbox_refused {msg['task']}: {msg['error']}")
     elif t == "inbox":
         say(f"inbox {msg['id']} files={','.join(f['path'] for f in msg['files'])} title={msg['title'][:40]}")
+        for f in msg.get("binary", []):
+            data = b"".join(inbox_parts.pop((msg["id"], f["path"]), []))
+            say(f"inbox {msg['id']} binary {f['path']} sha256={hashlib.sha256(data).hexdigest()} "
+                f"sha_ok={hashlib.sha256(data).hexdigest() == f['sha256']}")
         send(type="inbox_ok", id=msg["id"])
     elif t == "task" and boot.get("profile") == "research":
         say(f"research task {msg['id']} env={','.join(sorted(msg['env']))} q={msg['summary'][:60]}")
@@ -375,6 +388,12 @@ while True:
             name = head.split(" ", 2)[2]
             FAKE_FILES["outbox"][name] = body.encode()
             MTIMES[name] = int(time.time())
+        if msg["instructions"].startswith("write long text "):  # "write long text NAME SIZE": more than a message holds
+            _, _, _, name, size = msg["instructions"].split(" ")
+            FAKE_FILES["outbox"][name] = b"x" * int(size)
+        if msg["instructions"].startswith("write binary "):  # "write binary NAME\nBASE64": a file that isn't text
+            head, _, body = msg["instructions"].partition("\n")
+            FAKE_FILES["outbox"][head.split(" ", 2)[2]] = base64.b64decode(body)
         if "print your token" in msg["instructions"]:  # an agent showing a secret it holds
             tok = msg["env"].get("GH_TOKEN", "")
             say(f"the agent printed {tok} to the log")

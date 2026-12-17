@@ -19,6 +19,8 @@ Then it serves control messages until shutdown:
   export    stream ~/scratch, ~/outbox or the repo's files (or one file or folder of them) to the panel
   list_files / read_file   one folder listing or one file, for viewing in the panel
             (only when you press Export; the panel picks where they land).
+  inbox     research results or a handoff, read-only in /inbox/<id>/ (files that aren't text
+            come ahead of it as inbox_chunk pieces; "ready" says the runner takes those).
   policy    re-install the policy live (Claude Code reloads managed settings).
   interrupt end the running task's Claude Code run; the task finishes up and the VM stays on.
   deliver   give a message you sent to the running Claude Code session, which reads it now
@@ -79,12 +81,14 @@ MEMORY_TOP = ("CLAUDE.md", "projects", STATE_FILE)
 INBOX = "/inbox"
 ATTACH_DIR = "/attachments"                   # files you attached to messages, read-only for the agent
 ATTACH_STAGING = "/var/lib/cilly/attach"    # root-only while a file arrives
+INBOX_STAGING = "/var/lib/cilly/inbox"      # root-only while a handoff's file that isn't text arrives
 PLUGINS_FILE = "/var/lib/cilly/plugins.json" # root-only: the plugins cilly installed here, name -> plugin id
 PLUGIN_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 OWNER_FILE = "/run/cilly-owner.json"          # the user's presence, from the panel, readable by the agent
 SKILLS_FILE = "/var/lib/cilly/skills.json"   # root-only: the skills cilly unpacked here, name -> sha256 of its tar
 SKILL_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 ATTACH_MAX = 100 * 1024 * 1024
+INBOX_FILE_MAX = 64 * 1024 * 1024  # the most the panel's handoff.max_file_bytes may be
 OUTBOX_MAX = 2 * 1024 * 1024      # host limit for one research delivery
 OUTBOX_FILE_MAX = 1024 * 1024
 OUTBOX_FILES_MAX = 200            # the panel's limits for findings (cilly/handoff.py), so normal ones get through
@@ -2559,8 +2563,63 @@ def sync_project_files(names, set_id: str = "project") -> None:
             log(f"{set_id} files: removed {n}")
 
 
-def write_inbox(msg) -> None:
-    """Research results from the panel, read-only for the agent."""
+class InboxParts:
+    """Files that aren't text for /inbox/<id>/ (host -> VM): their chunks arrive on the control port
+    ahead of the "inbox" message, which names each with its hash."""
+
+    def __init__(self):
+        self.partial = {}  # (id, path) -> {"f", "path", "seq", "size", "sha"}
+
+    def chunk(self, msg) -> None:
+        key = (str(msg.get("id", "")), str(msg.get("path", "")))
+        if not key[0].isalnum() or len(key[0]) > 16 or _inbox_parts(key[1]) is None:
+            return
+        if msg.get("seq") == 0:  # a new delivery of it starts again
+            self.drop(key)
+            os.makedirs(INBOX_STAGING, mode=0o700, exist_ok=True)
+            path = os.path.join(INBOX_STAGING, f"{key[0]}-{time.time_ns()}")
+            self.partial[key] = {"f": open(path, "xb"), "path": path, "seq": 0, "size": 0, "sha": hashlib.sha256()}
+        st = self.partial.get(key)
+        if st is None or msg.get("seq") != st["seq"]:
+            return self.drop(key)
+        try:
+            data = base64.b64decode(str(msg.get("data", "")), validate=True)
+        except ValueError:
+            return self.drop(key)
+        st["seq"] += 1
+        st["size"] += len(data)
+        if st["size"] > INBOX_FILE_MAX:
+            return self.drop(key)
+        st["sha"].update(data)
+        st["f"].write(data)
+
+    def take(self, did: str, path: str, chunks, sha256) -> str | None:
+        """The staged file, when it arrived whole."""
+        st = self.partial.pop((did, path), None)
+        if st is None:
+            return None
+        st["f"].close()
+        if chunks != st["seq"] or sha256 != st["sha"].hexdigest():
+            os.unlink(st["path"])
+            return None
+        return st["path"]
+
+    def drop(self, key) -> None:
+        st = self.partial.pop(key, None)
+        if st:
+            st["f"].close()
+            os.unlink(st["path"])
+
+
+def _inbox_parts(path: str):
+    parts = path.split("/")
+    if not parts or any(p in ("", ".", "..") or not _SAFE_NAME.match(p) for p in parts):
+        return None
+    return parts
+
+
+def write_inbox(msg, binary: InboxParts | None = None) -> None:
+    """Research results or a handoff from the panel, read-only for the agent."""
     did = str(msg.get("id", ""))
     if not did.isalnum() or len(did) > 16:
         return
@@ -2569,20 +2628,33 @@ def write_inbox(msg) -> None:
     shutil.rmtree(root, ignore_errors=True)
     os.makedirs(root, mode=0o755)
     for f in msg.get("files") or []:
-        parts = str(f.get("path", "")).split("/")
-        if not parts or any(p in ("", ".", "..") or not _SAFE_NAME.match(p) for p in parts):
+        parts = _inbox_parts(str(f.get("path", "")))
+        if parts is None:
             continue
         dest = os.path.join(root, *parts)
         os.makedirs(os.path.dirname(dest), mode=0o755, exist_ok=True)
         with open(dest, "w", encoding="utf-8") as fh:
             fh.write(str(f.get("content", "")))
         os.chmod(dest, 0o444)
+    for f in (msg.get("binary") or []) if binary else []:
+        path = str(f.get("path", ""))
+        parts = _inbox_parts(path)
+        staged = binary.take(did, path, f.get("chunks"), f.get("sha256")) if parts else None
+        if staged is None:
+            log(f"inbox: {path[:200]!r} arrived incomplete, left out")
+            continue
+        dest = os.path.join(root, *parts)
+        os.makedirs(os.path.dirname(dest), mode=0o755, exist_ok=True)
+        os.chmod(staged, 0o444)
+        os.replace(staged, dest)
+    for key in [k for k in binary.partial if k[0] == did] if binary else []:
+        binary.drop(key)
     if msg.get("title"):
         with open(os.path.join(root, "REQUEST.md"), "w", encoding="utf-8") as fh:
             fh.write(str(msg["title"]))
     for dirpath, dirnames, _ in os.walk(root):
         os.chmod(dirpath, 0o555)
-    log(f"inbox: research results delivered to {root}")
+    log(f"inbox: delivered to {root}")
 
 
 def _h_pack_dir(out, root: str, skip_git: bool, rel: str = "") -> None:
@@ -3149,10 +3221,11 @@ def main() -> int:
     threading.Thread(target=check_memory_limit, daemon=True).start()  # alongside the self-test
     ctl.send(type="phase", phase="selftest")
     results = selftest(boot.get("profile", "coding"), boot.get("selftest_host_ports") or [])
-    # takes "deliver" and an export's "path" (an older panel ignores these)
-    ctl.send(type="ready", selftest=results, deliver=True, export_path=True)
+    # takes "deliver", an export's "path" and inbox files that aren't text (an older panel ignores these)
+    ctl.send(type="ready", selftest=results, deliver=True, export_path=True, inbox_binary=True)
 
     attachments = Attachments()
+    inbox_parts = InboxParts()
     current = {"thread": None}
     stopping = threading.Event()
 
@@ -3172,8 +3245,10 @@ def main() -> int:
         elif typ in ("outbox_ok", "outbox_refused"):
             outbox_answer(msg)
         elif typ == "inbox":
-            write_inbox(msg)
+            write_inbox(msg, inbox_parts)
             ctl.send(type="inbox_ok", id=msg.get("id"))
+        elif typ == "inbox_chunk":
+            inbox_parts.chunk(msg)
         elif typ == "attach_chunk":
             attachments.chunk(msg)
         elif typ == "attach_end":
