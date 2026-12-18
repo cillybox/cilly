@@ -1254,8 +1254,8 @@ function taskBlock(a, t, x) {  // your message, what the agent did and how it en
     messageBubble(a, t)));
   if (t.attachments?.length && t.state !== "cancelled") put("f" + t.id, toolLine("Attached", `/attachments/ (${t.attachments.length} file${t.attachments.length > 1 ? "s" : ""}, read-only)`, ""));
   const evs = x.evs, { subs, results } = subagentsOf(evs, t.state === "running");
-  let done = null;
-  const ended = new Map();  // background jobs that finished after Claude's turn: a card each, below the turn
+  let done = null, idle = false;  // idle: Claude's turn is over, so a job that ends now gets a card where it ended
+  const carded = new Set();
   // each image goes right after the step that made it (a tool line that names the file), else above the end line
   const imgAfter = {}, imgLeft = [];
   for (const p of t.images || []) {
@@ -1266,17 +1266,16 @@ function taskBlock(a, t, x) {  // your message, what the agent did and how it en
   for (const e of evs) {
     if (e.parent && subs[e.parent]) continue;  // shown inside its agent's card
     if (e.k === "text") out.push(claudeText(e, a));
-    else if (e.k === "you") put("y" + e.seq, el("div", { class: "msg-you" },
-      messageBubble(a, a.tasks.find((r) => r.id === e.msg) || { id: e.msg, instructions: e.text })));
-    else if (e.k === "status") put("e" + e.seq, el("div", { class: "status-line" }, e.text));
+    else if (e.k === "you") { idle = false; put("y" + e.seq, el("div", { class: "msg-you" },
+      messageBubble(a, a.tasks.find((r) => r.id === e.msg) || { id: e.msg, instructions: e.text }))); }  // a new turn: Claude sees what ends now
+    else if (e.k === "status") { idle = false; put("e" + e.seq, el("div", { class: "status-line" }, e.text)); }
     else if (e.k === "tool" && subs[e.id] && (isAgentTool(e) || subs[e.id].reported)) out.push(agentCard(subs[e.id], results, t.state === "running"));
     else if (e.k === "tool") out.push(toolRow(e, results[e.id], !results[e.id] && t.state === "running"));
     if (e.k === "tool" && imgAfter[e.id]) put("i" + e.seq, el("div", { class: "chat-images" }, imgAfter[e.id].map((p) => chatThumb(a, "outbox", p))));
     else if (e.k === "diff") out.push(diffCard(e));
-    else if (e.k === "done") done = e;
-    else if (e.k === "sub" && done && e.state !== "running" && subs[e.id]?.bg) { ended.delete(e.id); ended.set(e.id, subs[e.id]); }
+    else if (e.k === "done") { done = e; idle = true; }
+    else if (e.k === "sub" && idle && e.state !== "running" && subs[e.id]?.bg && !carded.has(e.id)) { carded.add(e.id); put("b" + e.id, resultCard(a, subs[e.id], results)); }
   }
-  const endedCards = () => { for (const s of ended.values()) put("b" + s.id, resultCard(a, s, results)); };
   for (const r of x.reqs) put("r" + r.id, el("div", { class: "req-card" },
     el("div", { class: "top" }, el("span", { class: "accent-fg" }, "Research request"), el("span", { class: "muted" }, r.name),
       el("span", { class: "grow" }), el("span", { class: "tag " + ({ delivered: "ok", pending: "warn", failed: "err" }[r.state] || "") }, r.state)),
@@ -1284,7 +1283,7 @@ function taskBlock(a, t, x) {  // your message, what the agent did and how it en
   for (const r of x.asks) put("a" + r.id, r.review ? reviewCard(a, r) : askCard(r));
   for (const d of x.dels) put("d" + d.id, el("div", { class: "meta-line" }, `Findings ${d.id} from ${agentName(d.research_agent)} delivered to /inbox/${d.id}`));
   for (const d of x.denied) put(`x${d.host}:${d.port}`, el("div", { class: "meta-line err" }, `You denied network access to ${d.host}${d.port === 443 ? "" : ":" + d.port}`));
-  if (t.state === "running") { endedCards(); put("w" + t.id, workingLine(t, evs)); }
+  if (t.state === "running") put("w" + t.id, workingLine(t, evs));
   else if (t.state === "queued") put("q" + t.id, el("div", { class: "meta-line" }, a.state === "booting" ? "Queued. Sends when the VM is ready." : "Queued. It runs after the current task."));
   else if (t.state === "cancelled") put("q" + t.id, el("div", { class: "meta-line" }, "Cancelled"));
   else {
@@ -1301,7 +1300,6 @@ function taskBlock(a, t, x) {  // your message, what the agent did and how it en
       x.resume ? el("span", { class: "accent-fg" }, "← your next message goes into this conversation") :
       x.back ? el("button", { class: "link", title: "Send your next message into this earlier conversation instead of the current one",
         onclick: () => { composerState(a.id).resume = t.id; SIGS.composer = null; SIGS.chat = null; VIEWS.agent.update(); AV?.c?.ta.focus(); } }, "Back to this conversation") : ""));
-    endedCards();
     if (errorBelow(t)) put("x" + t.id, el("div", { class: "note-box err" }, t.error));
   }
   return out;

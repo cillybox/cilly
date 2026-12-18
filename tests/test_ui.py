@@ -2703,7 +2703,7 @@ class UiTests(unittest.TestCase):
           out.push(cards(block).map((c) => [c.className, c.kids.filter((k) => k.tag).map((k) => k.textContent)]));
           out.push(block.at(-1).className);  // still running: the cards sit above "Working for"
           t.state = "done"; t.finished = at(10); block = taskBlock(a, t, x);
-          out.push(block.slice(-3).map((n) => n.className));  // done: below the end line
+          out.push(block.slice(-3).map((n) => n.className));  // done: where they ended, before the end line
           // the buttons put a message in the box for you to send
           AV.c.ta.dispatchEvent = () => {};
           const [ok, bad] = cards(block), btn = (c, i) => find(c, "bg-event-foot").kids[i];
@@ -2723,10 +2723,30 @@ class UiTests(unittest.TestCase):
         self.assertTrue(bad[0].startswith("Background command failed./gradlew test · 3 min 40 sAutomated"), bad[0])
         self.assertEqual(bad[1:], ["BUILD FAILED in 3m 40s", "Ask Claude to fix itShow full output"])
         self.assertEqual(got[1], "working-row")
-        self.assertEqual(got[2], ["meta-line", "bg-event", "bg-event failed"])
+        self.assertEqual(got[2], ["bg-event", "bg-event failed", "meta-line"])
         self.assertEqual(got[3], "Continue with the result of Find the recipe parser")
         self.assertEqual(got[4], "The background command ./gradlew test failed: fix it")
         self.assertEqual(got[5], ["ReadParser.java", "Hide steps"])
+
+    def test_a_result_card_stays_where_the_job_ended(self):
+        # a job that ends between turns gets its card there; one that ends while Claude works again gets none
+        got = self.run_js(self.COMPOSER + r"""
+          globalThis.renderMarkdown = (text) => new Node("#text", text);
+          const t = { id: "t1", state: "done", instructions: "go", created: at(300), started: at(300), finished: at(5) };
+          a.tasks = [t];
+          const evs = [
+            { seq: 1, task: "t1", k: "tool", id: "b1", tool: "Bash", verb: "Ran", target: "./gradlew test", bg: true, ts: at(250) },
+            { seq: 2, task: "t1", k: "tool", id: "b2", tool: "Bash", verb: "Ran", target: "./gradlew build", bg: true, ts: at(250) },
+            { seq: 3, task: "t1", k: "done", ok: true, turns: 1, ts: at(200) },
+            { seq: 4, task: "t1", k: "sub", id: "b1", state: "completed", desc: "./gradlew test", summary: "BUILD SUCCESSFUL", bg: true, ts: at(190) },
+            { seq: 5, task: "t1", k: "you", msg: "m2", text: "Now the build", ts: at(180) },
+            { seq: 6, task: "t1", k: "text", text: "On it.", ts: at(170) },
+            { seq: 7, task: "t1", k: "sub", id: "b2", state: "completed", desc: "./gradlew build", summary: "BUILD SUCCESSFUL", bg: true, ts: at(160) },
+            { seq: 8, task: "t1", k: "done", ok: true, turns: 2, ts: at(100) }];
+          const block = taskBlock(a, t, { evs, reqs: [], dels: [], denied: [], asks: [] });
+          console.log(JSON.stringify(block.map((n) => n.className.split(" ")[0])));
+        """)
+        self.assertEqual(got, ["msg-you", "agent-card", "agent-card", "bg-event", "msg-you", "msg-claude", "meta-line"])
 
     def test_new_agent_shows_its_shortcut(self):
         mount = r"""
