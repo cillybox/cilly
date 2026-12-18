@@ -2809,9 +2809,21 @@ function workerRow(a, w) {
 }
 // ---- backlog: work you plan for this agent. Only you send it an item, and only you close one ----
 const BACKLOG_DONE_OPEN = new Set();  // agents whose done items you unfolded, kept across redraws
-const backlogLive = (a) => (a.backlog || []).filter((n) => n.state === "open" || n.state === "doing").sort((x, y) => (x.state === "doing" ? 0 : 1) - (y.state === "doing" ? 0 : 1));
+let BACKLOG_SORT = "priority";  // or "added": newest first. For this session, on every backlog view
+const PRIORITIES = [["high", "High"], ["normal", "Normal"], ["low", "Low"]], PRIORITY_RANK = { high: 0, normal: 1, low: 2 };
+const priorityOf = (n) => n.priority || "normal";  // items from before priorities have none
+const byText = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
+// Within a state: high first, then the oldest, or the newest first. Items added in the same second keep their order
+// in the list, which is the order they were added in, so the list is turned around first for newest first
+const backlogCmp = (x, y) => (BACKLOG_SORT === "priority" ? PRIORITY_RANK[priorityOf(x)] - PRIORITY_RANK[priorityOf(y)] || byText(x.created, y.created)
+  : byText(y.created, x.created));
+const backlogOrder = (items, rank) => (BACKLOG_SORT === "added" ? [...items].reverse() : [...items]).sort((x, y) => rank(x) - rank(y) || backlogCmp(x, y));
+const backlogLive = (a) => backlogOrder((a.backlog || []).filter((n) => n.state === "open" || n.state === "doing"), (n) => (n.state === "doing" ? 0 : 1));
+const priorityTag = (n) => (priorityOf(n) === "high" ? el("span", { class: "tag warn" }, "High") : priorityOf(n) === "low" ? el("span", { class: "tag dim" }, "Low") : "");
+const backlogSortSeg = (redraw) => el("div", { class: "row nowrap" }, el("span", { class: "small muted" }, "Sort by"),
+  seg([["priority", "Priority"], ["added", "Added"]], BACKLOG_SORT, (v) => { BACKLOG_SORT = v; redraw(); }, "small"));
 function renderBacklog(a) {
-  if (!changed("backlog", [a.id, a.profile, a.name, a.backlog, a.backlog_pending, isOwner(), a.state, a.running])) return;
+  if (!changed("backlog", [a.id, a.profile, a.name, a.backlog, a.backlog_pending, isOwner(), a.state, a.running, BACKLOG_SORT])) return;
   const f = document.activeElement;
   if (f?.matches?.("textarea") && AV.pane.contains(f)) { SIGS.backlog = null; return; }  // not while you edit a suggestion
   if (isResearch(a)) { AV.pane.replaceChildren(el("div", { class: "dashed-empty" }, "Research agents have no backlog.")); return; }
@@ -2822,18 +2834,21 @@ function renderBacklog(a) {
       const text = input.value;
       if (!text.trim()) return;
       input.value = "";
-      if (!(await backlogAction(a, null, "add", { text }, "Added to the backlog"))) input.value = text;
+      if (!(await backlogAction(a, null, "add", { text, priority: AV.backlogIn.priority }, "Added to the backlog"))) input.value = text;
     };
     input.addEventListener("keydown", (e) => { if (e.key === "Enter") add(); });
-    AV.backlogIn = { id: a.id, input, add };
+    const pick = seg(PRIORITIES, "normal", (v) => { AV.backlogIn.priority = v; }, "small");
+    pick.setAttribute("aria-label", "Priority of the new item");
+    AV.backlogIn = { id: a.id, input, add, pick, priority: "normal" };
   }
   const pending = owner ? (a.backlog_pending || []).map((n) => suggestion(n, "Suggested backlog item", "Add to backlog",
     (action, body) => backlogAction(a, n.id, action, body, action === "approve" ? "Added to the backlog" : "Dismissed"))) : [];
   AV.pane.replaceChildren(el("div", { class: "stack" },
     el("span", { class: "sec-title" }, "Backlog"),
     el("span", { class: "muted small pretty" }, owner ? `Work you plan for ${a.name}. Do now sends an item as its next message.` : "Changed on your PC."),
-    owner ? el("div", { class: "card flush" }, el("div", { class: "note-row row nowrap" }, AV.backlogIn.input, el("button", { class: "btn small", onclick: AV.backlogIn.add }, "Add"))) : "",
+    owner ? el("div", { class: "card flush" }, el("div", { class: "note-row row nowrap" }, AV.backlogIn.input, AV.backlogIn.pick, el("button", { class: "btn small", onclick: AV.backlogIn.add }, "Add"))) : "",
     pending.length ? projSection(`Suggested items · ${pending.length}`, `${a.name} suggests these by writing to ~/outbox/backlog.md. Nothing is added until you say so.`, ...pending) : "",
+    backlogSortSeg(() => renderBacklog(a)),
     ...backlogList(a, owner)));
   if (typing) AV.backlogIn.input.focus({ preventScroll: true });
 }
@@ -2853,23 +2868,30 @@ async function backlogDoNow(a, n) {
   } catch (e) { toast(e.message, true); }
 }
 const doNowButton = (a, n) => el("button", { class: "btn small primary", title: `Send it to ${a.name}`, onclick: () => backlogDoNow(a, n) }, "Do now");
+// A small menu with the three priorities, the item's own marked
+function priorityButton(a, n) {
+  const menu = () => el("div", { class: "menu", role: "menu" }, PRIORITIES.map(([v, label]) => el("button", { class: "menu-item" + (v === priorityOf(n) ? " on" : ""), role: "menuitem",
+    onclick: () => { closePop(); if (v !== priorityOf(n)) backlogAction(a, n.id, "priority", { priority: v }, `Marked ${label.toLowerCase()} priority`); } }, label)));
+  const b = el("button", { class: "btn small ghost", title: "Change its priority", "aria-haspopup": "menu", onclick: () => { if (openPop(b, menu(), { width: 160 })) POP.node.focus(); } }, "Priority");
+  return b;
+}
 function backlogRow(a, n, owner) {
   const btn = (label, action, ok, cls = "ghost") => el("button", { class: `btn small ${cls}`, onclick: () => backlogAction(a, n.id, action, {}, ok) }, label);
   const meta = n.state === "doing" ? el("span", { class: "small muted" }, "Sent to ",  // a paired device's view has no controls
       owner ? el("button", { class: "link", onclick: () => go("agent", { agentId: a.id, tab: "tasks" }) }, a.name) : a.name)
     : n.state === "check" ? el("span", { class: "small warn" }, `${a.name} says it did this`)
     : n.agent && n.state === "open" ? el("span", { class: "small dim" }, `Suggested by ${a.name}`) : "";
-  const acts = !owner ? [] : n.state === "open" ? [btn("Remove", "remove", "Removed", "ghost danger-hover"), btn("Done", "done", "Marked done"), doNowButton(a, n)]
+  const acts = !owner ? [] : n.state === "open" ? [priorityButton(a, n), btn("Remove", "remove", "Removed", "ghost danger-hover"), btn("Done", "done", "Marked done"), doNowButton(a, n)]
     : n.state === "doing" ? [btn("Reopen", "reopen", "Open again"), btn("Done", "done", "Marked done")]
     : n.state === "check" ? [btn("Reopen", "reopen", "Open again"), btn("Confirm", "done", "Marked done", "primary")]
     : [btn("Remove", "remove", "Removed", "ghost danger-hover"), btn("Reopen", "reopen", "Open again")];
-  return el("div", { class: "note-row backlog-row" }, el("div", { class: "grow stack0" }, el("span", { class: "pretty" }, n.text), meta),
+  return el("div", { class: "note-row backlog-row" }, el("div", { class: "grow stack0" }, el("span", { class: "pretty" }, priorityTag(n), n.text), meta),
     acts.length ? el("div", { class: "row tight nowrap" }, ...acts) : "");
 }
-// Waiting on you first, then what's being worked on, then open items; done ones folded away
+// Waiting on you first, then what's being worked on, then open items, each in the chosen order; done ones folded away
 function backlogList(a, owner) {
   const items = a.backlog || [], rank = { check: 0, doing: 1, open: 2 };
-  const live = items.filter((n) => n.state !== "done").sort((x, y) => rank[x.state] - rank[y.state]);
+  const live = backlogOrder(items.filter((n) => n.state !== "done"), (n) => rank[n.state]);
   const done = items.filter((n) => n.state === "done").reverse();
   const row = (n) => backlogRow(a, n, owner), key = `backlog:${a.id}`;
   const more = (b) => el("div", { class: "note-row" }, b);

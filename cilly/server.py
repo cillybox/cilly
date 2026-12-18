@@ -3930,7 +3930,7 @@ class App:
 
     def api_agent_backlog(self, aid: str, iid: str | None, action: str, body) -> dict:
         """A coding agent's backlog: add your own item, approve or dismiss what it suggested, send one
-        to it, mark one done (or confirm it did it), open it again, or remove it."""
+        to it, mark one done (or confirm it did it), open it again, change its priority, or remove it."""
         try:
             ag = self._coding(aid)
         except VMError as e:
@@ -3942,13 +3942,15 @@ class App:
                 with ag.lock:
                     n = next((n for n in ag.meta.get("backlog", []) if n["id"] == iid), None)
                     if action == "add":
-                        BL.add(ag.meta, str(body.get("text") or ""))
+                        BL.add(ag.meta, str(body.get("text") or ""), body.get("priority"))
                     elif action in ("approve", "dismiss"):
-                        BL.decide(ag.meta, iid, action == "approve", body.get("text"))
+                        BL.decide(ag.meta, iid, action == "approve", body.get("text"), body.get("priority"))
                     elif not n:
                         raise ApiError("no such backlog item", 404)
                     elif action == "remove":
                         BL.remove(ag.meta, iid)
+                    elif action == "priority":
+                        BL.set_priority(ag.meta, iid, body.get("priority"))
                     elif action == "done":  # who did it stays with the item
                         BL.set_state(ag.meta, iid, "done", n["task"], n["agent_id"])
                     else:
@@ -4020,13 +4022,16 @@ class App:
         notes = self._outbox_text(ag, PROJECT_NOTES_FILE) if p else None
         if notes is not None:
             self.projects.propose(p["id"], ag.id, PJ.note_lines(notes))
-        backlog, done = self._outbox_text(ag, BL.FILE), self._outbox_text(ag, BL.DONE_FILE)
-        if backlog is not None or done is not None:
+        backlog, doing, done = (self._outbox_text(ag, f) for f in (BL.FILE, BL.DOING_FILE, BL.DONE_FILE))
+        ids = lambda text: re.findall(r"^\s*(?:[-*+]\s+)?([0-9a-f]{8})\b", text, re.M)  # noqa: E731
+        if backlog is not None or doing is not None or done is not None:
             with ag.lock:
                 if backlog is not None:
                     BL.propose(ag.meta, PJ.note_lines(backlog))
+                if doing is not None:  # started on its own: it's being worked on, in that task
+                    BL.doing_reports(ag.meta, ids(doing), tid)
                 if done is not None:
-                    BL.done_reports(ag.meta, re.findall(r"^\s*(?:[-*+]\s+)?([0-9a-f]{8})\b", done, re.M))
+                    BL.done_reports(ag.meta, ids(done))
                 ag.save_meta()
         self._worker_task_ended(ag, tid)  # last: a worker that's done stops
 
@@ -4599,7 +4604,7 @@ class App:
             items.append({"kind": "stuck", "key": f"stuck:{p['id']}", "id": p["id"], "agent": None, "project": p["id"],
                           "project_name": p["name"], "created": st["at"], "text": st["text"], "reason": st["kind"], "item": st["item"],
                           "goal": p["goal"], "progress": {"done": prog["done"], "total": prog["total"]}, "last": prog["last"],
-                          "open": [{"agent": m["id"], "id": n["id"], "text": n["text"]} for m in metas for n in m.get("backlog", [])
+                          "open": [{"agent": m["id"], "id": n["id"], "text": n["text"], "priority": n.get("priority", "normal")} for m in metas for n in m.get("backlog", [])
                                    if n["state"] == "open"][:100]})
         return items
 
@@ -5027,7 +5032,7 @@ class App:
             # what it suggested, and what it says it did
             for n in m.get("backlog_pending", []) + [n for n in m.get("backlog", []) if n["state"] == "check"]:
                 items.append({"kind": "backlog", "key": f"backlog:{ag.id}:{n['id']}", "id": n["id"], "agent": ag.id,
-                              "created": n["created"], "text": n["text"], "check": n.get("state") == "check"})
+                              "created": n["created"], "text": n["text"], "check": n.get("state") == "check", "priority": n.get("priority", "normal")})
             for h in m.get("handoffs", []):  # files it wants to send another agent, or its reply to one
                 if h["state"] == "waiting":
                     items.append({"kind": "handoff", "key": f"hand:{ag.id}:{h['id']}", "id": h["id"], "agent": ag.id,
@@ -6263,7 +6268,7 @@ def make_handler(app: App):
                     res = app.api_schedule_proposal(m.group(1), m.group(2), m.group(3), self._body())
                 elif (m := re.fullmatch(r"/api/agents/([0-9a-f]{8})/backlog", p)) and method == "POST":
                     res = app.api_agent_backlog(m.group(1), None, "add", self._body())
-                elif (m := re.fullmatch(r"/api/agents/([0-9a-f]{8})/backlog/([0-9a-f]{8})/(approve|dismiss|remove|done|reopen|do-now)",
+                elif (m := re.fullmatch(r"/api/agents/([0-9a-f]{8})/backlog/([0-9a-f]{8})/(approve|dismiss|remove|done|reopen|do-now|priority)",
                                         p)) and method == "POST":
                     res = app.api_agent_backlog(m.group(1), m.group(2), m.group(3), self._body())
                 elif method == "GET" and p == "/api/prs":

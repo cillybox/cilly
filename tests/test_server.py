@@ -106,7 +106,7 @@ class ServerTests(unittest.TestCase):
                                    # an agent's backlog too: what it works on next is the owner's
                                    ("POST", "/api/agents/0123abcd/backlog", {"text": "x"}),
                                    *(("POST", f"/api/agents/0123abcd/backlog/0123abcd/{a}", {})
-                                     for a in ("approve", "dismiss", "remove", "done", "reopen", "do-now")),
+                                     for a in ("approve", "dismiss", "remove", "done", "reopen", "do-now", "priority")),
                                    # schedules send messages on their own: a device reads them, the owner changes them
                                    ("POST", "/api/schedules", {"agent": "0123abcd", "name": "x", "prompt": "y", "kind": "daily", "at": "06:00"}),
                                    ("POST", "/api/schedules/0123abcd", {}),
@@ -300,9 +300,21 @@ class ServerTests(unittest.TestCase):
             st, _, b = self.req("POST", f"/api/agents/{ag.id}/backlog", {"text": "Fix the login timeout."}, headers=self.auth())
             self.assertEqual(st, 200)
             iid = json.loads(b)["backlog"][0]["id"]
+            self.assertEqual(json.loads(b)["backlog"][0]["priority"], "normal")
+            st, _, b = self.req("POST", f"/api/agents/{ag.id}/backlog", {"text": "Tidy the docs.", "priority": "low"}, headers=self.auth())
+            self.assertEqual((st, json.loads(b)["backlog"][1]["priority"]), (200, "low"))
+            st, _, _ = self.req("POST", f"/api/agents/{ag.id}/backlog", {"text": "x", "priority": "urgent"}, headers=self.auth())
+            self.assertEqual((st, len(ag.meta["backlog"])), (400, 2))
             dev, _ = self.paired_device("Reader")
             st, _, _ = self.req("POST", f"/api/agents/{ag.id}/backlog/{iid}/done", {}, headers=dev)
             self.assertEqual((st, ag.meta["backlog"][0]["state"]), (403, "open"))  # a paired device only reads it
+            st, _, _ = self.req("POST", f"/api/agents/{ag.id}/backlog/{iid}/priority", {"priority": "high"}, headers=dev)
+            self.assertEqual((st, ag.meta["backlog"][0]["priority"]), (403, "normal"))
+            st, _, b = self.req("POST", f"/api/agents/{ag.id}/backlog/{iid}/priority", {"priority": "high"}, headers=self.auth())
+            self.assertEqual((st, json.loads(b)["backlog"][0]["priority"]), (200, "high"))
+            self.assertIn(f"- {iid} (high): Fix the login timeout.", self.app.policy_for(ag)["claude_md"])
+            st, _, _ = self.req("POST", f"/api/agents/{ag.id}/backlog/{iid}/priority", {"priority": "soon"}, headers=self.auth())
+            self.assertEqual((st, ag.meta["backlog"][0]["priority"]), (400, "high"))
             st, _, b = self.req("POST", f"/api/agents/{ag.id}/backlog/{iid}/done", {}, headers=self.auth())
             self.assertEqual((st, json.loads(b)["backlog"][0]["state"]), (200, "done"))
             st, _, _ = self.req("POST", f"/api/agents/{ag.id}/backlog/0badc0de/remove", {}, headers=self.auth())

@@ -3705,10 +3705,54 @@ class UiTests(unittest.TestCase):
         self.assertNotIn("Backlog", got["research"])
         self.assertEqual(got["head"], ["Backlog", True])  # the add box on top
         self.assertEqual(got["rows"], [["Says done", ["Reopen", "Confirm"]], ["Being done", ["coder", "Reopen", "Done"]],
-                                       ["Open one", ["Remove", "Done", "Do now"]], ["Old", ["Remove", "Reopen"]]])  # the done one folded away
+                                       ["Open one", ["Priority", "Remove", "Done", "Do now"]], ["Old", ["Remove", "Reopen"]]])  # the done one folded away
         self.assertEqual(got["suggested"], ["Dismiss", "Add to backlog"])
-        self.assertEqual(got["calls"], [["POST", "/api/agents/a1/backlog/b1/do-now", {}], ["POST", "/api/agents/a1/backlog", {"text": "Write the docs."}]])
-        self.assertEqual(got["device"], [[], True, False])  # read only, no suggestions to decide
+        self.assertEqual(got["calls"], [["POST", "/api/agents/a1/backlog/b1/do-now", {}], ["POST", "/api/agents/a1/backlog", {"text": "Write the docs.", "priority": "normal"}]])
+        self.assertEqual(got["device"], [["Priority", "Added"], True, False])  # read only but for the sort, no suggestions to decide
+
+    def test_backlog_items_have_a_priority_and_two_orders(self):
+        got = self.run_js(self.BACKLOG_PRELUDE + """
+          const day = (d) => `2026-01-0${d}T10:00:00Z`;
+          coder.backlog = [item("b1", "Old normal", "open", { created: day(1) }), item("b2", "New high", "open", { created: day(3), priority: "high" }),
+            item("b3", "Low", "open", { created: day(2), priority: "low" }), item("b4", "Doing low", "doing", { created: day(4), priority: "low", task: "t1", agent_id: "a1" }),
+            item("b5", "Done high", "done", { created: day(5), priority: "high" }), item("b6", "Same second", "open", { created: day(3) })];
+          coder.backlog_pending = [{ id: "s1", text: "Add snow.", agent: "a1", created: "", priority: "high" }, { id: "s2", text: "Add rain.", agent: "a1", created: "", priority: "normal" }];
+          helper.backlog = [];
+          let pop = null;
+          openPop = (anchor, node) => { pop = node; POP = { node }; return true; };
+          AV = { id: "a1", pane: new Node("div") };
+          renderBacklog(coder);
+          const texts = (n) => all(n).filter((x) => x.className.includes("backlog-row")).map((r) => r.kids[0].kids[0].kids.at(-1).textContent);  // after the tag
+          const rows = () => texts(AV.pane);
+          const tags = (n) => all(n).filter((x) => x.className.startsWith("tag ")).map((x) => x.className + " " + x.textContent);
+          const overview = () => texts(el("div", {}, ...backlogOverview(p, true)));
+          const byPriority = [rows(), overview(), tags(AV.pane)];
+          const seg = all(AV.pane).find((n) => n.className.startsWith("seg") && n.kids[0].textContent === "Priority");
+          const sortLabel = seg.parent.kids[0].textContent;
+          seg.kids[1].fire("click");  // Added: newest first
+          const byAdded = [rows(), overview(), BACKLOG_SORT];
+          const card = inboxCard({ kind: "backlog", key: "backlog:a1:s1", id: "s1", agent: "a1", created: "", text: "Add snow.", check: false, priority: "high" });
+          const plain = inboxCard({ kind: "backlog", key: "backlog:a1:s2", id: "s2", agent: "a1", created: "", text: "Add rain.", check: false, priority: "normal" });
+          all(AV.pane).find((x) => x.attrs.title === "Change its priority").fire("click");  // the first open row's, not the sort control
+          const menu = pop.kids.map((k) => k.className + " " + k.textContent);
+          pop.kids[2].fire("click");
+          await new Promise((r) => setTimeout(r));
+          AV.backlogIn.pick.kids[0].fire("click");
+          AV.backlogIn.input.value = "Ship it.";
+          AV.backlogIn.add();
+          await new Promise((r) => setTimeout(r));
+          BACKLOG_SORT = "priority";
+          console.log(JSON.stringify({ byPriority, byAdded, sortLabel, menu, calls, cards: [tags(card), tags(plain)] }));
+        """)
+        # doing first, then open items by priority, the oldest first; done folded away. The project overview follows
+        self.assertEqual(got["byPriority"], [["Doing low", "New high", "Old normal", "Same second", "Low", "Done high"], ["Doing low", "New high", "Old normal", "Same second", "Low"],
+                                             ["tag warn High", "tag dim Low", "tag warn High", "tag dim Low", "tag warn High"]])  # suggested, then the rows
+        # newest first, and of two added in the same second the later one first
+        self.assertEqual(got["byAdded"], [["Doing low", "Same second", "New high", "Low", "Old normal", "Done high"], ["Doing low", "Same second", "New high", "Low", "Old normal"], "added"])
+        self.assertEqual(got["sortLabel"], "Sort by")
+        self.assertEqual(got["menu"], ["menu-item High", "menu-item on Normal", "menu-item Low"])  # the first open row's, "Same second"
+        self.assertEqual(got["calls"], [["POST", "/api/agents/a1/backlog/b6/priority", {"priority": "low"}], ["POST", "/api/agents/a1/backlog", {"text": "Ship it.", "priority": "high"}]])
+        self.assertEqual(got["cards"], [["tag ok Backlog", "tag warn High"], ["tag ok Backlog"]])
 
     def test_the_backlog_tab_shows_each_agents_progress(self):
         got = self.run_js(self.BACKLOG_PRELUDE + """

@@ -52,7 +52,7 @@ VIEWS.project = {
     if (!p) { P.inner.replaceChildren(el("div", { class: "dashed-empty" }, "This project doesn't exist anymore.")); return; }
     const members = STATE.agents_list.filter((a) => a.project === p.id), prs = projectPrs(members);
     // a typed draft survives redraws until you save it
-    if (!changed("project", [p, members.map((a) => [a.id, a.name, a.role, a.role_note, statusText(a), ownLine(a), a.repo, a.branch, a.pr, a.pr_ci, a.backlog]), UI.sec, prs, PROJECT_PRS.errors,
+    if (!changed("project", [p, members.map((a) => [a.id, a.name, a.role, a.role_note, statusText(a), ownLine(a), a.repo, a.branch, a.pr, a.pr_ci, a.backlog]), UI.sec, prs, PROJECT_PRS.errors, BACKLOG_SORT,
       isOwner(), isPhone(), STATE.yolo_rounds, STATE.repos, STATE.accounts, STATE.mcp_servers, STATE.plugins, STATE.skills, STATE.images,
       STATE.agents_list.filter((a) => a.profile === "research").map((a) => [a.id, a.name])])) return;
     if (P.inner.contains(document.activeElement) && document.activeElement.matches("textarea, input:not([type=checkbox])")) { SIGS.project = null; return; }  // not while you type
@@ -488,7 +488,7 @@ function suggestion(n, label, addLabel, act) {
   t.addEventListener("input", fit);
   setTimeout(fit);  // once it's on the page
   return el("div", { class: "note-pending" },
-    el("div", { class: "row nowrap" }, el("span", { class: "accent-fg small grow" }, `From ${n.agent ? agentName(n.agent) : "an agent"}`), el("span", { class: "dim small" }, ago(n.created))), t,
+    el("div", { class: "row nowrap" }, el("span", { class: "accent-fg small grow" }, `From ${n.agent ? agentName(n.agent) : "an agent"}`), priorityTag(n), el("span", { class: "dim small" }, ago(n.created))), t,
     el("div", { class: "row" }, el("span", { class: "grow" }),
       el("button", { class: "btn small ghost", onclick: () => act("dismiss", {}) }, "Dismiss"),
       el("button", { class: "btn small primary", onclick: () => act("approve", { text: t.value }) }, addLabel)));
@@ -498,13 +498,13 @@ function suggestion(n, label, addLabel, act) {
 const projectCoders = (p) => (STATE.agents_list || []).filter((a) => a.project === p.id && a.profile !== "research");
 const BACKLOG_ORDER = { doing: 0, open: 1, check: 2, done: 3 };
 function backlogOverview(p, owner, all) {
-  const items = (a) => (all ? [...(a.backlog || [])].sort((x, y) => BACKLOG_ORDER[x.state] - BACKLOG_ORDER[y.state]) : backlogLive(a));
+  const items = (a) => (all ? backlogOrder(a.backlog || [], (n) => BACKLOG_ORDER[n.state]) : backlogLive(a));
   const groups = projectCoders(p).map((a) => [a, items(a)]).filter(([, xs]) => xs.length);
   if (!groups.length) return [el("div", { class: "muted" }, all ? "No backlog items yet." : "Nothing open.")];
   const more = (b) => el("div", { class: "note-row" }, b);
   const meta = (a, n) => ({ doing: "Being worked on", check: `${a.name} says it did this`, done: "Done" })[n.state];
   const row = (a, n) => el("div", { class: "note-row backlog-row" },
-    el("div", { class: "grow stack0" }, el("span", { class: "pretty" + (n.state === "done" ? " muted" : "") }, n.text), meta(a, n) ? el("span", { class: "small muted" }, meta(a, n)) : ""),
+    el("div", { class: "grow stack0" }, el("span", { class: "pretty" + (n.state === "done" ? " muted" : "") }, priorityTag(n), n.text), meta(a, n) ? el("span", { class: "small muted" }, meta(a, n)) : ""),
     owner && n.state === "open" ? doNowButton(a, n) : "");
   return groups.map(([a, xs]) => el("div", { class: "stack tight" },
     el("div", { class: "row nowrap" }, el("strong", { class: all ? "ellipsis" : "grow ellipsis" }, a.name),

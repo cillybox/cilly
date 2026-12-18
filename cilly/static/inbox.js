@@ -154,7 +154,7 @@ function inboxCard(it) {
   else acts = [btn("Dismiss", () => dismissFindings(it)), btn("Review", open, true)];  // forwarding is on the review page
   const card = el("div", { class: isPhone() ? "m-card" : "inbox-item", role: "button", tabindex: 0, onclick: open },
     el("div", { class: "row nowrap small" }, el("span", { class: "tag " + cls }, label), el("span", { class: "muted ellipsis grow" }, itemFrom(it)),
-      it.kind === "network" ? holdTag(it.agent, it) : "", el("span", { class: "dim" }, ago(it.created))),
+      it.kind === "network" ? holdTag(it.agent, it) : "", it.kind === "backlog" ? priorityTag(it) : "", el("span", { class: "dim" }, ago(it.created))),
     el("div", { class: "title" }, listTitle(it)),
     // a question you can approve from here is shown whole, like on the desktop
     shownInFull(it) || ["note", "backlog", "schedule"].includes(it.kind) ? el("div", { class: "q-full" }, it.text) : el("div", { class: "muted clamp2" }, itemSummary(it)),
@@ -313,7 +313,7 @@ function reviewStuck(it, parts) {
   const row = (o) => {
     const a = agentById(o.agent);
     return el("div", { class: "note-row backlog-row" + (o.id === it.item ? " stuck-item" : "") },
-      el("div", { class: "grow stack0" }, el("span", { class: "pretty" }, o.text), el("span", { class: "small muted" }, a ? a.name : "")),
+      el("div", { class: "grow stack0" }, el("span", { class: "pretty" }, priorityTag(o), o.text), el("span", { class: "small muted" }, a ? a.name : "")),
       owner && a ? doNowButton(a, { id: o.id, text: o.text, state: "open" }) : "");
   };
   parts.push(

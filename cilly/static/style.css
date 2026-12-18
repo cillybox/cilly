@@ -187,6 +187,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .tag.err { background: var(--err-bg); color: var(--err-text); }
 .tag.accent { background: var(--tag-accent-bg); color: var(--accent-fg); }
 .tag.lavender { background: var(--lavender-bg); color: var(--lavender); }
+.tag.dim { color: var(--fg-5); }
 .count-badge { min-width: 20px; height: 20px; padding: 0 6px; border-radius: 999px; background: var(--accent); color: var(--on-accent); font-size: round(calc(12px * var(--text-scale)), var(--text-step)); font-weight: 600; display: inline-flex; align-items: center; justify-content: center; }
 
 /* ---- buttons / inputs ---- */
@@ -1524,6 +1525,7 @@ pre.block.cols { columns: 2; }
 .note-pending { border: 1px solid var(--accent-line); background: color-mix(in srgb, var(--accent) 12%, transparent); border-radius: 12px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }
 .backlog-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
 .backlog-row > .grow { flex: 1 1 16em; min-width: 0; }
+.backlog-row .pretty > .tag { margin-right: 6px; vertical-align: 1px; }  /* a priority tag before the item's text */
 .backlog-done { margin-top: 10px; }
 .note-edit { min-height: 0; width: 100%; background: transparent; border: 0; padding: 0; resize: vertical; color: var(--fg-2); line-height: 1.55; outline: none; }
 .new-project { gap: 10px; }

@@ -88,7 +88,7 @@ class BacklogTests(unittest.TestCase):
         BL.clean(meta)
         self.assertEqual([(n["id"], n["text"], n["state"], n["task"], n["agent_id"]) for n in meta["backlog"]],
                          [("00000001", "fine", "doing", "feedf00d", AID), ("00000002", "odd state", "open", None, None)])
-        self.assertEqual(meta["backlog_pending"], [{"id": "00000004", "text": "idea", "created": "", "agent": None}])
+        self.assertEqual(meta["backlog_pending"], [{"id": "00000004", "text": "idea", "created": "", "agent": None, "priority": "normal"}])
         self.assertEqual(meta["backlog_seen"], ["0123456789abcdef"])
         many = {"backlog": [{"id": f"{i:08x}", "text": f"n{i}"} for i in range(250)], "backlog_pending": "nonsense"}
         BL.clean(many)
@@ -136,13 +136,69 @@ class BacklogTests(unittest.TestCase):
         BL.set_state(self.meta, ids[0], "doing", task="feedf00d", agent_id=AID)
         BL.set_state(self.meta, ids[1], "done")
         md = BL.notes(self.meta)
-        self.assertIn(f"- {ids[0]}: item 0 # not a heading (being worked on)", md)
+        self.assertIn(f"- {ids[0]} (normal): item 0 # not a heading (being worked on)", md)
         self.assertNotIn(ids[1], md)
         self.assertIn("- and 4 more", md)  # 34 open or doing, 30 listed
         self.assertNotIn("\n# not a heading", md)
-        for s in ("# Your backlog", "~/outbox/backlog.md", "~/outbox/backlog-done.md", "the user confirms it"):
+        for s in ("# Your backlog", "~/outbox/backlog.md", "~/outbox/backlog-done.md", "~/outbox/backlog-doing.md", "the user confirms it",
+                  'Start the line with "high:" or "low:"', "take the open item with the highest priority, oldest first"):
             self.assertIn(s, md)
         self.assertNotIn("- ", BL.notes({"id": AID}))  # nothing to list, only how to suggest
+
+    def test_a_priority_is_parsed_off_a_suggested_line(self):
+        self.assertEqual(BL.parse_priority("high: Fix the login timeout."), ("high", "Fix the login timeout."))
+        self.assertEqual(BL.parse_priority("  [Low]  Tidy the docs."), ("low", "Tidy the docs."))
+        self.assertEqual(BL.parse_priority("NORMAL:Keep it."), ("normal", "Keep it."))
+        self.assertEqual(BL.parse_priority("urgent: not a priority"), ("normal", "urgent: not a priority"))
+        self.assertEqual(BL.parse_priority("highway: x"), ("normal", "highway: x"))
+        new = BL.propose(self.meta, ["high: Add dark mode.", "[low] Add dark mode.", "low: Tidy the docs.", "high:", "Plain."])
+        self.assertEqual([(n["text"], n["priority"]) for n in new], [("Add dark mode.", "high"), ("Tidy the docs.", "low"), ("Plain.", "normal")])
+        BL.decide(self.meta, new[0]["id"], True)  # keeps the suggested priority
+        BL.decide(self.meta, new[1]["id"], True, None, "high")  # unless you pick one
+        self.assertEqual([(n["text"], n["priority"]) for n in self.meta["backlog"]], [("Add dark mode.", "high"), ("Tidy the docs.", "high")])
+        with self.assertRaisesRegex(BacklogError, "bad priority"):
+            BL.decide(self.meta, new[2]["id"], True, None, "urgent")
+        self.assertEqual(len(self.meta["backlog_pending"]), 1)  # still waiting
+
+    def test_items_have_a_priority_you_can_change(self):
+        a, b = self.add("one"), BL.add(self.meta, "two", "low")["id"]
+        self.assertEqual([n["priority"] for n in self.meta["backlog"]], ["normal", "low"])
+        self.assertEqual(BL.set_priority(self.meta, a, "high")["priority"], "high")
+        for bad in ("urgent", "", None, 3):
+            with self.assertRaisesRegex(BacklogError, "bad priority"):
+                BL.set_priority(self.meta, b, bad)
+        with self.assertRaisesRegex(BacklogError, "bad priority"):
+            BL.add(self.meta, "three", "High")
+        with self.assertRaises(BacklogError):
+            BL.set_priority(self.meta, "00000000", "low")
+        meta = {"backlog": [{"id": "00000001", "text": "a", "priority": "low"}, {"id": "00000002", "text": "b", "priority": "urgent"}, {"id": "00000003", "text": "c"}],
+                "backlog_pending": [{"id": "00000004", "text": "d", "priority": "high"}, {"id": "00000005", "text": "e", "priority": 7}]}
+        BL.clean(meta)
+        self.assertEqual([n["priority"] for n in meta["backlog"]], ["low", "normal", "normal"])
+        self.assertEqual([n["priority"] for n in meta["backlog_pending"]], ["high", "normal"])
+
+    def test_the_notes_list_high_items_first_then_the_oldest(self):
+        from unittest import mock
+        ids = []
+        for i, (text, prio) in enumerate([("old normal", "normal"), ("low", "low"), ("new high", "high"), ("new normal", "normal"), ("old high", "high")]):
+            with mock.patch.object(BL, "_now", lambda i=i: f"2026-12-{10 + (4 - i):02d}T10:00:00Z"):  # each one older than the one before
+                ids.append(BL.add(self.meta, text, prio)["id"])
+        BL.set_state(self.meta, ids[2], "doing", task="feedf00d", agent_id=AID)
+        md = BL.notes(self.meta)
+        self.assertEqual([line for line in md.splitlines() if line.startswith("- ")],
+                         [f"- {ids[4]} (high): old high", f"- {ids[2]} (high): new high (being worked on)", f"- {ids[3]} (normal): new normal",
+                          f"- {ids[0]} (normal): old normal", f"- {ids[1]} (low): low"])
+
+    def test_doing_reports_start_known_open_items_in_that_task(self):
+        a, b, c = (self.add(t) for t in ("one", "two", "three"))
+        BL.set_state(self.meta, b, "doing", task="feedf00d", agent_id="bcde2345")
+        BL.set_state(self.meta, c, "done")
+        hit = BL.doing_reports(self.meta, [a, b, c, "00000000", "../x", None], "0a0b0c0d")
+        self.assertEqual([n["id"] for n in hit], [a])  # only an open item; the one sent elsewhere keeps its task
+        states = {n["id"]: (n["state"], n["task"], n["agent_id"]) for n in self.meta["backlog"]}
+        self.assertEqual(states, {a: ("doing", "0a0b0c0d", AID), b: ("doing", "feedf00d", "bcde2345"), c: ("done", None, None)})
+        self.assertEqual(BL.done_reports(self.meta, [a]), [dict(next(n for n in self.meta["backlog"] if n["id"] == a))])
+        self.assertEqual(self.meta["backlog"][0]["state"], "check")  # a done report after it works as always
 
 
 if __name__ == "__main__":

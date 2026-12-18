@@ -210,20 +210,23 @@ class HandoffTests(unittest.TestCase):
         self.assertIsNone(ca.meta.get("project"))  # an agent outside a project has one too
         iid = app.api_agent_backlog(ca.id, None, "add", {"text": "Fix the login timeout."})["backlog"][0]["id"]
         md = app.policy_for(ca)["claude_md"]
-        self.assertIn(f"- {iid}: Fix the login timeout.", md)
+        self.assertIn(f"- {iid} (normal): Fix the login timeout.", md)
         self.assertIn("~/outbox/backlog.md", md)
         self.assertNotIn("# Project:", md)
         app.api_agent_message(ca.id, {"instructions": "write outbox backlog.md\n- Add a dark theme.\n- add a dark  theme.\n"
-                                                      "- Rotate sk-secret-for-backlog-1234.\n"})
-        self.wait(lambda: len(ca.meta.get("backlog_pending", [])) == 2, "suggested items")
-        self.assertEqual(sorted(n["text"] for n in ca.meta["backlog_pending"]), ["Add a dark theme.", "Rotate [hidden]."])
+                                                      "- Rotate sk-secret-for-backlog-1234.\n- high: Add snow.\n"})
+        self.wait(lambda: len(ca.meta.get("backlog_pending", [])) == 3, "suggested items")
+        self.assertEqual(sorted((n["text"], n["priority"]) for n in ca.meta["backlog_pending"]),
+                         [("Add a dark theme.", "normal"), ("Add snow.", "high"), ("Rotate [hidden].", "normal")])
         self.assertEqual([n["state"] for n in ca.meta["backlog"]], ["open"])  # nothing approved on its own
         app.api_agent_message(ca.id, {"instructions": f"write outbox backlog-done.md\n- {iid}\n00000000\nnot an id {iid}x\n"})
         self.wait(lambda: ca.meta["backlog"][0]["state"] == "check", "a done report")
-        self.assertEqual(len(ca.meta["backlog_pending"]), 2)  # reread, not proposed again
+        self.assertEqual(len(ca.meta["backlog_pending"]), 3)  # reread, not proposed again
         items = [i for i in app.api_inbox({})["items"] if i["kind"] == "backlog"]
-        self.assertEqual(sorted((i["text"], i["check"], i["agent"]) for i in items),
-                         [("Add a dark theme.", False, ca.id), ("Fix the login timeout.", True, ca.id), ("Rotate [hidden].", False, ca.id)])
+        self.assertEqual(sorted((i["text"], i["check"], i["agent"], i["priority"]) for i in items),
+                         [("Add a dark theme.", False, ca.id, "normal"), ("Add snow.", False, ca.id, "high"), ("Fix the login timeout.", True, ca.id, "normal"),
+                          ("Rotate [hidden].", False, ca.id, "normal")])
+        app.api_agent_backlog(ca.id, next(i["id"] for i in items if i["text"] == "Add snow."), "dismiss", {})
         self.assertEqual(ca.meta["backlog"][0]["agent_id"], ca.id)
         self.assertNotIn("backlog_seen", ca.public())  # the hashes stay on the PC's side
         dark = next(i for i in items if i["text"] == "Add a dark theme.")
@@ -235,6 +238,11 @@ class HandoffTests(unittest.TestCase):
         md = app.policy_for(ca)["claude_md"]
         self.assertIn("Add a dark theme.", md)
         self.assertNotIn("Fix the login timeout.", md)  # done items aren't listed
+        dark = a["backlog"][1]["id"]
+        t = app.api_agent_message(ca.id, {"instructions": f"write outbox backlog-doing.md\n{dark}\n{iid}\n"})["task"]
+        self.wait(lambda: ca.meta["backlog"][1]["state"] == "doing", "a doing report")
+        self.assertEqual([(n["state"], n["task"], n["agent_id"]) for n in ca.meta["backlog"]], [("done", None, ca.id), ("doing", t, ca.id)])
+        self.assertEqual([i for i in app.api_inbox({})["items"] if i["kind"] == "backlog"], [])  # starting one needs no decision
 
     def test_a_project_member_keeps_its_own_backlog(self):
         _, ca = self.agents()
