@@ -3191,6 +3191,41 @@ class UiTests(unittest.TestCase):
         self.assertEqual(got["went"], [["agent", {"agentId": "a2", "tab": "chat"}]])
         self.assertIn("No agents yet.", got["empty"])
 
+    def test_the_project_goal_is_a_field_next_to_the_progress(self):
+        got = self.run_js(self.PROJECT_PRELUDE + """
+          const saved = [];
+          updateProject = async (pid, body, ok) => { saved.push([pid, body, ok]); return body.goal === "Bad" ? null : {}; };
+          const head = (q) => projectHeader(q, members, prs);
+          const empty = head(p), field = (h) => all(h).find((n) => n.className === "goal-field");
+          const before = [field(empty).value, field(empty).attrs.placeholder, empty.textContent.includes("Goal:"), all(empty).find((n) => n.className === "prog-fill").style.width];
+          const withGoal = head({ ...p, goal: "Ship the Christmas event by 12-24." }), f = field(withGoal);
+          const shown = [all(withGoal).find((n) => n.className.includes("ph-goal")).textContent, f.value];
+          f.value = "Other"; const esc = f.fire("keydown", { key: "Escape" });
+          const afterEsc = [f.value, !!esc.stopped];
+          f.value = "  Ship it by 12-20. "; f.fire("keydown", { key: "Enter" });
+          f.value = "Ship the Christmas event by 12-24."; f.fire("blur");  // unchanged
+          f.value = ""; f.fire("blur");
+          f.value = "Bad"; f.fire("blur");
+          await new Promise((r) => setTimeout(r));
+          STATE.role = "device";
+          const ro = head({ ...p, goal: "Ship it." });
+          const roNone = head(p);
+          for (const a of [coder, fixer]) a.backlog = [];
+          STATE.role = "owner";
+          const noItems = head(p).textContent;
+          console.log(JSON.stringify({ before, shown, afterEsc, saved, bad: f.value, ro: [ro.textContent.includes("Goal: Ship it."), all(ro).some((n) => n.tag === "input" && n.className === "goal-field")],
+            roNone: roNone.textContent.includes("Goal"), noItems: [noItems.includes("done"), noItems.includes("Set a goal")] }));
+        """)
+        self.assertEqual(got["before"], ["", "Set a goal", False, "20%"])  # 1 of the 5 items is done
+        self.assertEqual(got["shown"], ["Goal:1 of 5 done", "Ship the Christmas event by 12-24."])
+        self.assertEqual(got["afterEsc"], ["Ship the Christmas event by 12-24.", True])
+        self.assertEqual(got["saved"], [["p1", {"goal": "Ship it by 12-20."}, "Goal saved"], ["p1", {"goal": ""}, "Goal removed"],
+                                        ["p1", {"goal": "Bad"}, "Goal saved"]])
+        self.assertEqual(got["bad"], "Ship the Christmas event by 12-24.")  # refused: back to the saved one
+        self.assertEqual(got["ro"], [True, False])  # a paired device reads it
+        self.assertFalse(got["roNone"])
+        self.assertEqual(got["noItems"], [False, False])  # no bar without items; the field's placeholder isn't text
+
     def test_the_project_menu_renames_and_deletes(self):
         got = self.run_js(self.PROJECT_PRELUDE + """
           let pop = null;
@@ -3618,6 +3653,53 @@ class UiTests(unittest.TestCase):
         self.assertEqual(got["suggested"], ["Dismiss", "Add to backlog"])
         self.assertEqual(got["calls"], [["POST", "/api/agents/a1/backlog/b1/do-now", {}], ["POST", "/api/agents/a1/backlog", {"text": "Write the docs."}]])
         self.assertEqual(got["device"], [[], True, False])  # read only, no suggestions to decide
+
+    def test_the_backlog_tab_shows_each_agents_progress(self):
+        got = self.run_js(self.BACKLOG_PRELUDE + """
+          const heads = el("div", {}, ...projectParts(p, {}).backlog.body).kids.map((g) => g.kids[0].textContent);
+          console.log(JSON.stringify(heads));
+        """)
+        self.assertEqual(got, ["coder1 of 4 doneOpen backlog", "helper0 of 2 doneOpen backlog"])
+
+    STUCK = """
+          const stuck = { kind: "stuck", key: "stuck:p1", id: "p1", agent: null, project: "p1", project_name: "Lantern", created: "",
+            text: "Lantern hasn't moved for 26 h: 2 open items, nothing done or started since Tue 14:02", reason: "idle", item: null,
+            goal: "Ship the Christmas event by 12-24.", progress: { done: 1, total: 6 }, last: "2026-12-15T14:02:00Z",
+            open: [{ agent: "a1", id: "b1", text: "Open one" }, { agent: "a2", id: "b6", text: "Helper's open one" }] };
+    """
+
+    def test_a_stuck_project_in_the_inbox_and_its_review_page(self):
+        got = self.run_js(self.BACKLOG_PRELUDE + self.STUCK + """
+          window.matchMedia = () => ({ matches: false });
+          const card = (it) => { const c = inboxCard(it); return [c.kids[0].textContent, c.kids[1].textContent, c.kids[2].textContent, buttons(c)]; };
+          const out = { card: card(stuck), kind: KIND.stuck, from: itemFrom(stuck) };
+          all(inboxCard(stuck)).find((x) => x.textContent === "Dismiss").fire("click", { stopPropagation() {} });
+          await new Promise((r) => setTimeout(r));
+          VIEWS.review.p = { inner: el("div"), key: null };
+          const parts = [];
+          const acts = reviewStuck({ ...stuck, reason: "bounce", item: "b6" }, parts);
+          const page = el("div", {}, ...parts);
+          out.review = [page.textContent, acts.map((b) => b.textContent), buttons(page),
+            all(page).filter((n) => n.className.includes("stuck-item")).map((n) => n.kids[0].kids[0].textContent)];
+          all(page).find((x) => x.textContent === "Do now").fire("click");
+          await new Promise((r) => setTimeout(r));
+          STATE.role = "device";
+          const dparts = [];
+          out.device = [buttons(inboxCard(stuck)), reviewStuck(stuck, dparts).map((b) => b.textContent), buttons(el("div", {}, ...dparts))];
+          console.log(JSON.stringify({ out, calls }));
+        """)
+        o = got["out"]
+        self.assertEqual(o["kind"], ["Stuck", "warn"])
+        self.assertEqual(o["from"], "Lantern")
+        self.assertTrue(o["card"][0].startswith("StuckLantern"))
+        self.assertEqual(o["card"][1:], ["Lantern hasn't moved for 26 h: 2 open items, nothing done or started since Tue 14:02",
+                                         "Goal: Ship the Christmas event by 12-24. · 1 of 6 done", ["Dismiss", "Review"]])
+        text, acts, btns, marked = o["review"]
+        for part in ("GoalShip the Christmas event by 12-24.", "Progress1 of 6 done", "Last activity", "Open items2", "Open onecoder", "Helper's open onehelper"):
+            self.assertIn(part, text)
+        self.assertEqual((acts, btns, marked), (["Open project", "Dismiss"], ["Do now", "Do now"], ["Helper's open one"]))
+        self.assertEqual(o["device"], [["Review"], ["Open project"], []])  # a paired device reads it
+        self.assertEqual(got["calls"], [["POST", "/api/projects/p1/stuck/dismiss", {}], ["POST", "/api/agents/a1/backlog/b1/do-now", {}]])
 
     def test_backlog_items_in_the_inbox(self):
         got = self.run_js(self.BACKLOG_PRELUDE + """

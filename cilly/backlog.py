@@ -30,8 +30,11 @@ def _hex8(v) -> str | None:
 
 
 def _state(n: dict) -> dict:
-    """An item's state, and the task and agent it was sent to."""
-    return {"state": n.get("state") if n.get("state") in STATES else "open", "task": _hex8(n.get("task")), "agent_id": _hex8(n.get("agent_id"))}
+    """An item's state, the task and agent it was sent to, when its state last changed, and how often
+    it went from doing back to open."""
+    b = n.get("bounces")
+    return {"state": n.get("state") if n.get("state") in STATES else "open", "task": _hex8(n.get("task")), "agent_id": _hex8(n.get("agent_id")),
+            "changed": str(n.get("changed") or n.get("created") or "")[:40], "bounces": b if type(b) is int and 0 <= b <= 1000 else 0}
 
 
 def _items(raw, limit: int, with_state: bool) -> list:
@@ -97,7 +100,8 @@ def decide(meta: dict, iid: str, approve: bool, text: str | None = None) -> None
     meta["backlog_pending"] = [x for x in pending if x["id"] != iid]
     if approve:
         # cleaned first: an edit of nothing but invisible characters keeps the suggestion's text
-        meta["backlog"].append(dict(n, text=clean_text(text, MAX_TEXT) or n["text"], created=_now(), **_state({})))
+        created = _now()
+        meta["backlog"].append(dict(n, text=clean_text(text, MAX_TEXT) or n["text"], created=created, **_state({"created": created})))
 
 
 def add(meta: dict, text: str) -> dict:
@@ -105,7 +109,8 @@ def add(meta: dict, text: str) -> dict:
     if not text:
         raise BacklogError("Write the item first.")
     _full(meta)
-    n = dict(_new(text, None), **_state({}))
+    n = _new(text, None)
+    n.update(_state(n))
     meta["backlog"].append(n)
     return n
 
@@ -114,6 +119,10 @@ def set_state(meta: dict, iid: str, state: str, task: str | None = None, agent_i
     if state not in STATES:
         raise BacklogError("bad state")
     n = _item(meta, iid)
+    if n["state"] != state:
+        n["changed"] = _now()
+        if (n["state"], state) == ("doing", "open"):
+            n["bounces"] = n.get("bounces", 0) + 1
     n.update(state=state, task=_hex8(task), agent_id=_hex8(agent_id))
     return n
 
@@ -129,12 +138,18 @@ def done_reports(meta: dict, ids: list) -> list[dict]:
     ids = {i for i in ids[:200] if _hex8(i)}
     hit = [n for n in meta.get("backlog", []) if n["id"] in ids and n["state"] in ("open", "doing")]
     for n in hit:
-        n.update(state="check", agent_id=_hex8(meta.get("id")) or n["agent_id"])
+        n.update(state="check", agent_id=_hex8(meta.get("id")) or n["agent_id"], changed=_now())
     return [dict(n) for n in hit]
 
 
 def live(meta: dict) -> list[dict]:
     return [n for n in meta.get("backlog", []) if n["state"] in ("open", "doing")]
+
+
+def progress(metas: list[dict]) -> dict:
+    """Done items of all the agents' backlogs, and all of them.  Dismissed suggestions never got in."""
+    items = [n for m in metas for n in m.get("backlog", [])]
+    return {"done": sum(n["state"] == "done" for n in items), "total": len(items)}
 
 
 def notes(meta: dict) -> str:

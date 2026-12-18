@@ -1,6 +1,6 @@
 """Projects: a reusable setup for agents that work on the same thing.
 
-A project holds instructions for CLAUDE.md, extra allowed hosts, its repositories,
+A project holds a goal and instructions for CLAUDE.md, extra allowed hosts, its repositories,
 defaults for new agents, a research agent, whether its agents keep to themselves, whether
 its coding agents may hand work to each other without your review, files every agent gets
 read-only, and notes: things worth remembering that agents suggest and you approve.
@@ -33,6 +33,7 @@ MAX_PROJECTS = 50
 MAX_INSTRUCTIONS = 20000
 MAX_NOTES = 100
 MAX_NOTE = 500
+MAX_GOAL = 300
 MAX_PENDING = 50
 MAX_FILES = 50
 MAX_FILE = 25 << 20
@@ -93,6 +94,23 @@ def clean_name(s) -> str:
     return name
 
 
+def clean_goal(s) -> str:
+    """The project's goal: one line, one or two sentences."""
+    goal = " ".join(clean_text(s, MAX_INSTRUCTIONS).split())
+    if len(goal) > MAX_GOAL:
+        raise ProjectError(f"A goal can be up to {MAX_GOAL} characters.")
+    return goal
+
+
+def _stuck(s) -> dict | None:
+    """What the stuck check raised for the project: it hasn't moved ("idle"), or an item bounced."""
+    if not isinstance(s, dict) or s.get("kind") not in ("idle", "bounce") or not clean_text(s.get("text"), MAX_NOTE):
+        return None
+    hex8 = lambda v: v if isinstance(v, str) and re.fullmatch(r"[0-9a-f]{8}", v) else None  # noqa: E731
+    return {"kind": s["kind"], "text": clean_text(s.get("text"), MAX_NOTE), "at": str(s.get("at") or "")[:40],
+            "since": str(s.get("since") or "")[:40], "item": hex8(s.get("item")), "agent": hex8(s.get("agent"))}
+
+
 def note_lines(text: str) -> list[str]:
     """Notes an agent suggested: one per line, list bullets and blank lines dropped."""
     out = []
@@ -105,12 +123,12 @@ def note_lines(text: str) -> list[str]:
 
 
 def _blank(pid: str, name: str) -> dict:
-    return {"id": pid, "name": name, "created": _now(), "instructions": "", "allow": [], "repos": [],
+    return {"id": pid, "name": name, "created": _now(), "goal": "", "instructions": "", "allow": [], "repos": [],
             "defaults": {"mode": None, "auto_stop": None, "image": None, "model": None, "effort": None, "mcp": [], "plugins": [], "skills": [], "keep_outbox": None,
                          "model_server": None, "skip_global": [], "account": None, "disk_gb": None},
             "research_agent": None, "research_auto": False, "route": None,
             "agents_private": True, "handoff_auto": False, "handoff_rounds": 0, "handoff_paused": False,
-            "notes": [], "pending": [], "seen": [], "files": []}
+            "notes": [], "pending": [], "seen": [], "files": [], "stuck": None, "stuck_until": None, "stuck_seen": []}
 
 
 def _checked(p: dict) -> dict | None:
@@ -122,6 +140,7 @@ def _checked(p: dict) -> dict | None:
     except ProjectError:
         return None
     out["created"] = str(p.get("created") or out["created"])[:40]
+    out["goal"] = " ".join(clean_text(p.get("goal"), MAX_GOAL).split())
     out["instructions"] = clean_text(p.get("instructions"), MAX_INSTRUCTIONS)
     out["allow"] = [h for h in p.get("allow") or [] if _site_ok(h)][:1000]
     out["repos"] = [r for r in p.get("repos") or [] if isinstance(r, str) and re.fullmatch(r"[\w.-]+/[\w.-]+", r)][:100]
@@ -170,6 +189,11 @@ def _checked(p: dict) -> dict | None:
                      "added": str(f.get("added") or "")[:40]}
                     for f in p.get("files") or [] if isinstance(f, dict) and isinstance(f.get("name"), str)
                     and FILE_NAME_RE.fullmatch(f["name"])][:MAX_FILES]
+    out["stuck"] = _stuck(p.get("stuck"))
+    until = p.get("stuck_until")  # Dismiss snoozes the check until then
+    out["stuck_until"] = until if isinstance(until, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", until) else None
+    # items whose bounces were raised already, as "<item id>:<bounces>"
+    out["stuck_seen"] = [k for k in p.get("stuck_seen") or [] if isinstance(k, str) and re.fullmatch(r"[0-9a-f]{8}:\d{1,4}", k)][-200:]
     return out
 
 
@@ -280,6 +304,8 @@ class ProjectStore:
                 change["name"] = name
             if "instructions" in change:
                 change["instructions"] = clean_text(change["instructions"], MAX_INSTRUCTIONS)
+            if "goal" in change:
+                change["goal"] = clean_goal(change["goal"])
             if "defaults" in change:
                 change["defaults"] = dict(p["defaults"], **change["defaults"])
             new = _checked(dict(p, **change))

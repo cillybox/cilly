@@ -450,10 +450,34 @@ def agent_limits(meta: dict) -> dict:
 PROJECT_NOTES_FILE = "project-notes.md"  # in the agent's ~/outbox/
 
 
-def project_notes(p: dict) -> str:
-    """The project's part of an agent's CLAUDE.md: your instructions, the notes you approved, its files,
-    and how to suggest a note."""
+def _short(text: str, most: int) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= most else text[:most - 3].rstrip() + "..."
+
+
+def _when(t: float, now: float) -> str:
+    """A past time in this PC's local time: "Tue 14:02" within the week, "03 Dec 14:02" before."""
+    return time.strftime("%a %H:%M" if now - t < 6 * 86400 else "%d %b %H:%M", time.localtime(t))
+
+
+def _epoch(iso) -> float:
+    """A stored time as seconds since the epoch, 0 when there's none or it doesn't parse."""
+    try:
+        return SC.parse_iso(iso)
+    except SC.ScheduleError:
+        return 0.0
+
+
+def project_notes(p: dict, progress: dict | None = None) -> str:
+    """The project's part of an agent's CLAUDE.md: its goal and how far its backlog is, your instructions,
+    the notes you approved, its files, and how to suggest a note."""
     out = [f"# Project: {p['name']} (added by cilly)", ""]
+    if p.get("goal"):
+        out += ["## Goal", "", p["goal"], ""]
+        if progress and progress["total"]:
+            last = _epoch(progress.get("last"))
+            out += [f"Progress: {progress['done']} of {progress['total']} backlog items done."
+                    + (time.strftime(" Last change: %a %d %b %H:%M UTC.", time.gmtime(last)) if last else ""), ""]
     if p["instructions"].strip():
         out += [p["instructions"].strip(), ""]
     if p["notes"]:
@@ -788,7 +812,7 @@ class App:
         pol["managed_mcp"] = {"mcpServers": self._agent_mcp(ag)}
         p = self._project_of(ag)
         if p and ag.meta.get("profile") != "research":
-            pol["claude_md"] = (pol.get("claude_md") or "").rstrip("\n") + "\n\n" + project_notes(p)
+            pol["claude_md"] = (pol.get("claude_md") or "").rstrip("\n") + "\n\n" + project_notes(p, self._project_progress(p))
         if pol.pop("vm_notes", True):
             tools = image_info(self._image_of(ag))["toolchains"] if self._image_of(ag) else []
             auto = bool(p and p["handoff_auto"]) and ag.meta.get("profile") != "research"
@@ -3535,7 +3559,25 @@ class App:
         return [a for a in list(self.manager.agents.values()) if a.meta.get("project") == pid]
 
     def _project_public(self, p: dict) -> dict:
-        return dict({k: v for k, v in p.items() if k != "seen"}, agents=[a.id for a in self._members(p["id"])])
+        return dict({k: v for k, v in p.items() if k not in ("seen", "stuck_seen")}, agents=[a.id for a in self._members(p["id"])])
+
+    def _coder_metas(self, pid: str) -> list[dict]:
+        """A project's coding agents' backlogs and when their tasks ended, for its progress and the stuck check."""
+        out = []
+        for a in self._members(pid):
+            if a.meta.get("profile") != "research":
+                with a.lock:
+                    out.append({"id": a.id, "backlog": [dict(n) for n in a.meta.get("backlog", [])],
+                                "tasks": [{"finished": t.get("finished")} for t in a.meta.get("tasks", [])]})
+        return out
+
+    def _project_progress(self, p: dict, metas: list | None = None) -> dict:
+        """Done backlog items of all, and when an item last changed state or a task last ended (last, ISO)."""
+        metas = self._coder_metas(p["id"]) if metas is None else metas
+        times = [n.get("changed") or n["created"] for m in metas for n in m.get("backlog", [])]
+        times += [t["finished"] for m in metas for t in m.get("tasks", []) if isinstance(t.get("finished"), str)]
+        last = max(times + [p["created"]], key=_epoch)
+        return dict(BL.progress(metas), last=last)
 
     def _groups_to_projects(self) -> None:
         """Sidebar groups became projects: each group turns into a project with nothing set yet."""
@@ -3601,6 +3643,10 @@ class App:
             change["name"] = body["name"]
         if "instructions" in body:
             change["instructions"] = str(body["instructions"] or "")
+        if "goal" in body:
+            if not isinstance(body["goal"], (str, type(None))):
+                raise ApiError("goal must be text")
+            change["goal"] = body["goal"] or ""
         if "allow_text" in body:
             hosts, skipped = parse_host_list(str(body["allow_text"] or "")[:200_000])
             if len(hosts) > 1000:
@@ -4011,12 +4057,85 @@ class App:
     def schedule_loop(self) -> None:
         while True:
             time.sleep(self.SCHEDULE_TICK)
-            for tick in (self.schedule_tick, self.checkin_tick):
+            for tick in (self.schedule_tick, self.checkin_tick, self.stuck_tick):
                 try:
                     tick()
                 except Exception:  # noqa: BLE001 - never let one bad check end the loop
                     traceback.print_exc()
             threading.Thread(target=self.oauth_tick, daemon=True).start()  # it may wait on a provider
+
+    STUCK_EVERY = 1800  # seconds between stuck checks
+    _stuck_checked = 0.0
+
+    def stuck_tick(self, now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        if now - self._stuck_checked >= self.STUCK_EVERY:
+            self._stuck_checked = now
+            self.check_stuck(now)
+
+    def check_stuck(self, now: float | None = None) -> None:
+        """Raises a project's hand in the inbox when, for projects.stuck_hours, no backlog item changed state,
+        no task ended and nothing runs or waits for you while items are open, or when an item went from
+        doing back to open twice.  One at a time per project.  It clears once something moves."""
+        now = time.time() if now is None else now
+        hours = self.cfg()["projects"]["stuck_hours"]
+        waiting = {it["agent"] for it in self._inbox_items()}
+        for p in self.projects.list():
+            metas = self._coder_metas(p["id"])
+            prog = self._project_progress(p, metas)
+            stuck = p["stuck"]
+            if stuck and (not hours or _epoch(prog["last"]) > _epoch(stuck["since"])):
+                self.projects.update(p["id"], stuck=None)
+                stuck = None
+            if not hours or stuck or now < _epoch(p["stuck_until"]) or not (p["goal"] or prog["total"]):
+                continue
+            items = [(m["id"], n) for m in metas for n in m.get("backlog", [])]
+            bounced = next(((aid, n) for aid, n in items if n["state"] == "open" and n.get("bounces", 0) >= 2
+                            and f"{n['id']}:{n['bounces']}" not in p["stuck_seen"]), None)
+            if bounced:
+                aid, n = bounced
+                times = "twice" if n["bounces"] == 2 else f"{n['bounces']} times"
+                text = f'"{_short(n["text"], 80)}" bounced {times}: its tasks failed or were stopped'
+                self.projects.update(p["id"], stuck={"kind": "bounce", "text": text, "at": SC.iso(now), "since": prog["last"], "item": n["id"], "agent": aid},
+                                     stuck_seen=p["stuck_seen"] + [f"{n['id']}:{n['bounces']}"])
+                continue
+            open_items = [n for _, n in items if n["state"] == "open"]
+            last = _epoch(prog["last"])
+            busy = any(m["id"] in waiting or self._is_running(m["id"]) for m in metas)
+            if not open_items or busy or now - last < hours * 3600:
+                continue
+            text = (f"{p['name']} hasn't moved for {int((now - last) // 3600)} h: {len(open_items)} open item{'s' if len(open_items) != 1 else ''}, "
+                    f"nothing done or started since {_when(last, now)}")
+            self.projects.update(p["id"], stuck={"kind": "idle", "text": text, "at": SC.iso(now), "since": prog["last"]})
+
+    def _is_running(self, aid: str) -> bool:
+        ag = self.manager.agents.get(aid)
+        return bool(ag) and agent_status({**ag.meta, "running": ag.running, "queue": ag.queue}, 0)["key"] == "running"
+
+    def api_project_stuck_dismiss(self, pid: str, now: float | None = None) -> dict:
+        """Dismiss snoozes the stuck check for the project, for as long as it waits before it raises one."""
+        self._project(pid)
+        now = time.time() if now is None else now
+        p = self.projects.update(pid, stuck=None, stuck_until=SC.iso(now + self.cfg()["projects"]["stuck_hours"] * 3600))
+        return self._project_public(p)
+
+    def _stuck_items(self) -> list[dict]:
+        """A stuck project in the inbox, with what its review page shows.  Hidden at once when something moved."""
+        items = []
+        for p in self.projects.list():
+            st = p["stuck"]
+            if not st:
+                continue
+            metas = self._coder_metas(p["id"])
+            prog = self._project_progress(p, metas)
+            if _epoch(prog["last"]) > _epoch(st["since"]):
+                continue
+            items.append({"kind": "stuck", "key": f"stuck:{p['id']}", "id": p["id"], "agent": None, "project": p["id"],
+                          "project_name": p["name"], "created": st["at"], "text": st["text"], "reason": st["kind"], "item": st["item"],
+                          "goal": p["goal"], "progress": {"done": prog["done"], "total": prog["total"]}, "last": prog["last"],
+                          "open": [{"agent": m["id"], "id": n["id"], "text": n["text"]} for m in metas for n in m.get("backlog", [])
+                                   if n["state"] == "open"][:100]})
+        return items
 
     def checkin_tick(self, now: float | None = None) -> None:
         """Check in after: each busy agent with a check-in set gets its note when one is due.  On its own
@@ -4392,7 +4511,7 @@ class App:
         """Everything waiting on you, across agents: research requests to approve,
         blocked hosts to allow or deny, findings to forward.  Read-only.  Devices that ask
         to pair are only for the owner: a paired device never sees their codes."""
-        items = self._inbox_items() + self._handoffs_sent_without_review()
+        items = self._inbox_items() + self._handoffs_sent_without_review() + self._stuck_items()
         if owner:
             items += [{"kind": "device", "key": f"dev:{d['id']}", "id": d["id"], "agent": None, "name": d["name"],
                        "code": d["code"], "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(d["created"]))}
@@ -5642,6 +5761,9 @@ def make_handler(app: App):
                     res = app.api_project_create(self._body())
                 elif (m := re.fullmatch(r"/api/projects/([0-9a-f]{8})", p)) and method == "POST":
                     res = app.api_project_update(m.group(1), self._body())
+                elif (m := re.fullmatch(r"/api/projects/([0-9a-f]{8})/stuck/dismiss", p)) and method == "POST":
+                    self._body()
+                    res = app.api_project_stuck_dismiss(m.group(1))
                 elif (m := re.fullmatch(r"/api/projects/([0-9a-f]{8})/delete", p)) and method == "POST":
                     res = app.api_project_delete(m.group(1))
                 elif (m := re.fullmatch(r"/api/projects/([0-9a-f]{8})/files", p)) and method == "POST":

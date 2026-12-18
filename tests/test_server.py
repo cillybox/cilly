@@ -1156,6 +1156,141 @@ class ServerTests(unittest.TestCase):
                 if a.id in mgr.agents:
                     mgr.delete(a.id)
 
+    def stuck_project(self):
+        """A project with a goal and two coding agents, one with two open items: cleaned up after the test."""
+        from cilly import backlog as BL
+        p = self.app.api_project_update(self.app.api_project_create({"name": "Stuckville"})["id"], {"goal": "Ship the Christmas event by 12-24."})
+        mk = lambda name: self.app.manager.create(name=name, mode="persistent", repo=None, agent="claude", cpus=1, memory_mb=1024,  # noqa: E731
+                                                  auto_stop=False, branch_prefix="agent/")
+        a, b = mk("planner"), mk("builder")
+        for x in (a, b):
+            x.set(project=p["id"])
+        with a.lock:
+            ids = [BL.add(a.meta, t)["id"] for t in ("Draw the map.", "Light the lanterns.", "Hang the signs.")]
+            BL.set_state(a.meta, ids[2], "done")
+            a.save_meta()
+
+        def cleanup():
+            for x in (a, b):
+                self.app.manager.delete(x.id)
+            self.app.api_project_delete(p["id"])
+        self.addCleanup(cleanup)
+        return p["id"], a, b, ids
+
+    def stuck_items(self, pid):
+        return [it for it in self.app.api_inbox({})["items"] if it["kind"] == "stuck" and it["project"] == pid]
+
+    def test_a_goal_is_set_checked_and_in_the_notes_with_the_progress(self):
+        from cilly.server import ApiError
+        pid, a, b, _ = self.stuck_project()
+        for bad in (123, ["x"], "x" * 301):
+            with self.assertRaises(ApiError, msg=repr(bad)):
+                self.app.api_project_update(pid, {"goal": bad})
+        self.assertEqual(self.app.projects.get(pid)["goal"], "Ship the Christmas event by 12-24.")
+        md = self.app.policy_for(b)["claude_md"]
+        self.assertIn("# Project: Stuckville (added by cilly)\n\n## Goal\n\nShip the Christmas event by 12-24.\n\n"
+                      "Progress: 1 of 3 backlog items done. Last change: ", md)
+        self.assertLess(md.index("## Goal"), md.index("## Suggesting a note"))
+        self.assertEqual(self.app.api_project_update(pid, {"goal": None})["goal"], "")
+        self.assertNotIn("## Goal", self.app.policy_for(b)["claude_md"])
+
+    def test_a_project_that_hasnt_moved_is_stuck_until_something_moves(self):
+        from cilly import backlog as BL
+        pid, a, b, ids = self.stuck_project()
+        later = time.time() + 26 * 3600
+        self.app.check_stuck(time.time() + 23 * 3600)
+        self.assertEqual(self.stuck_items(pid), [])  # not for long enough yet
+        b.set(state="busy")
+        self.app.check_stuck(later)
+        self.assertEqual(self.stuck_items(pid), [])  # an agent runs
+        b.set(state="stopped")
+        with a.lock:
+            a.meta["backlog_pending"] = [{"id": "5e55e55e", "text": "Add snow.", "created": "", "agent": a.id}]
+        self.app.check_stuck(later)
+        self.assertEqual(self.stuck_items(pid), [])  # one waits for you
+        with a.lock:
+            a.meta["backlog_pending"] = []
+        self.app.check_stuck(later)
+        [it] = self.stuck_items(pid)
+        self.assertRegex(it["text"], r"^Stuckville hasn't moved for 2[56] h: 2 open items, nothing done or started since \w{3} \d\d:\d\d$")
+        self.assertEqual((it["key"], it["agent"], it["reason"], it["goal"], it["progress"]),
+                         (f"stuck:{pid}", None, "idle", "Ship the Christmas event by 12-24.", {"done": 1, "total": 3}))
+        self.assertEqual([(o["agent"], o["text"]) for o in it["open"]], [(a.id, "Draw the map."), (a.id, "Light the lanterns.")])
+        self.assertTrue(it["last"])
+        self.app.check_stuck(later + 3600)
+        self.assertEqual(len(self.stuck_items(pid)), 1)  # one at a time
+        with a.lock, mock.patch.object(BL, "_now", lambda: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(later))):
+            BL.set_state(a.meta, ids[0], "done")
+        self.assertEqual(self.stuck_items(pid), [])  # gone as soon as something moved
+        self.app.check_stuck(later)
+        self.assertIsNone(self.app.projects.get(pid)["stuck"])
+
+    def test_a_finished_task_counts_as_movement(self):
+        pid, a, b, _ = self.stuck_project()
+        self.app.check_stuck(time.time() + 25 * 3600)
+        self.assertEqual(len(self.stuck_items(pid)), 1)
+        with b.lock:
+            b.meta.setdefault("tasks", []).append({"id": "7a5c7a5c", "state": "done", "finished": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3600))})
+        self.assertEqual(self.stuck_items(pid), [])
+
+    def test_dismissing_a_stuck_project_snoozes_the_check(self):
+        pid, a, b, _ = self.stuck_project()
+        now = time.time()
+        self.app.check_stuck(now + 25 * 3600)
+        st, _, _ = self.req("POST", f"/api/projects/{pid}/stuck/dismiss", {}, headers=self.auth())
+        self.assertEqual(st, 200)
+        self.assertEqual(self.stuck_items(pid), [])
+        self.app.check_stuck(now + 25 * 3600)
+        self.app.api_project_stuck_dismiss(pid, now + 25 * 3600)
+        self.app.check_stuck(now + 30 * 3600)
+        self.assertEqual(self.stuck_items(pid), [])  # snoozed for another 24 h from when you dismissed it
+        self.app.check_stuck(now + 49 * 3600)
+        self.assertEqual(len(self.stuck_items(pid)), 1)
+        dev, _ = self.paired_device("Stuck phone")
+        st, _, _ = self.req("POST", f"/api/projects/{pid}/stuck/dismiss", {}, headers=dev)
+        self.assertEqual(st, 403)  # the owner's
+
+    def test_the_stuck_check_runs_every_30_minutes_and_can_be_turned_off(self):
+        pid, a, b, _ = self.stuck_project()
+        now = time.time() + 25 * 3600
+        with mock.patch.object(self.app, "check_stuck") as check:
+            self.app._stuck_checked = 0.0
+            self.app.stuck_tick(now)
+            self.app.stuck_tick(now + 1799)
+            self.app.stuck_tick(now + 1800)
+        self.assertEqual(check.call_count, 2)
+        self.app.check_stuck(now)
+        self.assertEqual(len(self.stuck_items(pid)), 1)
+        cfg = json.loads(json.dumps(self.app.cfg()))
+        cfg["projects"]["stuck_hours"] = 0
+        with mock.patch.object(self.app, "cfg", lambda: cfg):
+            self.app.check_stuck(now)
+            self.assertIsNone(self.app.projects.get(pid)["stuck"])  # off: cleared, and never raised
+            self.app.check_stuck(now + 100 * 3600)
+        self.assertEqual(self.stuck_items(pid), [])
+
+    def test_an_item_that_bounced_twice_is_raised_once(self):
+        from cilly import backlog as BL
+        pid, a, b, ids = self.stuck_project()
+        b.set(state="busy")  # the rule holds while agents run
+        with a.lock:
+            for _ in range(2):
+                BL.set_state(a.meta, ids[1], "doing", task="feedf00d", agent_id=a.id)
+                BL.set_state(a.meta, ids[1], "open")
+        self.app.check_stuck()
+        [it] = self.stuck_items(pid)
+        self.assertEqual((it["reason"], it["item"], it["text"]), ("bounce", ids[1], '"Light the lanterns." bounced twice: its tasks failed or were stopped'))
+        self.app.api_project_stuck_dismiss(pid)
+        self.app.api_project_update(pid, {"goal": "Ship it."})
+        self.app.projects.update(pid, stuck_until=None)
+        self.app.check_stuck()
+        self.assertEqual(self.stuck_items(pid), [])  # the same bounces aren't raised again
+        with a.lock:
+            BL.set_state(a.meta, ids[1], "doing", task="feedf00d", agent_id=a.id)
+            BL.set_state(a.meta, ids[1], "open")
+        self.app.check_stuck()
+        self.assertIn("bounced 3 times", self.stuck_items(pid)[0]["text"])
+
     def test_the_notes_name_the_other_coding_agents_for_handoffs(self):
         from cilly.server import vm_notes
         self.assertNotIn("other coding agents", vm_notes({"repo": None}))

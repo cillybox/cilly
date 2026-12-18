@@ -44,6 +44,46 @@ class ProjectStoreTests(unittest.TestCase):
         self.assertEqual((p[0]["defaults"]["mode"], p[0]["defaults"]["model"], p[0]["defaults"]["image"]), (None, "opus", None))
         self.assertEqual([f["name"] for f in p[0]["files"]], ["guide.md"])
 
+    def test_a_goal_is_one_line_of_up_to_300_characters(self):
+        pid = self.store.create("Lantern")["id"]
+        self.assertEqual(self.store.get(pid)["goal"], "")
+        p = self.store.update(pid, goal="  Ship the Christmas event\nby 12-24.\u202e\x1b[31m ")
+        self.assertEqual(p["goal"], "Ship the Christmas event by 12-24.")
+        with self.assertRaisesRegex(ProjectError, "up to 300"):
+            self.store.update(pid, goal="x" * 301)
+        self.assertEqual(self.store.update(pid, goal="y" * 300)["goal"], "y" * 300)
+        self.assertEqual(self.store.update(pid, goal="")["goal"], "")
+        with open(self.path) as f:
+            raw = json.load(f)
+        raw["projects"][0]["goal"] = "z" * 500  # edited by hand
+        with open(self.path, "w") as f:
+            json.dump(raw, f)
+        self.assertEqual(ProjectStore(self.path, "").get(pid)["goal"], "z" * 300)
+
+    def test_the_stuck_state_is_checked(self):
+        pid = self.store.create("Lantern")["id"]
+        self.assertEqual({k: self.store.get(pid)[k] for k in ("stuck", "stuck_until", "stuck_seen")},
+                         {"stuck": None, "stuck_until": None, "stuck_seen": []})
+        good = {"kind": "bounce", "text": "Draw the map. bounced twice", "at": "2026-12-18T10:00:00Z", "since": "2026-12-17T10:00:00Z",
+                "item": "0000abcd", "agent": "../x"}
+        p = self.store.update(pid, stuck=good, stuck_until="2026-12-19T10:00:00Z", stuck_seen=["0000abcd:2", "bad", "0000abcd:x"])
+        self.assertEqual((p["stuck"], p["stuck_until"], p["stuck_seen"]), (dict(good, agent=None), "2026-12-19T10:00:00Z", ["0000abcd:2"]))
+        for bad in ({"kind": "other", "text": "x"}, {"kind": "idle", "text": ""}, "stuck", 1):
+            self.assertIsNone(self.store.update(pid, stuck=bad)["stuck"], bad)
+        self.assertIsNone(self.store.update(pid, stuck_until="tomorrow")["stuck_until"])
+
+    def test_the_goal_and_progress_in_claude_md(self):
+        from cilly.server import project_notes
+        pid = self.store.create("Lantern")["id"]
+        md = project_notes(self.store.get(pid), {"done": 12, "total": 26, "last": "2026-12-15T14:02:00Z"})
+        self.assertNotIn("Goal", md)  # without a goal, no part for it
+        p = self.store.update(pid, goal="Ship the Christmas event by 12-24.", instructions="Use pnpm.")
+        md = project_notes(p, {"done": 12, "total": 26, "last": "2026-12-15T14:02:00Z"})
+        self.assertIn("# Project: Lantern (added by cilly)\n\n## Goal\n\nShip the Christmas event by 12-24.\n\n"
+                      "Progress: 12 of 26 backlog items done. Last change: Tue 15 Dec 14:02 UTC.\n\nUse pnpm.", md)
+        self.assertIn("## Goal\n\nShip the Christmas event by 12-24.\n\nUse pnpm.", project_notes(p, {"done": 0, "total": 0, "last": None}))
+        self.assertIn("## Goal\n\nShip the Christmas event by 12-24.\n\nUse pnpm.", project_notes(p))
+
     def test_handoffs_without_review_are_off_unless_set_to_true(self):
         pid = self.store.create("Lantern")["id"]
         self.assertEqual({k: self.store.get(pid)[k] for k in ("handoff_auto", "handoff_rounds", "handoff_paused")},

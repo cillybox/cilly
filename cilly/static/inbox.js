@@ -9,11 +9,12 @@ const INBOX = { items: [], count: 0, loaded: false, filter: "" };
 const DONE_TAG = ["Sent without review", "ok"];
 const KIND = { questions: ["Questions", "accent"], review: ["Review", "accent"], research: ["Research request", "accent"], network: ["Network", "err"], findings: ["Findings", "warn"],
   note: ["Project note", "ok"], backlog: ["Backlog", "ok"], device: ["Device", "lavender"], schedule: ["Follow-up", "accent"],
-  handoff: ["Handoff", "accent"], new_agent: ["New agent", "lavender"] };
+  handoff: ["Handoff", "accent"], new_agent: ["New agent", "lavender"], stuck: ["Stuck", "warn"] };
 // Who an item is from, for the line above its title
 function itemFrom(it) {
   if (it.kind === "device") return "A new device";
   if (it.kind === "note") return `${it.agent ? agentName(it.agent) : "An agent"} · ${it.project_name}`;
+  if (it.kind === "stuck") return it.project_name;
   return agentName(it.agent);
 }
 // The filter: everything, or one project's items (the chips only show projects that have some)
@@ -91,6 +92,7 @@ function itemSummary(it) {
   if (it.kind === "handoff" && it.done) return it.reply_to ? `Its answer to handoff ${it.reply_to}.` : it.why;
   if (it.kind === "handoff") return it.reply_to ? `Its answer to handoff ${it.reply_to}. Text from an agent, so check what it says.` : it.why;
   if (it.kind === "new_agent") return it.why;
+  if (it.kind === "stuck") return [it.goal ? `Goal: ${it.goal}` : "", it.progress.total ? `${it.progress.done} of ${it.progress.total} done` : ""].filter(Boolean).join(" · ");
   const ra = it.research_agent ? agentName(it.research_agent) : null;
   return `${agentName(it.agent)} wants to ask ${ra || "a research agent"} a web question${it.error ? `. The last try failed with ${it.error}` : ""}`;
 }
@@ -143,6 +145,7 @@ function inboxCard(it) {
   else if (it.kind === "handoff" && it.done) acts = [btn("Dismiss", () => decideHandoff(it, false)), btn("View", open)];
   else if (it.kind === "handoff") acts = [btn("Dismiss", () => decideHandoff(it, false)), btn("Review", open, true)];  // sent from the review page
   else if (it.kind === "new_agent") acts = isOwner() ? [btn("Dismiss", () => decideNewAgent(it, false)), btn("Review", open, true)] : [btn("Review", open)];  // created from the review page
+  else if (it.kind === "stuck") acts = isOwner() ? [btn("Dismiss", () => dismissStuck(it)), btn("Review", open, true)] : [btn("Review", open)];
   else acts = [btn("Dismiss", () => dismissFindings(it)), btn("Review", open, true)];  // forwarding is on the review page
   const card = el("div", { class: isPhone() ? "m-card" : "inbox-item", role: "button", tabindex: 0, onclick: open },
     el("div", { class: "row nowrap small" }, el("span", { class: "tag " + cls }, label), el("span", { class: "muted ellipsis grow" }, itemFrom(it)),
@@ -184,6 +187,8 @@ const decideHandoff = (it, yes, to) => act(() => api("POST", `/api/agents/${it.a
 // only the owner may create or dismiss it (a paired device only reads it)
 const decideNewAgent = (it, yes, body) => act(() => api("POST", `/api/agents/${it.agent}/new-agents/${it.id}/${yes ? "create" : "dismiss"}`, body || {}),
   yes ? `Created ${body?.name || it.name}` : "New agent dismissed");
+// the check waits as long again before it says so
+const dismissStuck = (it) => act(() => api("POST", `/api/projects/${it.project}/stuck/dismiss`, {}), "Dismissed");
 const dismissFindings = (it) => act(() => api("POST", `/api/agents/${it.agent}/deliveries/${it.id}/dismiss`, {}), "Findings dismissed");
 async function allowHost(it, host, scope) {
   if (scope === "global" && !(await confirmModal(`Allow ${host} for all coding agents?`, "It's added to the global egress allowlist.", "Allow everywhere"))) return false;
@@ -216,7 +221,7 @@ VIEWS.review = {
     const [label, cls] = it.done ? DONE_TAG : KIND[it.kind];
     const parts = [back,
       el("div", { class: "row" }, el("span", { class: "tag " + cls }, label), el("span", { class: "muted" }, `from ${it.kind === "device" ? "a new device" : itemFrom(it)}, ${ago(it.created)}`)),
-      el("h1", { class: "review-title" }, itemTitle(it)), el("div", { class: "muted pretty" }, itemSummary(it))];
+      el("h1", { class: "review-title" }, itemTitle(it)), it.kind === "stuck" ? "" : el("div", { class: "muted pretty" }, itemSummary(it))];  // a stuck one shows its parts below
     let actions;
     if (it.kind === "research") actions = reviewResearch(it, parts);
     else if (it.kind === "network") actions = reviewNetwork(it, parts);
@@ -226,6 +231,7 @@ VIEWS.review = {
     else if (it.kind === "schedule") actions = reviewSchedule(it, parts);
     else if (it.kind === "handoff") actions = reviewHandoff(it, parts);
     else if (it.kind === "new_agent") actions = reviewNewAgent(it, parts);
+    else if (it.kind === "stuck") actions = reviewStuck(it, parts);
     else actions = reviewFindings(it, parts);
     const ctxAgent = it.kind === "findings" ? it.for_agent : it.agent;
     if (ctxAgent && agentById(ctxAgent)) parts.push(contextCard(ctxAgent));
@@ -292,6 +298,26 @@ function reviewBacklog(it, parts) {
     el("button", { class: "btn accent", onclick: async () => done(await decideBacklog(it, true)) }, "Confirm")];
   return [el("button", { class: "btn", onclick: async () => done(await decideBacklog(it, false)) }, "Dismiss"),
     el("button", { class: "btn accent", onclick: async () => done(await decideBacklog(it, true, t.value.trim() !== it.text.trim() ? t.value : null)) }, "Add to backlog")];
+}
+// What the project is for, how far it is, when something last moved, and its open items to send now
+function reviewStuck(it, parts) {
+  const owner = isOwner();
+  const row = (o) => {
+    const a = agentById(o.agent);
+    return el("div", { class: "note-row backlog-row" + (o.id === it.item ? " stuck-item" : "") },
+      el("div", { class: "grow stack0" }, el("span", { class: "pretty" }, o.text), el("span", { class: "small muted" }, a ? a.name : "")),
+      owner && a ? doNowButton(a, { id: o.id, text: o.text, state: "open" }) : "");
+  };
+  parts.push(
+    el("div", { class: "kv-grid review-kv" },
+      el("span", { class: "muted" }, "Goal"), it.goal ? el("span", { class: "pretty" }, it.goal) : el("span", { class: "muted" }, "Not set"),
+      el("span", { class: "muted" }, "Progress"), it.progress.total ? progressMeter(it.progress) : el("span", { class: "muted" }, "No backlog items"),
+      el("span", { class: "muted" }, "Last activity"), el("span", {}, ago(it.last))),
+    el("div", { class: "card flush" }, el("div", { class: "card-head" }, el("span", { class: "title grow" }, "Open items"), el("span", { class: "muted" }, String(it.open.length))),
+      ...(it.open.length ? paged(`stuck:${it.project}`, it.open, row, { wrap: (b) => el("div", { class: "note-row" }, b) }) : [el("div", { class: "note-row muted" }, "Nothing open.")])));
+  const openProject = el("button", { class: "btn", onclick: () => go("project", { projectId: it.project }) }, "Open project");
+  if (!owner) return [openProject];
+  return [openProject, el("button", { class: "btn accent", onclick: async () => done(await dismissStuck(it)) }, "Dismiss")];
 }
 function reviewSchedule(it, parts) {
   const t = el("textarea", { class: "editor", rows: Math.min(12, Math.max(3, it.text.split("\n").length + 1)), value: it.text, "aria-label": "Message", maxlength: 4000 });

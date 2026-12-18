@@ -68,6 +68,7 @@ function projectHeader(p, members, prs) {
   const add = el("button", { class: "btn small" + (phone ? " wide-add" : ""), onclick: () => { NEW.project = p.id; NEW.applied = null; go("new"); } }, "+ New agent here");
   const card = el("div", { class: "card proj-headcard" },
     el("div", { class: "row nowrap ph-top" }, el("div", { class: "grow ph-title" }, title), phone ? "" : add, owner ? projectMenu(p, title) : ""),
+    projectGoalRow(p),
     projectSummary(p, members, prs),
     members.length ? el("div", { class: "pa-list", id: "proj-agents" }, ...members.map(projectAgentRow))
       : el("span", { class: "muted small" }, "No agents yet. Move one here from its ⋮ menu, or create one here."),
@@ -209,6 +210,39 @@ function projectTitle(p) {
     updateProject(p.id, { name }, `Renamed to ${name}`).then((r) => { if (!r) field.value = p.name; });
   });
   return field;
+}
+// The goal is a field like the name, and next to it how much of the backlog is done
+function projectGoalRow(p) {
+  const goal = isOwner() ? projectGoal(p) : p.goal ? el("span", { class: "ph-goal-text pretty" }, "Goal: " + p.goal) : "";
+  const prog = backlogProgress(projectCoders(p));
+  if (!goal && !prog.total) return "";
+  return el("div", { class: "row ph-goal" }, el("div", { class: "grow row nowrap ph-goal-main" }, goal), prog.total ? progressMeter(prog) : "");
+}
+function projectGoal(p) {
+  const field = el("input", { class: "goal-field", value: p.goal || "", maxlength: 300, placeholder: "Set a goal", title: "Click to change the goal",
+    "aria-label": "Project goal" });
+  let cancel = false;
+  field.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); field.blur(); }
+    else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); cancel = true; field.blur(); }
+  });
+  field.addEventListener("blur", () => {
+    const goal = field.value.trim();
+    if (cancel || goal === (p.goal || "")) { field.value = p.goal || ""; cancel = false; return; }
+    updateProject(p.id, { goal }, goal ? "Goal saved" : "Goal removed").then((r) => { if (!r) field.value = p.goal || ""; });
+  });
+  return [p.goal ? el("span", { class: "muted ph-goal-label" }, "Goal:") : "", field];
+}
+// Done items of all, over the agents' backlogs
+function backlogProgress(agents) {
+  const items = agents.flatMap((a) => a.backlog || []);
+  return { done: items.filter((n) => n.state === "done").length, total: items.length };
+}
+function progressMeter({ done, total }) {
+  const fill = el("span", { class: "prog-fill" });
+  fill.style.width = Math.round((100 * done) / total) + "%";
+  return el("span", { class: "row nowrap prog" }, el("span", { class: "prog-bar", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": String(total),
+    "aria-valuenow": String(done), "aria-label": "Backlog done" }, fill), el("span", { class: "small muted" }, `${done} of ${total} done`));
 }
 // Each part of a project: a section of the page on the PC, its own screen on a phone
 function projectParts(p, drafts) {
@@ -467,7 +501,8 @@ function backlogOverview(p, owner, all) {
     el("div", { class: "grow stack0" }, el("span", { class: "pretty" + (n.state === "done" ? " muted" : "") }, n.text), meta(a, n) ? el("span", { class: "small muted" }, meta(a, n)) : ""),
     owner && n.state === "open" ? doNowButton(a, n) : "");
   return groups.map(([a, xs]) => el("div", { class: "stack tight" },
-    el("div", { class: "row nowrap" }, el("strong", { class: "grow ellipsis" }, a.name),
+    el("div", { class: "row nowrap" }, el("strong", { class: all ? "ellipsis" : "grow ellipsis" }, a.name),
+      all ? el("span", { class: "grow small muted" }, `${backlogProgress([a]).done} of ${xs.length} done`) : "",
       el("button", { class: "link", onclick: () => go("agent", { agentId: a.id, tab: "backlog" }) }, "Open backlog")),
     el("div", { class: "card flush" }, ...paged(`backlog:${p.id}:${a.id}${all ? ":all" : ""}`, xs, (n) => row(a, n), { wrap: more }))));
 }

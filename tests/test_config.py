@@ -134,6 +134,20 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             C.validate(c)
 
+    def test_the_stuck_check_waits_24_hours_unless_set(self):
+        self.assertEqual(C.DEFAULT_CONFIG["projects"]["stuck_hours"], 24)
+        c = self.cfg()
+        for ok in (0, 1, 720):
+            c["projects"]["stuck_hours"] = ok
+            C.validate(c)
+        for bad in (-1, 721, 1.5, "24", True, None):
+            c["projects"]["stuck_hours"] = bad
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                C.validate(c)
+        c["projects"] = []
+        with self.assertRaises(ValueError):
+            C.validate(c)
+
     def test_only_port_443_by_default(self):
         self.assertEqual(C.DEFAULT_CONFIG["egress"]["ports"], [443])
 

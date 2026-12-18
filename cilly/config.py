@@ -316,6 +316,8 @@ DEFAULT_CONFIG: dict = {
     "owner": {"share_timezone": False},
     # Messages to agents at set times (schedules.py), changed from Settings → Schedules
     "schedules": [],
+    # The inbox says a project is stuck when nothing moved for so many hours (0 is off)
+    "projects": {"stuck_hours": 24},
 }
 
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
@@ -821,6 +823,9 @@ def validate(cfg: dict) -> None:
         raise ValueError("attachments.max_file_bytes is at most 100 MiB")
     if not isinstance(cfg.get("owner"), dict) or not isinstance(cfg["owner"].get("share_timezone"), bool):
         raise ValueError("owner.share_timezone must be true or false")
+    sh = cfg["projects"].get("stuck_hours") if isinstance(cfg.get("projects"), dict) else None
+    if type(sh) is not int or not 0 <= sh <= 720:
+        raise ValueError("projects.stuck_hours must be 0 to 720 (0 is off)")
     if not isinstance(vm.get("nested_virt"), bool):
         raise ValueError("vm.nested_virt must be true or false")
     rh = cfg.get("remote_hosts", [])

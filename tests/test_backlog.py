@@ -94,6 +94,41 @@ class BacklogTests(unittest.TestCase):
         BL.clean(many)
         self.assertEqual((len(many["backlog"]), many["backlog"][0]["text"], many["backlog_pending"], many["backlog_seen"]), (200, "n50", [], []))
 
+    def test_a_state_change_is_dated_and_a_bounce_counted(self):
+        from unittest import mock
+        iid = self.add("Fix the login timeout.")
+        n = self.meta["backlog"][0]
+        self.assertEqual((n["changed"], n["bounces"]), (n["created"], 0))
+        with mock.patch.object(BL, "_now", lambda: "2026-12-20T10:00:00Z"):
+            BL.set_state(self.meta, iid, "doing", task="feedf00d", agent_id=AID)
+            self.assertEqual(n["changed"], "2026-12-20T10:00:00Z")
+        with mock.patch.object(BL, "_now", lambda: "2026-12-21T10:00:00Z"):
+            BL.set_state(self.meta, iid, "doing", task="feedf00d", agent_id=AID)
+            self.assertEqual(n["changed"], "2026-12-20T10:00:00Z")  # the same state isn't a change
+            BL.set_state(self.meta, iid, "open")
+            BL.set_state(self.meta, iid, "doing", task="feedf00d", agent_id=AID)
+            BL.done_reports(self.meta, [iid])
+            BL.set_state(self.meta, iid, "open")  # from check, not doing: no bounce
+        self.assertEqual((n["changed"], n["bounces"]), ("2026-12-21T10:00:00Z", 1))
+        meta = {"backlog": [{"id": "00000001", "text": "old", "created": "2026-01-01T00:00:00Z", "bounces": -3},
+                            {"id": "00000002", "text": "two", "changed": "2026-02-01T00:00:00Z", "bounces": 2}]}
+        BL.clean(meta)
+        self.assertEqual([(n["changed"], n["bounces"]) for n in meta["backlog"]], [("2026-01-01T00:00:00Z", 0), ("2026-02-01T00:00:00Z", 2)])
+
+    def test_progress_counts_done_items_of_all(self):
+        a, b = {"id": AID}, {"id": "bcde2345"}
+        for t in ("one", "two", "three", "four"):
+            BL.add(a, t)
+        BL.add(b, "five")
+        BL.propose(b, ["a suggestion"])  # not on the backlog until you add it
+        BL.set_state(a, a["backlog"][0]["id"], "done")
+        BL.set_state(a, a["backlog"][1]["id"], "doing")
+        BL.done_reports(a, [a["backlog"][2]["id"]])  # says done, not confirmed
+        BL.set_state(b, b["backlog"][0]["id"], "done")
+        self.assertEqual(BL.progress([a, b]), {"done": 2, "total": 5})
+        self.assertEqual(BL.progress([a]), {"done": 1, "total": 4})
+        self.assertEqual(BL.progress([{"id": AID}]), {"done": 0, "total": 0})
+
     def test_the_backlog_in_claude_md(self):
         for i in range(35):
             self.add(f"item {i}\n# not a heading")

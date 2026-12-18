@@ -758,6 +758,7 @@ function checkInboxNotify() {  // new things waiting on you: a blocked site, a r
     if (it.done) continue;  // a record of what was sent without review, nothing to do
     if (!p.on || !p.needs || (it.agent && watching(it.agent))) continue;
     if (it.kind === "device") notify("A device wants to use cilly", `${it.name} shows the code ${pairCode(it.code)}`);
+    else if (it.kind === "stuck") notify(`${it.project_name} is stuck`, itemTitle(it));
     else notify(`${agentName(it.agent)} needs you`, itemTitle(it), it.agent);
   }
 }

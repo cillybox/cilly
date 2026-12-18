@@ -225,7 +225,7 @@ A paired device shows the schedules to read only, under **More**. Adding, changi
 
 A project is a reusable setup for agents that work on the same thing, like a project in Claude or ChatGPT. Create one with the **+** next to **Projects** in the sidebar, or with **New project** under More on a phone. Its name in the sidebar opens its page, and the arrow next to it folds its agents away. Groups from before became projects with nothing set yet.
 
-**The project page.** At the top are the project's name (click it to rename), a line of counts and a row per agent. The counts are its agents, how many need you, open PRs, backlog items and suggested notes, and each one opens its tab or part of the page. An agent's row shows its state, repository, status line and its pull request with the checks, or "No PR yet". Click a row to open the agent. **+ New agent here** makes an agent in the project, and the **···** menu has **Rename** and **Delete project**. Below are five tabs:
+**The project page.** At the top are the project's name (click it to rename), its goal with the backlog's progress, a line of counts and a row per agent. The counts are its agents, how many need you, open PRs, backlog items and suggested notes, and each one opens its tab or part of the page. An agent's row shows its state, repository, status line and its pull request with the checks, or "No PR yet". Click a row to open the agent. **+ New agent here** makes an agent in the project, and the **···** menu has **Rename** and **Delete project**. Below are five tabs:
 
 - **Overview:** suggested notes to add or dismiss, what the agents have open with **Do now**, and the open pull requests from the agents' repositories, each with **Review**.
 - **Instructions and notes.**
@@ -234,6 +234,8 @@ A project is a reusable setup for agents that work on the same thing, like a pro
 - **Settings:** defaults for new agents, web research, handoffs and allowed sites.
 
 The page keeps its tab when you go back to it or reload. On a phone, the tabs are a list of screens below the agents.
+
+**Goals and progress.** Under the project's name is its goal, a line or two such as "Ship the Christmas event by 12-24". Click it to change it, or click **Set a goal**. Every coding agent in the project gets it in its CLAUDE.md under "Goal", with how far the backlog is ("Progress: 12 of 26 backlog items done.") and when something last changed. That line is brought up to date whenever the agent's notes are sent again, so it can lag a little. Next to the goal is a bar with "12 of 26 done": the done items of all the backlog items of the project's coding agents. The **Backlog** tab shows the same for each agent. Every 30 minutes cilly checks each project with a goal or backlog items. When no item changed state and no task ended for 24 hours, at least one item is open and no agent in it is running or waiting for you, a **Stuck** item in your inbox says so, such as "Lantern hasn't moved for 26 h: 17 open items, nothing done or started since Tue 14:02". It also says when an item went back to open twice because its tasks failed or were stopped. Its review page shows the goal, the progress, the open items with **Do now** and when something last happened. A project has one such item at a time. It goes away when something moves, and **Dismiss** keeps it away for another 24 hours. Set `projects.stuck_hours` in the configuration to change the 24 hours, or to 0 to turn the check off.
 
 **What a project gives its coding agents:**
 
