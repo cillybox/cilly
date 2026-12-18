@@ -860,6 +860,7 @@ function agentMenu(a) {
     box.append(item("Allowed sites for this agent…", `${(a.egress_extra || []).length} on top of the global list`, true, () => egressEditor(a)));
   }
   box.append(whenIdle(a));
+  if (!isResearch(a)) box.append(prWatchItem(a));
   if (a.status?.stops_at) box.append(item("Restart the clock", statusText(a), true, () => keepRunning(a)));
   box.append(item("Rename", "", true, () => renameInHeader(a)));
   box.append(item("Role…", a.role || "None yet", true, () => openPop(AV.name || AV.head, rolePop(a), { width: 320 })));
@@ -883,6 +884,28 @@ function agentMenu(a) {
     if (await confirmModal(`Delete ${a.name}?`, "A running VM is killed immediately and its memory is not exported. Logs are kept.", "Delete", true)) agentAction(a, "delete");
   }, "danger"));
   return box;
+}
+
+// The number of the agent's pull request when it's in its own repository (server.own_pr)
+function ownPrNumber(a) {
+  const m = (a.pr || "").match(/^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)$/);
+  return m && m[1] === a.repo ? m[2] : null;
+}
+// Watch the pull request: cilly tells the agent when its checks fail or a review comment arrives (server.pr_tick).
+// The owner's switch; a paired device sees where it stands.
+function prWatchItem(a) {
+  const n = ownPrNumber(a);
+  const s = sw(!!a.pr_watch, async (on, b) => {
+    try {
+      await api("POST", `/api/agents/${a.id}/pr-watch`, { on });
+      setSw(b, on);
+      toast(on ? `${a.name} hears when PR #${n} fails its checks or gets a review` : `${a.name} isn't told about its PR anymore`);
+    } catch (e) { toast(e.message, true); }
+    loadState();
+  });
+  s.disabled = !n || !isOwner();
+  return el("div", { class: "menu-item pr-watch" }, el("span", { class: "grow" }, "Watch the pull request",
+    el("span", { class: "sub pretty" }, n ? `Tell ${a.name} when its PR's checks fail or a review comment arrives. Each one costs a turn.` : "Needs a pull request")), s);
 }
 
 // Move to new image: the agent's home folder goes along to a fresh disk from the image you pick (vm.Manager.move_image)
@@ -2347,6 +2370,7 @@ function taskChip(t) {  // [words, class] for the chip on its card
 const TAG_OF = { ok: "ok", err: "err", warn: "warn", run: "accent" };
 function taskTags(t) {  // [words, class, tooltip]
   return [t.backlog && ["Backlog", "accent", "From the backlog's Do now"], t.schedule && [`Scheduled: ${t.schedule}`, "lavender"],
+    t.pr_watch && [`PR watch #${t.pr_watch}`, "lavender", "From the pull request watch"],
     t.from_agent && [`From ${agentName(t.from_agent)}`, ""], t.state === "delivered" && ["Sent into a task", "", `Sent into task ${t.into} while it ran`]].filter(Boolean);
 }
 // A Do now message shows the item's own text, without what the panel wrapped around it

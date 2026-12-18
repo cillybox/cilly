@@ -334,6 +334,42 @@ class UiTests(unittest.TestCase):
             ["Do it.", ["From web-fixer"], False],
             ["Do it.", ["Sent into a task"], False]])
 
+    def test_a_pull_request_watch_task_is_tagged_with_the_number(self):
+        got = self.run_js(self.TASKS_PRELUDE + r"""
+          const c = taskRow({ id: "a1", tasks: [], queue: [] }, t({ pr_watch: 7 }));
+          console.log(JSON.stringify(all(c).filter((x) => has(x, "task-tag")).map((x) => [x.textContent, x.attrs.title])));
+        """)
+        self.assertEqual(got, [["PR watch #7", "From the pull request watch"]])
+
+    def test_the_pull_request_watch_switch_in_the_menu(self):
+        """The owner's switch, with the sentence that says what it costs. Without a pull request in the agent's
+        own repository it's off and says so. A paired device sees it but can't flip it."""
+        got = self.run_js(r"""
+          const ag = (extra) => Object.assign({ id: "a1", name: "coder", state: "ready", running: true, mode: "persistent", tasks: [], status: { key: "idle" },
+            repo: "me/app", pr: "https://github.com/me/app/pull/7" }, extra);
+          STATE = { role: "owner", agents_list: [] };
+          const calls = [];
+          api = async (m, u, body) => { calls.push([m, u, body]); return {}; };
+          loadState = async () => {}; toast = () => {};
+          const row = (a) => agentMenu(a).kids.find((k) => k.className.includes("pr-watch"));
+          const state = (a) => { const r = row(a); const s = r.kids.find((k) => k.attrs.role === "switch"); return [r.textContent, s.attrs["aria-checked"], !!s.disabled]; };
+          const on = row(ag()).kids.find((k) => k.attrs.role === "switch");
+          on.fire("click"); await new Promise((r) => setTimeout(r));
+          const out = { off: state(ag()), on: state(ag({ pr_watch: true })), none: state(ag({ pr: null })), other: state(ag({ pr: "https://github.com/else/where/pull/7" })),
+            research: !row(ag({ profile: "research" })), calls };
+          STATE.role = "device";
+          out.device = state(ag({ pr_watch: true }));
+          console.log(JSON.stringify(out));
+        """)
+        words = "Watch the pull requestTell coder when its PR's checks fail or a review comment arrives. Each one costs a turn."
+        self.assertEqual(got["off"], [words, "false", False])
+        self.assertEqual(got["on"], [words, "true", False])
+        self.assertEqual(got["none"], ["Watch the pull requestNeeds a pull request", "false", True])
+        self.assertEqual(got["other"], ["Watch the pull requestNeeds a pull request", "false", True])
+        self.assertTrue(got["research"])
+        self.assertEqual(got["calls"], [["POST", "/api/agents/a1/pr-watch", {"on": True}]])
+        self.assertEqual(got["device"], [words, "true", True])
+
     def test_a_backlog_card_opens_to_the_items_text_only(self):
         got = self.run_js(self.TASKS_PRELUDE + r"""
           const k = t({ instructions: "Backlog item b1: Count words.\nIn the editor.\n\nWhen it's done, write b1 as one line to ~/outbox/backlog-done.md.", backlog: "b1" });

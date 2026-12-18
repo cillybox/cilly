@@ -114,6 +114,40 @@ def pr_checks(repo: str, token: str | None, number: int) -> str:
     return "pending" if any(r.get("status") != "completed" for r in runs) else "passed"
 
 
+def _said(kind: str, c) -> dict | None:
+    """One review, review comment or comment, in the fields the watcher reads.  Only trusted-shaped
+    fields are kept; the body is untrusted text and is framed as such before an agent sees it."""
+    if not isinstance(c, dict) or type(c.get("id")) is not int:
+        return None
+    user = (c.get("user") or {}).get("login") if isinstance(c.get("user"), dict) else None
+    line = c.get("line") if type(c.get("line")) is int else c.get("original_line")
+    return {"kind": kind, "id": c["id"], "user": user if isinstance(user, str) else "",
+            "body": c["body"] if isinstance(c.get("body"), str) else "",
+            "created": str(c.get("submitted_at") or c.get("created_at") or ""),
+            "path": c["path"] if isinstance(c.get("path"), str) else "",
+            "line": line if type(line) is int else None, "state": str(c.get("state") or "").lower()}
+
+
+def pr_activity(repo: str, token: str | None, number: int) -> dict:
+    """What a watched pull request has: its head commit, the check runs that failed on it, and its
+    reviews, review comments and comments.  A pending review (a draft) and a review that only carries
+    inline comments are left out; the comments themselves are in review_comments."""
+    n = int(number)
+    pr = api_get(f"/repos/{_q(repo)}/pulls/{n}", token)
+    sha = str((pr.get("head") or {}).get("sha", ""))
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise GitHubError("no head commit")
+    runs = api_get(f"/repos/{_q(repo)}/commits/{sha}/check-runs", token, per_page=100).get("check_runs") or []
+    failed = [{"name": str(r.get("name") or ""), "url": str(r.get("html_url") or "")}
+              for r in runs if isinstance(r, dict) and r.get("conclusion") in FAILED_CHECKS]
+    fetch = lambda path: [x for x in (api_get(path, token, per_page=100) or []) if isinstance(x, dict)]
+    reviews = [s for s in (_said("review", r) for r in fetch(f"/repos/{_q(repo)}/pulls/{n}/reviews"))
+               if s and s["state"] != "pending" and not (s["state"] == "commented" and not s["body"].strip())]
+    review_comments = [s for s in (_said("review_comment", c) for c in fetch(f"/repos/{_q(repo)}/pulls/{n}/comments")) if s]
+    comments = [s for s in (_said("comment", c) for c in fetch(f"/repos/{_q(repo)}/issues/{n}/comments")) if s]
+    return {"sha": sha, "failed": failed, "reviews": reviews, "review_comments": review_comments, "comments": comments}
+
+
 def list_repos(token: str, pages: int = 3) -> list[dict]:
     """Repositories this token can reach (first-run setup's repo picker)."""
     out = []

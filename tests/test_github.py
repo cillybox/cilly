@@ -135,6 +135,50 @@ class PrChecksTests(unittest.TestCase):
             self.checks([], sha="../../evil")
 
 
+class PrActivityTests(unittest.TestCase):
+    SHA = "b" * 40
+
+    def test_what_a_watched_pull_request_has(self):
+        who = lambda login: {"login": login}
+        answers = {
+            "/repos/me/repo/pulls/7": {"head": {"sha": self.SHA}},
+            f"/repos/me/repo/commits/{self.SHA}/check-runs": {"check_runs": [
+                {"name": "tests", "status": "completed", "conclusion": "failure", "html_url": "https://github.com/me/repo/runs/1"},
+                {"name": "lint", "status": "completed", "conclusion": "success", "html_url": "https://github.com/me/repo/runs/2"}]},
+            "/repos/me/repo/pulls/7/reviews": [
+                {"id": 1, "user": who("reviewer"), "body": "Looks wrong.", "state": "CHANGES_REQUESTED", "submitted_at": "2026-12-18T10:00:00Z"},
+                {"id": 2, "user": who("reviewer"), "body": "", "state": "COMMENTED", "submitted_at": "2026-12-18T10:01:00Z"},  # only holds inline comments
+                {"id": 3, "user": who("reviewer"), "body": "Draft", "state": "PENDING", "submitted_at": None},
+                "not a review"],
+            "/repos/me/repo/pulls/7/comments": [
+                {"id": 10, "user": who("reviewer"), "body": "Off by one.", "path": "src/a.py", "line": 12, "created_at": "2026-12-18T10:01:00Z"},
+                {"id": 11, "user": None, "body": None, "path": "src/b.py", "line": None, "original_line": 3, "created_at": "2026-12-18T10:02:00Z"},
+                {"id": "x", "body": "no int id"}],
+            "/repos/me/repo/issues/7/comments": [
+                {"id": 20, "user": who("bot"), "body": "Done.", "created_at": "2026-12-18T10:03:00Z"}]}
+        asked = []
+
+        def api_get(path, token, **params):
+            asked.append((path, params.get("per_page")))
+            return answers[path]
+        with mock.patch.object(G, "api_get", api_get):
+            got = G.pr_activity("me/repo", "tok", 7)
+        self.assertEqual(got["sha"], self.SHA)
+        self.assertEqual(got["failed"], [{"name": "tests", "url": "https://github.com/me/repo/runs/1"}])
+        self.assertEqual([(r["id"], r["state"], r["body"], r["created"]) for r in got["reviews"]],
+                         [(1, "changes_requested", "Looks wrong.", "2026-12-18T10:00:00Z")])
+        self.assertEqual([(c["id"], c["user"], c["body"], c["path"], c["line"]) for c in got["review_comments"]],
+                         [(10, "reviewer", "Off by one.", "src/a.py", 12), (11, "", "", "src/b.py", 3)])
+        self.assertEqual([(c["kind"], c["id"], c["user"]) for c in got["comments"]], [("comment", 20, "bot")])
+        self.assertEqual(asked[2:], [("/repos/me/repo/pulls/7/reviews", 100), ("/repos/me/repo/pulls/7/comments", 100),
+                                     ("/repos/me/repo/issues/7/comments", 100)])
+
+    def test_a_head_that_is_not_a_commit_is_refused(self):
+        with mock.patch.object(G, "api_get", lambda path, token, **p: {"head": {"sha": "../x"}}):
+            with self.assertRaises(GitHubError):
+                G.pr_activity("me/repo", "tok", 7)
+
+
 if __name__ == "__main__":
     unittest.main()
 

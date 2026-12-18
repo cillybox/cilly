@@ -243,6 +243,7 @@ It works on my machine. This is what has and hasn't been tried there.
 
 **Covered by tests, not yet confirmed on real hardware:**
 
+- Telling an agent when its pull request's checks fail or a review comment arrives (off by default, in its ··· menu)
 - The Go toolchain
 - The decompilers, Ghidra and REA toolchains, and building images with them
 - The queue for image builds

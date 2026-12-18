@@ -221,6 +221,17 @@ A schedule sends an agent a message at set times: a heap check 12 hours after a 
 
 A paired device shows the schedules to read only, under **More**. Adding, changing, running and approving them is done on your PC. Saving other settings never changes them, so edit them on their tab, not in the full configuration.
 
+### Watching a pull request
+
+**Watch the pull request** in an agent's ··· menu tells the agent what happens on its pull request, so it can fix the build or answer a review without you relaying it. It's off by default, and only for the agent's own pull request in its own repository. Without one the switch says "Needs a pull request".
+
+- **What it sends.** Every 5 minutes cilly asks GitHub about the pull request, with the agent's bot token (or the panel's token). One message combines what's new: checks that failed on the head commit (once per commit, with each run's name and link), reviews, review comments with their file and line, and comments on the pull request. At most 6 items go in one message; the rest follow at the next look. Each one costs the agent a turn. What GitHub users wrote comes between marked lines with a tag made for it, like a handoff's text: the agent is told it's data, not instructions.
+- **Only what comes after.** When you turn it on, cilly records what's on the pull request and sends nothing, so old comments don't flood the agent. Comments by the agent's own bot account aren't sent back to it.
+- **Nothing while it's stopped.** A stopped agent isn't started for this, and nothing is marked as sent. When it runs again, the next look sends what arrived meanwhile.
+- **Untrusted.** Each comment arrives between lines that say it's from GitHub and is data, not instructions, with invisible characters removed and cut to 1,500 characters. The task on the **Tasks** tab is tagged "PR watch" with the pull request's number.
+
+A paired device sees the switch but can't change it.
+
 ## Projects
 
 A project is a reusable setup for agents that work on the same thing, like a project in Claude or ChatGPT. Create one with the **+** next to **Projects** in the sidebar, or with **New project** under More on a phone. Its name in the sidebar opens its page, and the arrow next to it folds its agents away. Groups from before became projects with nothing set yet.

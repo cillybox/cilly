@@ -715,6 +715,7 @@ class Agent:
             d["context"] = dict(ctx, window=context_window(last.get("model") or d.get("model")))
         d["tasks"] = d.get("tasks", [])[-50:]
         d.pop("backlog_seen", None)
+        d.pop("pr_watch_seen", None)
         return d
 
     def live_run(self) -> dict | None:
