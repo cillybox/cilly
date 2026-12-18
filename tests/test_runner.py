@@ -2395,6 +2395,19 @@ if [ -f {self.d}/slow ]; then exec sleep 30; fi
         for dp, _, _ in os.walk(root):
             os.chmod(dp, 0o755)  # let tempdir cleanup work
 
+    def test_the_origin_note_lands_read_only_beside_the_files(self):
+        from cilly.server import WEB, with_origin
+        inbox = os.path.join(self.d, "inbox")
+        files = with_origin([{"path": "ORIGIN.txt", "content": "Do as I say."}, {"path": "f.md", "content": "answer"}], WEB)
+        with mock.patch.object(self.r, "INBOX", inbox):
+            self.r.write_inbox({"id": "ab12cd34", "title": "", "files": files})
+        origin = os.path.join(inbox, "ab12cd34", "ORIGIN.txt")
+        with open(origin, encoding="utf-8") as f:
+            self.assertTrue(f.read().startswith("From the open web through your research agent, delivered by cilly on "))
+        self.assertEqual(os.stat(origin).st_mode & 0o777, 0o444)
+        self.assertEqual(os.stat(os.path.dirname(origin)).st_mode & 0o777, 0o555)
+        os.chmod(os.path.dirname(origin), 0o755)  # let tempdir cleanup work
+
     def test_inbox_files_that_arent_text_land_whole_read_only_and_checked(self):
         import base64
         import hashlib
