@@ -186,8 +186,8 @@ function projectReadParts(p) {
       roRow("Left out of the global allowlist", list(d.skip_global || [])))] },
     research: { title: "Web research", card: true, yolo: !!(p.research_agent && p.research_auto),
       body: [roRow("Answered by", research ? research.name : none()), p.research_agent ? roRow("YOLO mode", on(!!p.research_auto)) : ""] },
-    handoffs: { title: "Handoffs", card: true, yolo: p.handoff_auto, body: [roRow("Kept to themselves", on(!!p.agents_private)),
-      roRow("Without my review", on(!!p.handoff_auto)), handoffPaused(p)] },
+    handoffs: { title: "Handoffs", card: true, yolo: p.handoff_auto || p.workers_auto, body: [roRow("Kept to themselves", on(!!p.agents_private)),
+      roRow("Without my review", on(!!p.handoff_auto)), roRow("Worker agents without my review", on(!!p.workers_auto)), handoffPaused(p)] },
     sites: { title: "Allowed sites", card: true, body: [roRow("Route", routeLabel(p.route || STATE.routes?.standard)),
       el("div", { class: "note-row" }, p.allow.length ? el("pre", { class: "ro-sites" }, p.allow.join("\n")) : el("span", { class: "muted" }, "None yet."))] },
   };
@@ -388,7 +388,7 @@ function projectParts(p, drafts) {
         if (on && !(await confirmModal("Turn on YOLO mode?", "Questions leave the sandbox and web findings reach this project's agents without you reading them first.", "Turn on"))) return;
         setSw(b, on); updateProject(p.id, { research_auto: on });
       }, "yolo")) : ""] },
-    handoffs: { title: "Handoffs", card: true, yolo: p.handoff_auto, body: [
+    handoffs: { title: "Handoffs", card: true, yolo: p.handoff_auto || p.workers_auto, body: [
       el("label", { class: "opt-sec row nowrap" }, el("div", { class: "grow stack0" }, el("span", {}, "Keep this project's agents to themselves"),
         el("span", { class: "muted small pretty" }, "Agents here only know, and can only hand work to, the other agents in this project.")),
       sw(p.agents_private, (on, b) => { setSw(b, on); updateProject(p.id, { agents_private: on }); })),
@@ -399,6 +399,12 @@ function projectParts(p, drafts) {
       sw(p.handoff_auto, async (on, b) => {
         if (on && !(await confirmModal("Let agents here hand work to each other?", "Their files and messages reach each other without you reading them first.", "Turn on"))) return;
         setSw(b, on); updateProject(p.id, { handoff_auto: on });
+      }, "yolo")),
+      el("label", { class: "opt-sec row nowrap" }, el("div", { class: "grow stack0" }, el("span", {}, "Agents here may start worker agents for one job"),
+        el("span", { class: "muted small pretty" }, `A worker is a new agent in this project with its defaults, which reports back and is then archived. At most ${plural(STATE.workers_max ?? 3, "worker")} run at once, and each counts as a round.`)),
+      sw(p.workers_auto, async (on, b) => {
+        if (on && !(await confirmModal("Let agents here start worker agents?", "New agents start in this project without you approving each one.", "Turn on"))) return;
+        setSw(b, on); updateProject(p.id, { workers_auto: on });
       }, "yolo")), handoffPaused(p)] },
     sites: { title: "Allowed sites", card: true,
       tip: "On top of the global allowlist. One per line. *.example.com covers subdomains, and example.com:8080 allows just that port.",

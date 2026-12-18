@@ -2711,7 +2711,7 @@ function renderResearch(a) {
   const researchers = STATE.agents_list.filter(isResearch);
   const ex = EXTRA[a.id] || { deliveries: [] };
   if (!changed("research", [a.id, a.research_agent, a.research_auto, a.requests, ex.deliveries, researchers.map((x) => [x.id, x.name]), AV.viewer,
-    a.yolo_rounds, a.yolo_paused, STATE.yolo_rounds, AV.reqView, (a.handoffs || []).map((h) => [h.id, h.state, h.auto, agentName(h.to)])])) return;
+    a.yolo_rounds, a.yolo_paused, STATE.yolo_rounds, AV.reqView, (a.handoffs || []).map((h) => [h.id, h.state, h.auto, agentName(h.to)]), (a.workers || []).map((w) => [w.id, w.state, w.name, w.wait])])) return;
   const f = document.activeElement, typing = f && f === AV.round?.input;
   const sel = el("select", { class: "select", "aria-label": "Answered by" }, el("option", { value: "" }, "None"), researchers.map((r) => el("option", { value: r.id }, r.name)));
   sel.value = a.research_agent || "";
@@ -2751,8 +2751,9 @@ function renderResearch(a) {
         el("span", { class: "grow" }), el("span", { class: "muted" }, ago(r.created))),
       el("div", { class: "pretty" }, r.text.slice(0, 4000)), r.error ? el("div", { class: "err" }, r.error) : "", acts.childElementCount ? acts : "");
   }, { step: 10 }));
-  if (a.handoffs?.length) main.push(el("span", { class: "sec-title" }, "Handoffs"),
-    ...paged(`handoffs:${a.id}`, [...a.handoffs].reverse(), (h) => handoffRow(a, h), { step: 10 }));
+  const sent = [...(a.handoffs || []), ...(a.workers || []).filter((w) => w.state !== "starting")].sort((x, y) => (y.created || "").localeCompare(x.created || ""));
+  if (sent.length) main.push(el("span", { class: "sec-title" }, "Handoffs"),
+    ...paged(`handoffs:${a.id}`, sent, (h) => (h.job === undefined ? handoffRow(a, h) : workerRow(a, h)), { step: 10 }));
   const side = [el("span", { class: "sec-title" }, "Settings"), el("div", { class: "card set-card" + (a.research_auto ? " yolo-on" : "") },
     el("div", { class: "set-row stack-row" }, el("div", { class: "stack none-gap" }, el("span", { class: "title" }, "Answered by"),
       el("span", { class: "desc" }, a.research_agent ? "Web questions from this agent are answered by a separate open-web VM." : researchers.length ? "Pick a research agent to let this agent ask for web research." : "Create a research agent (New agent → Research) to let this agent ask for web research.")), sel),
@@ -2774,6 +2775,15 @@ function handoffRow(a, h) {
     el("div", { class: "row nowrap" }, el("span", { class: "muted small ellipsis grow" }, h.files.map((f) => f.path).join(", ")),
       el("span", { class: "muted small nowrap" }, fmtBytes(h.files.reduce((n, f) => n + (f.size || 0), 0)))),
     state === "waiting" ? el("div", { class: "row" }, el("button", { class: "btn small", onclick: () => review(`hand:${a.id}:${h.id}`) }, "Review")) : "");
+}
+// A worker agent it asked for: waiting for you, running, replied or ended without a reply
+const WORKER_TAG = { waiting: "warn", running: "accent", replied: "ok", ended: "err" };
+function workerRow(a, w) {
+  return el("div", { class: "card stack tight" },
+    el("div", { class: "row" }, el("strong", {}, `Worker ${w.name}`), el("span", { class: "tag " + (WORKER_TAG[w.state] || "") }, w.state),
+      el("span", { class: "grow" }), el("span", { class: "muted" }, ago(w.created))),
+    el("div", { class: "pretty" }, w.why), w.state === "waiting" && w.wait ? el("div", { class: "muted small" }, `Waits because ${w.wait}.`) : "",
+    w.state === "waiting" ? el("div", { class: "row" }, el("button", { class: "btn small", onclick: () => review(`worker:${a.id}:${w.id}`) }, "Review")) : "");
 }
 // ---- backlog: work you plan for this agent. Only you send it an item, and only you close one ----
 const BACKLOG_DONE_OPEN = new Set();  // agents whose done items you unfolded, kept across redraws

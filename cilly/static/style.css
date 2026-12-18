@@ -140,6 +140,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .sb-agents .sb-group { padding: 10px 12px 4px; }
 .sb-ptag { flex: 0 1 auto; min-width: 0; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 6px; border-radius: 5px; background: var(--surface);
   font-size: round(calc(11px * var(--text-scale)), var(--text-step)); line-height: 17px; color: var(--fg-5); font-weight: 400; }
+.sb-wtag { flex: none; }
 .sb-row.member .sb-agent { padding-left: 22px; }
 .attn { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 7px 0 5px; border-radius: 999px; flex: none;
   background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); font-size: round(calc(12px * var(--text-scale)), var(--text-step)); font-weight: 600; }

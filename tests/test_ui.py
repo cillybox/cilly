@@ -4002,7 +4002,7 @@ class UiTests(unittest.TestCase):
         self.assertEqual(got[3], ["Let agents here hand work to each other?"])
         self.assertEqual(got[4], [["POST", "/api/projects/p1", {"handoff_auto": True}]])
         self.assertEqual(got[5:8], ["card flush yolo-on", True, True])
-        self.assertEqual(got[8:], ["Kept to themselvesOffWithout my reviewOn", False])
+        self.assertEqual(got[8:], ["Kept to themselvesOffWithout my reviewOnWorker agents without my reviewOff", False])
 
     def test_keeping_a_projects_agents_to_themselves_is_a_switch_above_the_other(self):
         got = self.run_js(self.PROJECT_PRELUDE + """
@@ -4025,7 +4025,80 @@ class UiTests(unittest.TestCase):
                                     "Agents here only know, and can only hand work to, the other agents in this project.")
         self.assertTrue(got[0][1].startswith("Agents here may hand work to each other without my review"))
         self.assertEqual(got[1:5], ["true", "false", [], [["POST", "/api/projects/p1", {"agents_private": False}]]])
-        self.assertEqual(got[5:], ["HandoffsKept to themselvesOnWithout my reviewOff", False])
+        self.assertEqual(got[5:], ["HandoffsKept to themselvesOnWithout my reviewOffWorker agents without my reviewOff", False])
+
+    def test_worker_agents_are_a_third_project_switch_for_the_owner(self):
+        got = self.run_js(self.PROJECT_PRELUDE + """
+          const asked = [];
+          confirmModal = async (title) => { asked.push(title); return true; }; toast = () => {};
+          const handoffs = (q) => { UI.sec = "settings"; return el("div", {}, ...projectPage(q, members, {}, prs).slice(2)); };
+          const card = (page) => all(page).find((n) => n.className === "card flush" || n.className === "card flush yolo-on" ? n.textContent.startsWith("Handoffs") : false);
+          STATE.workers_max = 3;
+          const off = card(handoffs(p));
+          const label = all(off).filter((n) => n.tag === "label")[2], b = all(label).find((n) => n.tag === "button");
+          const out = [off.className, label.textContent, b.attrs["aria-checked"]];
+          b.fire("click");
+          await new Promise((r) => setTimeout(r));
+          out.push(asked, calls.filter((c) => c[0] === "POST"), card(handoffs({ ...p, workers_auto: true })).className);
+          STATE.role = "device";
+          const ro = card(el("div", {}, ...projectPageReadOnly({ ...p, workers_auto: true }, members, prs)));
+          out.push(ro.className, ro.textContent.endsWith("Worker agents without my reviewOn"), all(ro).some((n) => n.attrs?.role === "switch"));
+          console.log(JSON.stringify(out));
+        """)
+        self.assertEqual(got[0], "card flush")
+        self.assertEqual(got[1], "Agents here may start worker agents for one job"
+                                 "A worker is a new agent in this project with its defaults, which reports back and is then archived. "
+                                 "At most 3 workers run at once, and each counts as a round.")
+        self.assertEqual(got[2], "false")
+        self.assertEqual(got[3], ["Let agents here start worker agents?"])
+        self.assertEqual(got[4], [["POST", "/api/projects/p1", {"workers_auto": True}]])
+        self.assertEqual(got[5:], ["card flush yolo-on", "card flush yolo-on", True, False])
+
+    def test_a_worker_request_in_the_inbox_its_review_page_and_the_research_tab(self):
+        got = self.run_js(self.BACKLOG_PRELUDE + """
+          const files = [{ path: "notes.txt", size: 2048 }];
+          const it = { kind: "worker", key: "worker:a1:w1", id: "w1", agent: "a1", created: "", name: "tester", role: "Tester", why: "The parser needs a fuzz run.",
+            repo: "me/app", job: "Fuzz the parser.", files, for_project: "p1", wait: "3 workers already running", project: "p1" };
+          globalThis.api = async (m, u, b) => { calls.push([m, u, b]); return m === "GET" ? { files: [{ path: "notes.txt", content: "1. ship it" }] } : {}; };
+          const out = [itemTitle(it), itemSummary(it), buttons(inboxCard(it)), KIND.worker];
+          Object.assign(INBOX, { items: [], loaded: true });
+          VIEWS.review.p = { inner: el("div"), key: null };
+          const parts = [el("div"), el("div"), el("h1"), el("div")];
+          const acts = reviewWorker(it, parts);
+          await new Promise((r) => setTimeout(r));
+          const page = el("div", {}, ...parts);
+          out.push(["Fuzz the parser.", "The parser needs a fuzz run.", "Lantern", "me/app", "notes.txt (2.0 KiB)", "1. ship it",
+            "It waits because 3 workers already running."].map((t) => page.textContent.includes(t)), acts.map((b) => b.textContent));
+          acts[1].fire("click");
+          await new Promise((r) => setTimeout(r));
+          acts[0].fire("click");
+          await new Promise((r) => setTimeout(r));
+          const row = (w) => { const r = workerRow(coder, { id: "w1", name: "tester-w1", why: "x", job: "y", files: [], created: "", ...w });
+            return [all(r).find((x) => x.className.startsWith("tag ")).textContent, buttons(r)]; };
+          out.push(row({ state: "waiting" }), row({ state: "running" }), row({ state: "replied" }), row({ state: "ended" }));
+          STATE.role = "device";
+          out.push(buttons(inboxCard(it)), reviewWorker(it, [el("div"), el("div"), el("h1"), el("div")]).map((n) => n.textContent));
+          console.log(JSON.stringify([out, calls.filter((c) => c[0] === "POST")]));
+        """)
+        self.assertEqual(got[0][:4], ["coder wants a worker agent: Tester", "Waits because 3 workers already running. The parser needs a fuzz run.",
+                                      ["Dismiss", "Review", "Approve"], ["Worker", "lavender"]])
+        self.assertEqual(got[0][4], [True] * 7)
+        self.assertEqual(got[0][5], ["Dismiss", "Approve"])
+        self.assertEqual(got[0][6:10], [["waiting", ["Review"]], ["running", []], ["replied", []], ["ended", []]])
+        self.assertEqual(got[0][10:], [["Review"], ["Decide it from your PC."]])
+        self.assertEqual(got[1], [["POST", "/api/agents/a1/workers/w1/approve", {}], ["POST", "/api/agents/a1/workers/w1/dismiss", {}]])
+
+    def test_a_worker_has_a_tag_under_its_project_and_its_role_chip_elsewhere(self):
+        got = self.run_js(self.SIDEBAR_STATE + """
+          STATE.agents_list.push(ag("a10", "tester-w1", "idle", { project: "p1", role: "Worker", worker: { for: "a1", state: "running" } }),
+            ag("a11", "fixer-w2", "waiting", { project: "p1", role: "Worker", worker: { for: "a1", state: "running" } }));
+          UI.openGroups.add("p:p1");
+          renderSidebar();
+          const tag = find(box.kids.find((k) => k.className.includes("member") && k.textContent.includes("tester-w1")), "sb-wtag");
+          console.log(JSON.stringify([rows().filter((r) => r.includes("-w")), tag.attrs.title]));
+        """)
+        self.assertEqual(got[0], ["row:fixer-w2@Worker", "row:tester-w1@worker member", "row:fixer-w2@worker member"])
+        self.assertEqual(got[1], "Worker for asker")
 
     def test_a_handoff_sent_without_review_is_a_record_not_a_wait(self):
         got = self.run_js(self.BACKLOG_PRELUDE + """

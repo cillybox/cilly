@@ -115,6 +115,9 @@ ROLE_MAX, ROLE_NOTE_MAX = 40, 200  # an agent's role ("Reviewer") and one line o
 NEW_AGENT_FILE = "new-agent.json"  # in ~/outbox: an agent asks you for a new permanent agent
 NEW_AGENT_WHY_MAX, NEW_AGENT_INSTRUCTIONS_MAX = 500, 4000
 MAX_WAITING_NEW_AGENTS = 3  # per agent
+WORKER_FILE = "worker.json"  # in ~/outbox: an agent asks for a worker agent for one job in its project
+WORKER_TASK_MAX = 4000
+MAX_WAITING_WORKERS = 3  # per agent
 
 
 def cut_off_note(jobs: list) -> str:
@@ -123,6 +126,11 @@ def cut_off_note(jobs: list) -> str:
     agent's own, from its tool calls."""
     return ("A note from cilly. Your last session ended while these background jobs were still running, and they were "
             "stopped with it:\n" + "\n".join(f"- {j}" for j in jobs) + "\nStart them again if they still matter.")
+
+
+def workers_ended_note(names: list) -> str:
+    """Added to the next message of an agent whose worker ended without a reply."""
+    return "A note from cilly. " + " ".join(f"Worker {n} ended without a reply." for n in names)
 
 
 def file_too_big(e) -> bool:
@@ -198,7 +206,8 @@ def owner_tz(tz) -> ZoneInfo | None:
         return None
 
 
-def vm_notes(meta: dict, toolchains=(), cfg: dict | None = None, peers=(), handoff_auto: bool = False, private: bool = False) -> str:
+def vm_notes(meta: dict, toolchains=(), cfg: dict | None = None, peers=(), handoff_auto: bool = False, private: bool = False,
+             workers_auto: bool = False) -> str:
     """The "About this machine" section added to an agent's CLAUDE.md, so it
     knows where things are and what it can't do (and doesn't burn turns finding out)."""
     research = meta.get("profile") == "research"
@@ -296,6 +305,8 @@ def vm_notes(meta: dict, toolchains=(), cfg: dict | None = None, peers=(), hando
                f"{ROLE_MAX} characters, the role note (one line on what it does) up to {ROLE_NOTE_MAX}, \"why\" up to {NEW_AGENT_WHY_MAX} "
                f"and \"instructions\" (its own CLAUDE.md) up to {NEW_AGENT_INSTRUCTIONS_MAX}. The user decides, and may change any of "
                "it. Your chat says when it's created or dismissed. Once it's created, you can hand work to it.")
+    if meta.get("project"):
+        out.append(worker_note(cfg or {}, workers_auto))
     if peers:
         who = ("- The other coding agents in your project, which can take a handoff" if private else
                "- The user's other coding agents, which can take a handoff (the ones in your project first)")
@@ -326,6 +337,20 @@ def vm_notes(meta: dict, toolchains=(), cfg: dict | None = None, peers=(), hando
                    "The panel collects them when your turn ends, and answers arrive read-only under /inbox/. "
                    "Hosts on the allowlist you can reach yourself, so try those first.")
     return "\n".join(out + _panel_notes(meta, toolchains, research)) + "\n"
+
+
+def worker_note(cfg: dict, auto: bool) -> str:
+    limit, most = cfg.get("research", {}).get("yolo_rounds", 3), cfg.get("handoff", {}).get("workers_max", 3)
+    return ("- To have a worker agent do one job for you (in another repository, or to keep it out of this conversation), write "
+            f"~/outbox/{WORKER_FILE} before your turn ends, as JSON: {{\"name\": \"...\", \"role\": \"...\", \"why\": \"...\", "
+            "\"repo\": \"owner/name\" or null, \"task\": \"<what it must do>\", \"files\": [\"<path under ~/outbox>\", ...], "
+            "\"reply\": true}. It gets its own VM in your project, with the project's defaults and no other access, the files "
+            "read-only in its /inbox/<id>/ and the task as its first message. Its name gets a number, like \"<name>-w3\". "
+            f"\"why\" is up to {NEW_AGENT_WHY_MAX} characters and \"task\" up to {WORKER_TASK_MAX}, files as for a handoff. "
+            + (f"Your project lets you start one without the user's review, with up to {most} running at once"
+               + (f", and each counts as a round of the {limit} in a row." if limit is not None else ".") if auto else
+               "The user approves each one first.")
+            + " Its reply arrives as a handoff reply, and then it's archived. Your chat says when it starts or ends.")
 
 
 def handoff_auto_note(limit, private: bool = False) -> str:
@@ -817,7 +842,8 @@ class App:
             tools = image_info(self._image_of(ag))["toolchains"] if self._image_of(ag) else []
             auto = bool(p and p["handoff_auto"]) and ag.meta.get("profile") != "research"
             pol["claude_md"] = (pol.get("claude_md") or "").rstrip("\n") + "\n\n" + vm_notes(ag.meta, tools, self.cfg(), self._peers_of(ag), auto,
-                                                                                            bool(p and p["agents_private"]))
+                                                                                            bool(p and p["agents_private"]),
+                                                                                            bool(p and p["workers_auto"]))
         if ag.meta.get("profile") != "research":
             with ag.lock:
                 pol["claude_md"] = (pol.get("claude_md") or "").rstrip("\n") + "\n\n" + BL.notes(ag.meta)
@@ -1096,6 +1122,7 @@ class App:
             "open_web_ports": [p for p in OPEN_WEB_PORTS if p in cfg["egress"]["ports"]],  # what research agents reach
             "egress_ports": cfg["egress"]["ports"],  # what a site allowed without a port gets
             "yolo_rounds": cfg["research"].get("yolo_rounds"),  # null = no limit
+            "workers_max": cfg["handoff"]["workers_max"],
             "pairing": self.devices.list()["pending"],  # devices waiting for you to approve them (codes included)
             "appearance": self._appearance(cfg),
             # routes you can pick (names only, never a login), and the standard for agents
@@ -2022,10 +2049,13 @@ class App:
             with ag.lock:  # question files that were refused: the agent never learns that unless it's told
                 untold = [r for r in ag.meta.get("asks", []) if r.get("tell")]
                 cut_off = ag.meta.get("cut_off") or []  # and background jobs its last run ended with
+                ended = ag.meta.get("workers_ended") or []  # and its workers that ended without a reply
             if untold:
                 text = "\n\n".join(filter(None, [text, AK.refused_note(untold)]))
             if cut_off:
                 text = "\n\n".join(filter(None, [text, cut_off_note(cut_off)]))
+            if ended:
+                text = "\n\n".join(filter(None, [text, workers_ended_note(ended)]))
             payload = self._task_payload(ag, text,
                                          new_branch=bool(body.get("new_branch")),
                                          cont=bool(body.get("continue", True)),
@@ -2063,7 +2093,9 @@ class App:
                     r["told"] = t["id"]
                 if cut_off:
                     ag.meta.pop("cut_off", None)
-                if untold or cut_off:
+                if ended:
+                    ag.meta.pop("workers_ended", None)
+                if untold or cut_off or ended:
                     ag.save_meta()
             return {"task": t["id"], "agent": ag.public()}
         except VMError as e:
@@ -3493,8 +3525,9 @@ class App:
     HANDOFF_RESTART = ("The receiving agent's VM needs a restart before it can take files that aren't text. "
                        "Restart it, then approve again.")
 
-    def _handoff_send(self, ag, rec: dict, target, auto: bool = False) -> dict:
-        """The files into the receiver's /inbox/<id>/ as findings go (now, or when it's next ready), then the message."""
+    def _handoff_send(self, ag, rec: dict, target, auto: bool = False, by_panel: bool = False) -> dict:
+        """The files into the receiver's /inbox/<id>/ as findings go (now, or when it's next ready), then the message.
+        `by_panel`: a worker's first task, which isn't you writing, so it starts no count again."""
         box = rec.get("reply_to") or rec["id"]
         files = H.read_files(ag.paths.vm_dir, rec["id"], local=True)
         if any("local" in f for f in files) and target.ready.is_set() and not target.can_inbox_binary:
@@ -3508,7 +3541,7 @@ class App:
         if not target.running and target.meta.get("state") not in _ACTIVE:
             self.api_agent_start(target.id, {"inject": None})
         return self.api_agent_message(target.id, {"instructions": self.handoff_message(ag, rec, auto), "continue": True, "queue": True},
-                                      from_agent=ag.id, auto=auto)
+                                      from_agent=ag.id, auto=auto or by_panel)
 
     def _handoff_replied(self, ag, sender, hid: str) -> None:
         with ag.lock:
@@ -3721,6 +3754,10 @@ class App:
             if not isinstance(body["handoff_auto"], bool):
                 raise ApiError("handoff_auto must be true or false")
             change.update(handoff_auto=body["handoff_auto"], handoff_rounds=0, handoff_paused=False)
+        if "workers_auto" in body:
+            if not isinstance(body["workers_auto"], bool):
+                raise ApiError("workers_auto must be true or false")
+            change["workers_auto"] = body["workers_auto"]
         if "agents_private" in body:
             if not isinstance(body["agents_private"], bool):
                 raise ApiError("agents_private must be true or false")
@@ -3872,19 +3909,20 @@ class App:
         self._schedule_proposal(ag, tid)
         self._handoffs(ag, tid)
         self._new_agent_request(ag, tid)
+        self._worker_request(ag, tid)
         p = self._project_of(ag)
         notes = self._outbox_text(ag, PROJECT_NOTES_FILE) if p else None
         if notes is not None:
             self.projects.propose(p["id"], ag.id, PJ.note_lines(notes))
         backlog, done = self._outbox_text(ag, BL.FILE), self._outbox_text(ag, BL.DONE_FILE)
-        if backlog is None and done is None:
-            return
-        with ag.lock:
-            if backlog is not None:
-                BL.propose(ag.meta, PJ.note_lines(backlog))
-            if done is not None:
-                BL.done_reports(ag.meta, re.findall(r"^\s*(?:[-*+]\s+)?([0-9a-f]{8})\b", done, re.M))
-            ag.save_meta()
+        if backlog is not None or done is not None:
+            with ag.lock:
+                if backlog is not None:
+                    BL.propose(ag.meta, PJ.note_lines(backlog))
+                if done is not None:
+                    BL.done_reports(ag.meta, re.findall(r"^\s*(?:[-*+]\s+)?([0-9a-f]{8})\b", done, re.M))
+                ag.save_meta()
+        self._worker_task_ended(ag, tid)  # last: a worker that's done stops
 
     OUTBOX_TEXT_MAX = 64 * 1024
 
@@ -4042,6 +4080,263 @@ class App:
             self._handoff_status(ag, rec["task"], f"New agent {new['name']} created. It's among your other coding agents now.")
         return {"agent": new}
 
+    # -- worker agents ---------------------------------------------------------------
+    # asker ──~/outbox/worker.json──► panel (checked, files stored) ──(you approve, or the project allows it)──►
+    # a new ephemeral agent in the asker's project: files in /inbox/<id>/, the task as a handoff
+    # worker ──~/outbox/handoff/reply-<id>──► the handoff reply path ──► asker, and the worker is archived
+
+    def _worker_request(self, ag, tid: str) -> None:
+        """A worker it asks for in ~/outbox/worker.json: started at once when its project allows it, else it
+        waits in the inbox for you.  One that doesn't fit is refused, with the reason in its chat."""
+        text, too_big = self._outbox_read(ag, WORKER_FILE)
+        if text is None and not too_big:
+            return
+        if self._handoff_seen(ag, WORKER_FILE, None if too_big else text):
+            return
+        p = self._project_of(ag)
+        try:
+            if too_big:
+                raise ApiError(f"the file is larger than {self.OUTBOX_TEXT_MAX // 1024} KiB")
+            if not p:
+                raise ApiError("only an agent in a project can start worker agents")
+            waiting = [r for r in ag.meta.get("workers", []) if r["state"] == "waiting"]
+            if len(waiting) >= MAX_WAITING_WORKERS:
+                raise ApiError(f"{len(waiting)} worker requests already wait for the user")
+            try:
+                req = json.loads(text)
+            except ValueError:
+                raise ApiError("it isn't JSON") from None
+            spec = self._worker_spec(self.manager.redact_obj(ag, req))
+            files = self._handoff_files(ag, spec["files"])
+        except (ApiError, H.HandoffError) as e:
+            why = str(e).rstrip(".")
+            self._handoff_status(ag, tid, f"Worker in ~/outbox/{WORKER_FILE} refused: {why[:1].lower() + why[1:]}.")
+            return
+        try:
+            d = H.store(ag.paths.vm_dir, files, {"handoff": WORKER_FILE})
+        finally:
+            H.discard(files)
+        rec = dict(spec, id=d["id"], task=tid, created=d["created"], files=d["files"], project=p["id"], state="waiting", wait="")
+        with ag.lock:
+            ag.meta["workers"] = (ag.meta.get("workers", []) + [rec])[-20:]
+            ag.save_meta()
+        self._worker_auto(ag, rec)
+
+    def _worker_spec(self, req) -> dict:
+        """The fields of a worker request.  It's always in the asker's own project, and always reports back."""
+        if not isinstance(req, dict):
+            raise ApiError("it isn't a JSON object")
+        text = {}
+        for key, limit in (("role", ROLE_MAX), ("why", NEW_AGENT_WHY_MAX), ("task", WORKER_TASK_MAX)):
+            v = req.get(key)
+            if v is not None and not isinstance(v, str):
+                raise ApiError(f"\"{key}\" must be text")
+            if len(v or "") > limit:
+                raise ApiError(f"\"{key}\" is longer than {limit:,} characters")
+            text[key] = PJ.clean_text(v, limit) if key == "task" else " ".join(PJ.clean_text(v, limit).split())
+        for key in ("why", "task"):
+            if not text[key]:
+                raise ApiError(f"\"{key}\" is missing")
+        if not isinstance(req.get("name"), str) or not req["name"].strip():
+            raise ApiError("\"name\" is missing")
+        name = self._agent_name(req["name"])
+        repo = req.get("repo") or None
+        if repo is not None and not (isinstance(repo, str) and C.valid_repo(repo)):
+            raise ApiError("\"repo\" isn't a repository name like owner/name")
+        if repo is not None and repo not in C.repos(self.cfg()):
+            raise ApiError(f"{repo} isn't one of the repositories the bot's token covers")
+        if req.get("project") is not None:
+            raise ApiError("a worker is always in your own project, so leave out \"project\"")
+        if req.get("profile", "coding") != "coding":
+            raise ApiError("a worker is a coding agent, since a research agent has the open web")
+        if req.get("reply", True) is not True:
+            raise ApiError("\"reply\" must be true, since a worker always reports back")
+        try:
+            files = H.outbox_paths(req.get("files"))
+        except H.HandoffError as e:
+            raise ApiError(str(e)) from None
+        return {"name": name, "role": text["role"], "why": text["why"], "job": text["task"], "repo": repo, "files": files}
+
+    def _live_workers(self, pid: str) -> int:
+        """Workers running in the project, and ones being started."""
+        members = self._members(pid)
+        return (sum(1 for a in members if (a.meta.get("worker") or {}).get("state") == "running")
+                + sum(1 for a in members for r in a.meta.get("workers", []) if r["state"] == "starting"))
+
+    def _worker_auto(self, ag, rec: dict) -> None:
+        """Started at once, as your Approve would, when the project allows it: within the round limit for
+        handoffs without review, and the cap on running workers.  Else it waits, and its chat says why."""
+        cfg = self.cfg()
+        with self._handoff_lock:
+            p = self._project_of(ag)
+            limit, used = cfg["research"].get("yolo_rounds"), (p or {}).get("handoff_rounds", 0)
+            if not p or not p["workers_auto"] or p["id"] != rec["project"]:
+                wait = ""
+            elif rec["repo"] and rec["repo"] not in p["repos"]:
+                wait = f"{rec['repo']} isn't one of the project's repositories"
+            elif (n := self._live_workers(p["id"])) >= cfg["handoff"]["workers_max"]:
+                wait = f"{n} workers already running"
+            elif limit is not None and used >= limit:
+                self.projects.update(p["id"], handoff_paused=True)  # it waits in the inbox until you message an agent here
+                wait = f"{limit} rounds in a row without review"
+            else:
+                self.projects.update(p["id"], handoff_rounds=used + 1)
+                with ag.lock:
+                    rec["state"] = "starting"
+                    ag.save_meta()
+                wait = None
+        if wait is not None:
+            with ag.lock:
+                rec["wait"] = wait
+                ag.save_meta()
+            self._handoff_status(ag, rec["task"], f"Worker request waits: {wait}." if wait else "Worker request waits for the user.")
+            return
+        try:
+            self._worker_start(ag, rec, auto=f"round {used + 1} of {limit}" if limit is not None else f"round {used + 1}")
+        except ApiError as e:
+            self._handoff_status(ag, rec["task"], f"Worker {rec['name']} couldn't start without review: "
+                                                  f"{str(e).rstrip('.')}. It waits for the user.")
+
+    def _worker_name(self, pid: str, base: str) -> str:
+        """The name with the project's next worker number: "tester-w3", never one an agent has."""
+        with self._handoff_lock:
+            n = self.projects.get(pid)["workers_made"]
+            taken = {a.meta.get("name") for a in list(self.manager.agents.values())}
+            while True:
+                n += 1
+                suffix = f"-w{n}"
+                name = self._agent_name(base[:48 - len(suffix)].rstrip() + suffix)
+                if name not in taken:
+                    break
+            self.projects.update(pid, workers_made=n)
+        return name
+
+    def _worker_instructions(self, ag, rec: dict) -> str:
+        return (rec["job"] + "\n\nYou're a worker agent, started by " + (ag.meta.get("name") or ag.id) + " for this one job. "
+                f"When it's done, report back by writing ~/outbox/{self.HANDOFF_DIR}/reply-{rec['id']}.json, as "
+                '{"message": "...", "files": ["<path under ~/outbox>", ...]}, and then stop. You\'re archived after that.')
+
+    def _worker_start(self, ag, rec: dict, auto: str | None = None) -> dict:
+        """The worker, made from the project's defaults with nothing of the asker's: its files into its /inbox/<id>/
+        and the task as its first message, both as a handoff.  `rec` is claimed ("starting"), and waits again on failure."""
+        worker = None
+        try:
+            p = self._project_of(ag)
+            if not p or p["id"] != rec["project"]:
+                raise ApiError("the agent that asked isn't in that project any more")
+            if rec["repo"] and rec["repo"] not in C.repos(self.cfg()):
+                raise ApiError(f"{rec['repo']} isn't one of the repositories the bot's token covers")
+            d = p["defaults"]
+            new = self.api_create_agent({"name": self._worker_name(p["id"], rec["name"]), "profile": "coding", "mode": "ephemeral",
+                                         "auto_stop": False, "repo": rec["repo"], "project": p["id"], "role": "Worker",
+                                         "role_note": rec["why"][:ROLE_NOTE_MAX],
+                                         "image": d.get("image") if d.get("image") in list_base_images() else None,
+                                         "mcp": [n for n in d.get("mcp", []) if n in self.cfg().get("mcp_servers", {})]},
+                                        claude_md=self._worker_instructions(ag, rec))
+            worker = self.manager.get(new["id"])
+            with worker.lock:
+                worker.meta["worker"] = {"for": ag.id, "box": rec["id"], "state": "running", "since": time.time()}
+                worker.meta["handoffs_in"] = [{"id": rec["id"], "from": ag.id, "state": "open"}]
+                worker.save_meta()
+            send = {"id": rec["id"], "kind": "send", "files": rec["files"], "why": rec["why"], "message": rec["job"], "reply": True}
+            self._handoff_send(ag, send, worker, bool(p["handoff_auto"]), by_panel=True)
+        except (VMError, H.HandoffError, ApiError) as e:
+            if worker is not None:  # made, but it never got its task: it goes, so a retry doesn't make two
+                try:
+                    self.manager.delete(worker.id)
+                except VMError:
+                    pass
+                self._push_peers()
+            with ag.lock:
+                rec["state"] = "waiting"
+                ag.save_meta()
+            raise ApiError(self._sentence(e)) from None
+        name = worker.meta["name"]
+        with ag.lock:
+            rec.update(state="running", agent=worker.id, name=name, wait="")
+            ag.save_meta()
+        self._handoff_status(ag, rec["task"], f"Worker {name} started without review ({auto})." if auto
+                             else f"Worker {name} approved and started.")
+        return worker.public()
+
+    def api_worker_get(self, aid: str, rid: str) -> dict:
+        try:
+            ag = self.manager.get(aid)
+            with ag.lock:
+                rec = next((dict(r) for r in ag.meta.get("workers", []) if r["id"] == rid), None)
+            if rec is None:
+                raise ApiError("no such worker request", 404)
+            return {"worker": rec, "files": H.read_files(ag.paths.vm_dir, rid)}
+        except (VMError, H.HandoffError) as e:
+            raise ApiError(str(e)) from None
+
+    def api_worker(self, aid: str, rid: str, action: str, body) -> dict:
+        """A worker request that waits for you: started as the project would, or dismissed.
+        Claimed under the asker's lock, so two windows start one worker."""
+        try:
+            ag = self.manager.get(aid)
+        except VMError as e:
+            raise ApiError(str(e), 404) from None
+        with ag.lock:
+            rec = next((r for r in ag.meta.get("workers", []) if r["id"] == rid), None)
+            if rec is None or rec["state"] != "waiting":
+                raise ApiError("This request was decided already.", 404)
+            rec["state"] = "dismissed" if action == "dismiss" else "starting"
+            ag.save_meta()
+        self._handoff_rounds_reset(ag)  # you're in the loop again
+        if action == "dismiss":
+            self._handoff_status(ag, rec["task"], f"Worker {rec['name']} dismissed. Nothing was started.")
+            return {}
+        return {"agent": self._worker_start(ag, rec)}
+
+    def _worker_task_ended(self, ag, tid: str) -> None:
+        """A worker's task ended: once it replied it's done, and a failed one ends.  Else its idle clock starts."""
+        with ag.lock:
+            w = ag.meta.get("worker")
+            if not w or w.get("state") != "running":
+                return
+            got = next((e for e in ag.meta.get("handoffs_in", []) if e["id"] == w["box"]), None)
+            t = next((t for t in ag.meta.get("tasks", []) if t["id"] == tid), {})
+            if not (got and got["state"] != "open") and t.get("state") != "failed":
+                ag.meta["worker"] = dict(w, since=time.time())
+                ag.save_meta()
+                return
+        self._worker_end(ag, "replied" if got and got["state"] != "open" else "ended")
+
+    def worker_tick(self, now: float | None = None) -> None:
+        """A worker that sat idle without a reply for handoff.workers_idle_minutes ends."""
+        now = time.time() if now is None else now
+        idle = self.cfg()["handoff"]["workers_idle_minutes"] * 60
+        for ag in list(self.manager.agents.values()):
+            w = ag.meta.get("worker") or {}
+            if w.get("state") == "running" and now - w.get("since", now) >= idle and ag.meta.get("state") != "busy" and not ag.queue:
+                self._worker_end(ag, "ended")
+
+    def _worker_end(self, worker, outcome: str) -> None:
+        """Replied or given up on: its VM stops and it's archived, kept until you delete it.  The asker
+        is told when it ended without a reply, in its chat and its next message."""
+        with worker.lock:
+            w = worker.meta.get("worker")
+            if not w or w.get("state") != "running":
+                return
+            worker.meta["worker"] = dict(w, state=outcome)
+            worker.meta["archived"] = True
+            worker.save_meta()
+        self._push_peers()  # before it stops, so it isn't sent a policy halfway through
+        self.manager.stop(worker.id)
+        asker, name = self.manager.agents.get(w["for"]), worker.meta.get("name") or worker.id
+        if asker is None:
+            return
+        with asker.lock:
+            rec = next((r for r in asker.meta.get("workers", []) if r["id"] == w["box"]), None)
+            if rec:
+                rec["state"] = outcome
+            if outcome == "ended":
+                asker.meta["workers_ended"] = (asker.meta.get("workers_ended", []) + [name])[-10:]
+            asker.save_meta()
+        if outcome == "ended" and rec:
+            self._handoff_status(asker, rec["task"], f"Worker {name} ended without a reply.")
+
     def _backlog_dropped(self, ag) -> None:
         """An item whose task failed, was interrupted or cancelled goes back to open, so it isn't lost."""
         with ag.lock:
@@ -4057,7 +4352,7 @@ class App:
     def schedule_loop(self) -> None:
         while True:
             time.sleep(self.SCHEDULE_TICK)
-            for tick in (self.schedule_tick, self.checkin_tick, self.stuck_tick):
+            for tick in (self.schedule_tick, self.checkin_tick, self.stuck_tick, self.worker_tick):
                 try:
                     tick()
                 except Exception:  # noqa: BLE001 - never let one bad check end the loop
@@ -4572,6 +4867,11 @@ class App:
                     items.append({"kind": "new_agent", "key": f"newagent:{ag.id}:{r['id']}", "id": r["id"], "agent": ag.id,
                                   "created": r["created"], "name": r["name"], "role": r["role"], "role_note": r["role_note"],
                                   "why": r["why"], "repo": r["repo"], "for_project": r["project"], "instructions": r["instructions"]})
+            for r in m.get("workers", []):  # workers it asked for, which wait for you
+                if r["state"] == "waiting":
+                    items.append({"kind": "worker", "key": f"worker:{ag.id}:{r['id']}", "id": r["id"], "agent": ag.id,
+                                  "created": r["created"], "name": r["name"], "role": r["role"], "why": r["why"], "repo": r["repo"],
+                                  "job": r["job"], "files": r["files"], "for_project": r["project"], "wait": r.get("wait") or ""})
             for p in m.get("schedule_proposals", []):  # follow-ups it asked for
                 items.append({"kind": "schedule", "key": f"sched:{ag.id}:{p['id']}", "id": p["id"], "agent": ag.id,
                               "created": p["created"], "time": p["time"], "text": p["prompt"],
@@ -5782,6 +6082,10 @@ def make_handler(app: App):
                 elif (m := re.fullmatch(r"/api/schedules/([0-9a-f]{8})/(delete|run-now|enable|disable)", p)) and method == "POST":
                     self._body()
                     res = app.api_schedule_action(m.group(1), m.group(2))
+                elif (m := re.fullmatch(r"/api/agents/([0-9a-f]{8})/workers/([0-9a-f]{8})", p)) and method == "GET":
+                    res = app.api_worker_get(m.group(1), m.group(2))
+                elif (m := re.fullmatch(r"/api/agents/([0-9a-f]{8})/workers/([0-9a-f]{8})/(approve|dismiss)", p)) and method == "POST":
+                    res = app.api_worker(m.group(1), m.group(2), m.group(3), self._body())
                 elif (m := re.fullmatch(r"/api/agents/([0-9a-f]{8})/new-agents/([0-9a-f]{8})/(create|dismiss)", p)) and method == "POST":
                     res = app.api_new_agent(m.group(1), m.group(2), m.group(3), self._body())
                 elif (m := re.fullmatch(r"/api/agents/([0-9a-f]{8})/schedule-proposals/([0-9a-f]{8})/(approve|dismiss)", p)) and method == "POST":

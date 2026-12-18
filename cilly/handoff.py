@@ -182,12 +182,18 @@ def parse_request(text: str) -> dict:
         raise HandoffError(f'"message" is longer than {MESSAGE_MAX} characters')
     if not isinstance(reply, bool):
         raise HandoffError('"reply" must be true or false')
+    paths = outbox_paths(files)
+    if not paths and not message.strip():
+        raise HandoffError('it needs "files", a "message", or both')
+    return {"to": to.strip(), "why": " ".join(why.split()), "files": paths, "message": message.strip(), "reply": reply}
+
+
+def outbox_paths(files) -> list[str]:
+    """A request's "files": paths under ~/outbox, as the panel takes them.  None is no files."""
     if files is None:
         files = []
     if not isinstance(files, list) or not all(isinstance(f, str) for f in files):
         raise HandoffError('"files" must be a list of files in ~/outbox')
-    if not files and not message.strip():
-        raise HandoffError('it needs "files", a "message", or both')
     if len(files) > HANDOFF_FILES:
         raise HandoffError(f"it lists more than {HANDOFF_FILES} files")
     paths = [f.removeprefix("~/outbox/").strip("/") for f in files]
@@ -195,7 +201,7 @@ def parse_request(text: str) -> dict:
         raise HandoffError("a file name has characters the panel doesn't take, or isn't under ~/outbox")
     if len(set(paths)) != len(paths):
         raise HandoffError("a file is listed twice")
-    return {"to": to.strip(), "why": " ".join(why.split()), "files": paths, "message": message.strip(), "reply": reply}
+    return paths
 
 
 def validate_files(files, max_total: int) -> tuple[list[tuple[str, str]], int]:

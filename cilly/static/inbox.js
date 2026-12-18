@@ -9,7 +9,7 @@ const INBOX = { items: [], count: 0, loaded: false, filter: "" };
 const DONE_TAG = ["Sent without review", "ok"];
 const KIND = { questions: ["Questions", "accent"], review: ["Review", "accent"], research: ["Research request", "accent"], network: ["Network", "err"], findings: ["Findings", "warn"],
   note: ["Project note", "ok"], backlog: ["Backlog", "ok"], device: ["Device", "lavender"], schedule: ["Follow-up", "accent"],
-  handoff: ["Handoff", "accent"], new_agent: ["New agent", "lavender"], stuck: ["Stuck", "warn"] };
+  handoff: ["Handoff", "accent"], new_agent: ["New agent", "lavender"], stuck: ["Stuck", "warn"], worker: ["Worker", "lavender"] };
 // Who an item is from, for the line above its title
 function itemFrom(it) {
   if (it.kind === "device") return "A new device";
@@ -67,6 +67,7 @@ function itemTitle(it) {
   if (it.kind === "network") return `Allow ${it.host}${it.port === 443 ? "" : ":" + it.port}?`;
   if (it.kind === "findings") return it.for_agent ? `Forward findings to ${agentName(it.for_agent)}?` : `Findings from ${agentName(it.agent)}`;
   if (it.kind === "new_agent") return `${agentName(it.agent)} asks for a new agent: ${it.role || it.name}`;
+  if (it.kind === "worker") return `${agentName(it.agent)} wants a worker agent: ${it.role || it.name}`;
   if (it.kind === "handoff" && it.done) return it.reply_to ? `${agentName(it.agent)} replied to ${agentName(it.to)}`
     : `${agentName(it.agent)} sent ${it.files.length ? plural(it.files.length, "file") : "a message"} to ${agentName(it.to)}`;
   if (it.kind === "handoff") return it.reply_to ? `${agentName(it.agent)} replies to ${agentName(it.to)}`
@@ -93,6 +94,7 @@ function itemSummary(it) {
   if (it.kind === "handoff") return it.reply_to ? `Its answer to handoff ${it.reply_to}. Text from an agent, so check what it says.` : it.why;
   if (it.kind === "new_agent") return it.why;
   if (it.kind === "stuck") return [it.goal ? `Goal: ${it.goal}` : "", it.progress.total ? `${it.progress.done} of ${it.progress.total} done` : ""].filter(Boolean).join(" · ");
+  if (it.kind === "worker") return it.wait ? `Waits because ${it.wait}. ${it.why}` : it.why;
   const ra = it.research_agent ? agentName(it.research_agent) : null;
   return `${agentName(it.agent)} wants to ask ${ra || "a research agent"} a web question${it.error ? `. The last try failed with ${it.error}` : ""}`;
 }
@@ -146,6 +148,9 @@ function inboxCard(it) {
   else if (it.kind === "handoff") acts = [btn("Dismiss", () => decideHandoff(it, false)), btn("Review", open, true)];  // sent from the review page
   else if (it.kind === "new_agent") acts = isOwner() ? [btn("Dismiss", () => decideNewAgent(it, false)), btn("Review", open, true)] : [btn("Review", open)];  // created from the review page
   else if (it.kind === "stuck") acts = isOwner() ? [btn("Dismiss", () => dismissStuck(it)), btn("Review", open, true)] : [btn("Review", open)];
+  // a phone has room for two: tapping the card opens the review
+  else if (it.kind === "worker") acts = !isOwner() ? [btn("Review", open)] : [btn("Dismiss", () => decideWorker(it, false)), isPhone() ? "" : btn("Review", open),
+    btn("Approve", () => decideWorker(it, true), true)].filter(Boolean);
   else acts = [btn("Dismiss", () => dismissFindings(it)), btn("Review", open, true)];  // forwarding is on the review page
   const card = el("div", { class: isPhone() ? "m-card" : "inbox-item", role: "button", tabindex: 0, onclick: open },
     el("div", { class: "row nowrap small" }, el("span", { class: "tag " + cls }, label), el("span", { class: "muted ellipsis grow" }, itemFrom(it)),
@@ -189,6 +194,8 @@ const decideNewAgent = (it, yes, body) => act(() => api("POST", `/api/agents/${i
   yes ? `Created ${body?.name || it.name}` : "New agent dismissed");
 // the check waits as long again before it says so
 const dismissStuck = (it) => act(() => api("POST", `/api/projects/${it.project}/stuck/dismiss`, {}), "Dismissed");
+const decideWorker = (it, yes) => act(() => api("POST", `/api/agents/${it.agent}/workers/${it.id}/${yes ? "approve" : "dismiss"}`, {}),
+  yes ? `Started a worker for ${agentName(it.agent)}` : "Worker dismissed");
 const dismissFindings = (it) => act(() => api("POST", `/api/agents/${it.agent}/deliveries/${it.id}/dismiss`, {}), "Findings dismissed");
 async function allowHost(it, host, scope) {
   if (scope === "global" && !(await confirmModal(`Allow ${host} for all coding agents?`, "It's added to the global egress allowlist.", "Allow everywhere"))) return false;
@@ -232,6 +239,7 @@ VIEWS.review = {
     else if (it.kind === "handoff") actions = reviewHandoff(it, parts);
     else if (it.kind === "new_agent") actions = reviewNewAgent(it, parts);
     else if (it.kind === "stuck") actions = reviewStuck(it, parts);
+    else if (it.kind === "worker") actions = reviewWorker(it, parts);
     else actions = reviewFindings(it, parts);
     const ctxAgent = it.kind === "findings" ? it.for_agent : it.agent;
     if (ctxAgent && agentById(ctxAgent)) parts.push(contextCard(ctxAgent));
@@ -448,6 +456,33 @@ function reviewNewAgent(it, parts) {
     done(ok);
   } }, "Create");
   return [el("button", { class: "btn", onclick: async () => done(await decideNewAgent(it, false)) }, "Dismiss"), create];
+}
+// What the worker gets: the task as its first message and the files read-only, in the asker's project with its defaults
+function reviewWorker(it, parts) {
+  const body = el("div", {}, el("div", { class: "card-body muted" }, "Loading..."));
+  if (it.files.length && isOwner()) api("GET", `/api/agents/${it.agent}/workers/${it.id}`).then((r) => {
+    body.replaceChildren(...r.files.map((f) => el("div", {}, el("div", { class: "card-head mono" }, f.path), f.kind ? blobBody(f) : fileBody(f))));
+  }).catch((e) => body.replaceChildren(el("div", { class: "card-body err" }, e.message)));
+  parts.splice(3, 1, el("div", { class: "muted pretty" }, it.wait ? `It waits because ${it.wait}. Nothing starts until you approve it.` : "Nothing starts until you approve it."));
+  parts.push(
+    el("div", { class: "card stack tight" }, el("span", { class: "muted" }, "Why"), el("div", { class: "q-full" }, it.why),
+      el("span", { class: "muted" }, "Task"), el("div", { class: "q-full" }, it.job)),
+    el("div", { class: "kv-grid review-kv" },
+      el("span", { class: "muted" }, "Name"), el("span", {}, `${it.name}, with a number added`),
+      el("span", { class: "muted" }, "Project"), el("span", {}, projectName(it.for_project) || "None"),
+      el("span", { class: "muted" }, "Repository"), el("span", {}, it.repo || "None (scratch folder)"),
+      el("span", { class: "muted" }, "Files"), el("span", {}, it.files.length ? it.files.map((f) => `${f.path} (${fmtBytes(f.size)})`).join(", ") : "None"),
+      el("span", { class: "muted" }, "Afterwards"), el("span", {}, `Its reply goes to ${agentName(it.agent)} as a handoff reply, and then it's archived.`)),
+    it.files.length && isOwner() ? el("div", { class: "card flush" }, el("div", { class: "card-head" }, el("span", { class: "grow" }, "Text from an agent, so check what it says.")), body) : "",
+    el("div", { class: "muted small pretty" }, "It's an ephemeral coding agent with the project's defaults, and it starts right away."));
+  if (!isOwner()) return [el("span", { class: "muted" }, "Decide it from your PC.")];
+  const approve = el("button", { class: "btn accent", onclick: async () => {
+    approve.disabled = true;
+    const ok = await decideWorker(it, true);
+    if (ok === false) approve.disabled = false;
+    done(ok);
+  } }, "Approve");
+  return [el("button", { class: "btn", onclick: async () => done(await decideWorker(it, false)) }, "Dismiss"), approve];
 }
 function contextCard(aid) {
   const a = agentById(aid), box = el("div", { class: "stack tight context-body" }, el("span", { class: "muted" }, "loading…"));

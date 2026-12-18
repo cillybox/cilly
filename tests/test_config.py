@@ -253,6 +253,22 @@ class ConfigTests(unittest.TestCase):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 C.validate(cfg)
 
+    def test_workers_max_and_idle_minutes(self):
+        import copy
+        from cilly import config as C
+        self.assertEqual((C.DEFAULT_CONFIG["handoff"]["workers_max"], C.DEFAULT_CONFIG["handoff"]["workers_idle_minutes"]), (3, 60))
+        for key, oks, bads in (("workers_max", (0, 20), (-1, 21, "3", 2.5, True, None)),
+                               ("workers_idle_minutes", (5, 1440), (4, 1441, "60", 60.0, False, None))):
+            for ok in oks:
+                cfg = copy.deepcopy(C.DEFAULT_CONFIG)
+                cfg["handoff"][key] = ok
+                C.validate(cfg)
+            for bad in bads:
+                cfg = copy.deepcopy(C.DEFAULT_CONFIG)
+                cfg["handoff"][key] = bad
+                with self.assertRaises(ValueError, msg=f"{key}={bad!r}"):
+                    C.validate(cfg)
+
     def test_agent_sudo_is_gone(self):
         cfg = self.cfg()
         cfg["vm"]["agent_sudo"] = False  # left over in saved configs: fine

@@ -96,6 +96,17 @@ class ProjectStoreTests(unittest.TestCase):
         again = ProjectStore(self.path, "").get(pid)
         self.assertEqual((again["handoff_auto"], again["handoff_rounds"], again["handoff_paused"]), (True, 2, True))
 
+    def test_workers_without_review_are_off_unless_set_to_true(self):
+        pid = self.store.create("Lantern")["id"]
+        self.assertEqual((self.store.get(pid)["workers_auto"], self.store.get(pid)["workers_made"]), (False, 0))
+        for bad in ("yes", 1, "true", None, [True]):
+            self.assertFalse(self.store.update(pid, workers_auto=bad)["workers_auto"], bad)
+        for bad in (-1, True, "2", 2.0, None):
+            self.assertEqual(self.store.update(pid, workers_made=bad)["workers_made"], 0, bad)
+        self.store.update(pid, workers_auto=True, workers_made=3)
+        again = ProjectStore(self.path, "").get(pid)
+        self.assertEqual((again["workers_auto"], again["workers_made"]), (True, 3))
+
     def test_new_projects_keep_their_agents_to_themselves_and_saved_ones_stay_open(self):
         pid = self.store.create("Lantern")["id"]
         self.assertTrue(self.store.get(pid)["agents_private"])

@@ -1031,7 +1031,7 @@ function renderSidebar() {
   const list = STATE.agents_list.filter((a) => !UI.search || a.name.toLowerCase().includes(UI.search) || projectName(a.project).toLowerCase().includes(UI.search));
   const box = $("sb-agents");
   box.classList.toggle("compact", UI.compact);
-  if (!editingIn(box) && changed("sbAgents", [list.map((a) => [a.id, a.name, statusText(a), agentLine(a), a.pinned, a.project, a.archived, a.role, a.role_note]),
+  if (!editingIn(box) && changed("sbAgents", [list.map((a) => [a.id, a.name, statusText(a), agentLine(a), a.pinned, a.project, a.archived, a.role, a.role_note, !!a.worker]),
     (STATE.projects || []).map((p) => [p.id, p.name, p.pending.length]), UI.agentId, UI.projectId, UI.view, UI.search, UI.showArchived, [...UI.openGroups], UI.compact, isOwner()])) {
     box.replaceChildren();
     const row = (a, opts) => sidebarRow(a, { compact: UI.compact, ...opts });
@@ -1102,7 +1102,7 @@ function sidebarRow(a, { member = false, tag = false, compact = false } = {}) {
     e.stopPropagation(); menu(more);
   } }, "⋮");
   const summary = member && repeatsProjectRepo(a) ? "" : agentLine(a);
-  const ptag = () => (!tag ? "" : a.role ? roleChip(a, "sb-ptag") : projectById(a.project) ? el("span", { class: "sb-ptag", title: projectName(a.project) }, projectName(a.project)) : "");
+  const ptag = () => (!tag ? workerTag(a) : a.role ? roleChip(a, "sb-ptag") : projectById(a.project) ? el("span", { class: "sb-ptag", title: projectName(a.project) }, projectName(a.project)) : "");
   // the open agent's row isn't redrawn on a click, so the second click of a double-click lands on it
   const open = () => (UI.view === "agent" && UI.agentId === a.id && UI.tab === "chat" ? closeDrawer() : go("agent", { agentId: a.id, tab: "chat" }));
   const lines = (name) => {
@@ -1182,6 +1182,8 @@ function agentListMenu(a, rename, toProjects) {
   if (toProjects) showProjects(); else main();
   return box;
 }
+// A worker agent started for one job, under its project where no role chip says so
+const workerTag = (a) => (a.worker ? el("span", { class: "sb-ptag sb-wtag", title: `Worker for ${agentName(a.worker.for)}` }, "worker") : "");
 // What the agent does, as the owner set it. Other agents read it in their notes.
 function roleChip(a, cls = "role-chip") {
   if (!a.role) return "";

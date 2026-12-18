@@ -1060,7 +1060,8 @@ class AgentHandoffTests(unittest.TestCase):
     def test_the_two_caps_are_checked(self):
         from cilly import config as C
         cfg = json.loads(json.dumps(self.app.cfg()))
-        self.assertEqual(cfg["handoff"], {"max_file_bytes": 64 * 1024 * 1024, "max_bytes": 128 * 1024 * 1024})
+        self.assertEqual(cfg["handoff"], {"max_file_bytes": 64 * 1024 * 1024, "max_bytes": 128 * 1024 * 1024,
+                                          "workers_max": 3, "workers_idle_minutes": 60})
         for k, bad in (("max_file_bytes", 0), ("max_file_bytes", 65 * 1024 * 1024), ("max_file_bytes", True),
                        ("max_bytes", -1), ("max_bytes", "1"), ("max_bytes", 2 * 1024 ** 3)):
             c = json.loads(json.dumps(cfg))
@@ -1393,6 +1394,238 @@ class HandoffWithoutReviewTests(unittest.TestCase):
         self.switch(False)
         self.ask(coder, name="after.json")
         self.assertEqual(next(h for h in coder.meta["handoffs"] if h["name"] == "after.json")["state"], "waiting")
+
+
+class WorkerAgentTests(unittest.TestCase):
+    """A coding agent asks for a worker agent for one job: started under the project's rules, its reply comes
+    back as a handoff reply, and then it's archived."""
+    A = AgentHandoffTests
+    tearDown, wait, agent, log, status, write = A.tearDown, A.wait, A.agent, A.log, A.status, A.write
+    run_task = HandoffWithoutReviewTests.run_task
+
+    def setUp(self):
+        self.A.setUp(self)
+        cfg = json.loads(json.dumps(self.app.cfg()))
+        cfg["tokens"] = {"bot": {"repos": ["me/repo", "me/other"], "secret": {}}}
+        self.app.set_cfg(cfg)
+        self.app.secrets.set_pasted("token:bot", "ghp_bot")
+        self.pid = self.app.projects.create("Lantern")["id"]
+        self.app.api_project_update(self.pid, {"repos": ["me/repo"], "defaults": {"model": "opus", "effort": "high"}})
+        for a in (self.coder, self.events):
+            self.app.api_agent_organize(a.id, {"project": self.pid})
+
+    def switch(self, **kw):
+        return self.app.api_project_update(self.pid, kw)
+
+    def ask(self, a=None, **kw):
+        req = {"name": "tester", "role": "Tester", "why": "The parser needs a fuzz run.", "repo": "me/repo",
+               "task": "Fuzz the parser for an hour.", "files": ["report.md", "notes/todo.txt"], "reply": True, **kw}
+        self.write(a or self.coder, "worker.json", json.dumps(req))
+
+    def items(self):
+        return [i for i in self.app.api_inbox({})["items"] if i["kind"] == "worker"]
+
+    def workers(self):
+        return sorted((a for a in self.app.manager.agents.values() if a.meta.get("worker")), key=lambda a: a.meta["name"])
+
+    def project(self):
+        return self.app.projects.get(self.pid)
+
+    def test_with_the_switch_on_it_starts_at_once_with_the_projects_defaults(self):
+        app, coder = self.app, self.coder
+        from cilly.server import ApiError, device_may
+        self.assertFalse(self.project()["workers_auto"])
+        with self.assertRaises(ApiError):
+            self.switch(workers_auto="yes")
+        self.switch(workers_auto=True)
+        md = app.policy_for(coder)["claude_md"]
+        self.assertLess(md.index("~/outbox/new-agent.json"), md.index("~/outbox/worker.json"))
+        # starting one is the owner's, as making any agent another one asks for: a paired phone reads the inbox item only
+        self.assertFalse(device_may("GET", f"/api/agents/{coder.id}/workers/0123abcd"))
+        self.assertFalse(device_may("POST", f"/api/agents/{coder.id}/workers/0123abcd/approve"))
+        self.assertIn("Your project lets you start one without the user's review, with up to 3 running at once, "
+                      "and each counts as a round of the 3 in a row.", md)
+        self.ask()
+        self.wait(lambda: self.workers(), "the worker")
+        w = self.workers()[0]
+        rec = coder.meta["workers"][0]
+        m = w.meta
+        self.assertEqual((m["name"], m["mode"], m["project"], m["repo"], m["role"], m["role_note"], m["model"], m["auto_stop"]),
+                         ("tester-w1", "ephemeral", self.pid, "me/repo", "Worker", "The parser needs a fuzz run.", "opus", False))
+        self.assertEqual(m["worker"]["for"], coder.id)
+        self.assertEqual((rec["state"], rec["agent"], rec["name"]), ("running", w.id, "tester-w1"))
+        md = app.policy_for(w)["claude_md"]
+        self.assertIn("Fuzz the parser for an hour.\n\nYou're a worker agent, started by coder for this one job. When it's done, "
+                      f"report back by writing ~/outbox/handoff/reply-{rec['id']}.json", md)
+        self.wait(lambda: f"inbox {rec['id']} files=report.md,notes/todo.txt" in self.log(w), "the files delivered")
+        t = w.meta["tasks"][0]
+        self.assertEqual(t["from_agent"], coder.id)
+        self.assertTrue(t["instructions"].startswith(f"Handoff {rec['id']}: coder sent you these files, read-only: "
+                                                     f"/inbox/{rec['id']}/report.md, /inbox/{rec['id']}/notes/todo.txt."))
+        self.assertIn("Fuzz the parser for an hour.", t["instructions"])
+        self.assertIn(f"Worker tester-w1 started without review (round 1 of 3).", self.status(coder))
+        self.assertEqual(self.project()["handoff_rounds"], 1)
+        self.assertEqual((self.project()["workers_made"], self.items()), (1, []))
+        self.assertIn("tester-w1 (Worker): The parser needs a fuzz run.", "\n".join(app._peers_of(coder)))
+
+    def test_the_cap_holds_and_the_request_waits(self):
+        cfg = json.loads(json.dumps(self.app.cfg()))
+        cfg["handoff"]["workers_max"] = 1
+        self.app.set_cfg(cfg)
+        self.switch(workers_auto=True)
+        self.ask()
+        self.wait(lambda: self.workers(), "the worker")
+        self.ask(name="second")
+        self.assertIn("Worker request waits: 1 workers already running.", self.status(self.coder))
+        self.assertEqual([w.meta["name"] for w in self.workers()], ["tester-w1"])
+        self.assertEqual([(i["name"], i["wait"]) for i in self.items()], [("second", "1 workers already running")])
+        self.app.api_worker(self.coder.id, self.items()[0]["id"], "approve", {})  # you may go past it
+        self.assertEqual([w.meta["name"] for w in self.workers()], ["second-w2", "tester-w1"])
+
+    def test_the_round_limit_counts_workers_too(self):
+        cfg = json.loads(json.dumps(self.app.cfg()))
+        cfg["research"]["yolo_rounds"] = 1
+        self.app.set_cfg(cfg)
+        self.switch(workers_auto=True)
+        self.ask()
+        self.wait(lambda: self.workers(), "the worker")
+        self.ask(name="second")
+        self.assertIn("Worker request waits: 1 rounds in a row without review.", self.status(self.coder))
+        self.assertEqual((self.project()["handoff_rounds"], self.project()["handoff_paused"]), (1, True))
+        self.assertEqual(len(self.workers()), 1)
+
+    def test_a_repository_outside_the_project_waits_for_you(self):
+        self.switch(workers_auto=True)
+        self.ask(repo="me/other")
+        self.assertIn("Worker request waits: me/other isn't one of the project's repositories.", self.status(self.coder))
+        self.assertEqual((self.workers(), len(self.items())), ([], 1))
+
+    def test_with_the_switch_off_it_waits_and_approve_starts_it(self):
+        app, coder = self.app, self.coder
+        self.assertIn("The user approves each one first.", app.policy_for(coder)["claude_md"])
+        self.ask()
+        self.wait(lambda: self.items(), "the inbox item")
+        it = self.items()[0]
+        self.assertEqual((it["agent"], it["name"], it["role"], it["why"], it["repo"], it["job"], it["for_project"], it["wait"]),
+                         (coder.id, "tester", "Tester", "The parser needs a fuzz run.", "me/repo", "Fuzz the parser for an hour.", self.pid, ""))
+        self.assertEqual([f["path"] for f in it["files"]], ["report.md", "notes/todo.txt"])
+        self.assertIn("Worker request waits for the user.", self.status(coder))
+        self.assertEqual(self.workers(), [])
+        got = app.api_worker_get(coder.id, it["id"])
+        self.assertEqual(got["files"][1], {"path": "notes/todo.txt", "content": "1. ship it\n"})
+        app.api_worker(coder.id, it["id"], "approve", {})
+        w = self.workers()[0]
+        self.assertEqual((w.meta["name"], w.meta["mode"], w.meta["project"]), ("tester-w1", "ephemeral", self.pid))
+        self.assertIn("Worker tester-w1 approved and started.", self.status(coder))
+        self.assertEqual(self.project()["handoff_rounds"], 0)  # you approved it
+        from cilly.server import ApiError
+        with self.assertRaises(ApiError):
+            app.api_worker(coder.id, it["id"], "approve", {})  # not twice
+        self.assertEqual(self.items(), [])
+        self.ask(name="other", why="Another job.")
+        self.wait(lambda: self.items(), "the second request")
+        app.api_worker(coder.id, self.items()[0]["id"], "dismiss", {})
+        self.assertIn("Worker other dismissed. Nothing was started.", self.status(coder))
+        self.assertEqual((self.items(), len(self.workers())), ([], 1))
+
+    def test_only_a_coding_agent_in_the_project_may_ask(self):
+        self.switch(workers_auto=True)
+        ra = self.agent("researcher", profile="research")
+        self.app.api_agent_organize(ra.id, {"project": self.pid})
+        self.write(ra, "worker.json", json.dumps({"name": "x", "why": "y", "task": "z"}))
+        self.assertNotIn("worker.json", self.app.policy_for(ra)["claude_md"])
+        loner = self.agent("loner")
+        self.assertNotIn("worker.json", self.app.policy_for(loner)["claude_md"])
+        self.ask(loner)
+        self.assertIn("Worker in ~/outbox/worker.json refused: only an agent in a project can start worker agents.", self.status(loner))
+        other = self.app.projects.create("Other")["id"]  # its own project doesn't allow it, and Lantern's switch isn't its
+        self.app.api_agent_organize(loner.id, {"project": other})
+        self.write(loner, "worker.json", json.dumps({"name": "tester", "why": "y", "task": "z", "repo": None}))
+        self.assertEqual([(r["project"], r["state"]) for r in loner.meta["workers"]], [(other, "waiting")])
+        self.ask(project="Lantern")
+        self.assertIn("Worker in ~/outbox/worker.json refused: a worker is always in your own project, so leave out \"project\".",
+                      self.status(self.coder))
+        self.assertEqual(self.workers(), [])
+        self.assertNotIn("workers", ra.meta)
+
+    def test_a_request_that_doesnt_fit_is_refused_with_the_reason(self):
+        self.write(self.coder, "worker.json", "not json")
+        for kw in ({"name": "bad/name"}, {"repo": "other/repo"}, {"why": ""}, {"task": ""}, {"task": "x" * 4001},
+                   {"reply": False}, {"files": ["../etc/passwd"]}, {"files": ["missing.md"]}, {"profile": "research"}):
+            self.ask(**kw)
+        where = "Worker in ~/outbox/worker.json refused: "
+        st = self.status(self.coder)
+        for line in ["it isn't JSON.", "a name can use letters, digits, spaces and . _ - (up to 48).",
+                     "other/repo isn't one of the repositories the bot's token covers.", "\"why\" is missing.", "\"task\" is missing.",
+                     "\"task\" is longer than 4,000 characters.", "\"reply\" must be true, since a worker always reports back.",
+                     "a file name has characters the panel doesn't take, or isn't under ~/outbox.", "missing.md isn't a file in ~/outbox.",
+                     "a worker is a coding agent, since a research agent has the open web."]:
+            self.assertIn(where + line, st)
+        self.assertEqual((self.items(), self.workers()), ([], []))
+
+    def test_the_reply_comes_back_and_the_worker_is_archived(self):
+        app, coder = self.app, self.coder
+        self.switch(workers_auto=True, handoff_auto=True)
+        self.ask()
+        self.wait(lambda: self.workers(), "the worker")
+        w, rec = self.workers()[0], coder.meta["workers"][0]
+        self.wait(lambda: w.meta["tasks"] and w.meta["tasks"][-1]["state"] == "done", "the worker's task")
+        self.wait(lambda: coder.meta["tasks"][-1]["state"] == "done", "the asker's task")
+        self.write(w, f"handoff/reply-{rec['id']}.md", "No crashes found.")
+        self.wait(lambda: f"inbox {rec['id']} files=reply.md" in self.log(coder), "the reply delivered")
+        self.wait(lambda: w.meta.get("archived"), "the worker archived")
+        self.assertEqual((w.meta["worker"]["state"], rec["state"]), ("replied", "replied"))
+        self.assertIn("Reply to coder was sent without review (round 2 of 3).", self.status(w))
+        self.wait(lambda: not w.running, "the worker stopped")
+        self.assertNotIn("tester-w1", "\n".join(app._peers_of(coder)))
+
+    def test_without_handoffs_without_review_the_reply_waits_for_you(self):
+        app, coder = self.app, self.coder
+        self.switch(workers_auto=True)
+        self.ask()
+        self.wait(lambda: self.workers(), "the worker")
+        w, rec = self.workers()[0], coder.meta["workers"][0]
+        self.wait(lambda: w.meta["tasks"] and w.meta["tasks"][-1]["state"] == "done", "the worker's task")
+        self.write(w, f"handoff/reply-{rec['id']}.md", "No crashes found.")
+        self.wait(lambda: w.meta.get("archived"), "the worker archived")
+        it = next(i for i in app.api_inbox({})["items"] if i["kind"] == "handoff")
+        self.assertEqual((it["agent"], it["to"], it["reply_to"]), (w.id, coder.id, rec["id"]))
+        self.wait(lambda: not w.running, "the worker stopped")
+        app.api_handoff_action(w.id, it["id"], "approve", {})
+        self.wait(lambda: f"inbox {rec['id']} files=reply.md" in self.log(coder), "the reply delivered")
+
+    def test_a_failed_or_idle_worker_ends_and_the_asker_is_told(self):
+        app, coder = self.app, self.coder
+        self.switch(workers_auto=True)
+        self.ask()
+        self.wait(lambda: self.workers(), "the worker")
+        w = self.workers()[0]
+        self.wait(lambda: w.meta["tasks"] and w.meta["tasks"][-1]["state"] == "done", "the worker's task")
+        tid = w.meta["tasks"][-1]["id"]
+        app.after_task(w, tid)  # done without a reply: it may still be asked something
+        self.assertFalse(w.meta.get("archived"))
+        w.update_task(tid, state="failed")
+        app.after_task(w, tid)
+        self.assertTrue(w.meta["archived"])
+        self.assertEqual((w.meta["worker"]["state"], coder.meta["workers"][0]["state"]), ("ended", "ended"))
+        self.assertIn("Worker tester-w1 ended without a reply.", self.status(coder))
+        self.wait(lambda: coder.meta["tasks"][-1]["state"] == "done", "the asker's task")
+        t = app.api_agent_message(coder.id, {"instructions": "Carry on"})["task"]
+        self.assertTrue(next(x for x in coder.meta["tasks"] if x["id"] == t)["instructions"].endswith(
+            "A note from cilly. Worker tester-w1 ended without a reply."))
+        self.assertNotIn("workers_ended", coder.meta)
+        # one that sits idle without a reply ends too
+        self.wait(lambda: coder.meta["tasks"][-1]["state"] == "done", "the asker's task")
+        self.ask(name="slow", why="Another job.")
+        self.wait(lambda: len(self.workers()) == 2, "the second worker")
+        slow = next(a for a in self.workers() if a.meta["name"] == "slow-w2")
+        self.wait(lambda: slow.meta["tasks"] and slow.meta["tasks"][-1]["state"] == "done", "its task")
+        time.sleep(0.3)
+        app.worker_tick(time.time() + 59 * 60)
+        self.assertFalse(slow.meta.get("archived"))
+        app.worker_tick(time.time() + 61 * 60)
+        self.assertTrue(slow.meta["archived"])
+        self.assertIn("Worker slow-w2 ended without a reply.", self.status(coder))
 
 
 class NameTests(unittest.TestCase):

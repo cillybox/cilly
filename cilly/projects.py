@@ -2,7 +2,7 @@
 
 A project holds a goal and instructions for CLAUDE.md, extra allowed hosts, its repositories,
 defaults for new agents, a research agent, whether its agents keep to themselves, whether
-its coding agents may hand work to each other without your review, files every agent gets
+its coding agents may hand work to each other or start worker agents without your review, files every agent gets
 read-only, and notes: things worth remembering that agents suggest and you approve.
 
 Settings live in projects.json (config dir, mode 0600, no secrets in it); files in
@@ -128,7 +128,7 @@ def _blank(pid: str, name: str) -> dict:
                          "model_server": None, "skip_global": [], "account": None, "disk_gb": None},
             "research_agent": None, "research_auto": False, "route": None,
             "agents_private": True, "handoff_auto": False, "handoff_rounds": 0, "handoff_paused": False,
-            "notes": [], "pending": [], "seen": [], "files": [], "stuck": None, "stuck_until": None, "stuck_seen": []}
+            "workers_auto": False, "workers_made": 0, "notes": [], "pending": [], "seen": [], "files": [], "stuck": None, "stuck_until": None, "stuck_seen": []}
 
 
 def _checked(p: dict) -> dict | None:
@@ -179,6 +179,10 @@ def _checked(p: dict) -> dict | None:
     hr = p.get("handoff_rounds")
     out["handoff_rounds"] = hr if type(hr) is int and 0 <= hr <= 1_000_000 else 0
     out["handoff_paused"] = p.get("handoff_paused") is True
+    # its coding agents may start worker agents here for one job without your review (counted as rounds above)
+    out["workers_auto"] = p.get("workers_auto") is True
+    wm = p.get("workers_made")  # workers ever made here, which numbers the next one's name
+    out["workers_made"] = wm if type(wm) is int and 0 <= wm <= 1_000_000 else 0
     for key, limit in (("notes", MAX_NOTES), ("pending", MAX_PENDING)):
         out[key] = [{"id": n["id"], "text": clean_text(n.get("text"), MAX_NOTE), "created": str(n.get("created") or "")[:40],
                      "agent": n.get("agent") if isinstance(n.get("agent"), str) else None}

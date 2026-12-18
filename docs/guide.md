@@ -380,6 +380,28 @@ A coding agent can ask you for a new permanent agent, such as a coordinator that
 
 The request waits in your inbox: "coder asks for a new agent: Reviewer". **Review** shows why it asks and every field, and you can change any of them first: the name, role, note, repository (from the ones your token covers), project and instructions. **Create** makes a persistent coding agent with the project's defaults for its image, model and MCP servers, and starts it. **Dismiss** makes nothing. Either way the agent that asked gets a line in its chat, and once the new agent exists, it's in every coding agent's list of others. Only the panel on your PC can create or dismiss it. A paired phone can read the request.
 
+### Worker agents
+
+A coding agent in a project can ask for a worker: a new agent with its own VM that does one job, reports back and is archived. It's for work in another repository or with other tools, or to keep a long job out of the asker's own conversation. A Claude Code subagent can't do that, since it runs in the same VM, with the same repository, sites and context. The agent writes `~/outbox/worker.json` before its turn ends:
+
+```json
+{"name": "fuzzer", "role": "Tester", "why": "The parser needs a fuzz run.", "repo": "me/parser",
+ "task": "Fuzz the parser for an hour and report the crashes.", "files": ["report.md"], "reply": true}
+```
+
+- `name` follows the rules for agent names. The worker's name gets the project's next worker number, such as `fuzzer-w3`, so it never takes another agent's name.
+- `why` and `task` are needed, up to 500 and 4000 characters. `role` is up to 40.
+- `repo` is null or one of the repositories your bot's token covers. `files` are paths under `~/outbox`, with the same limits and checks as a handoff's. `reply` is true or left out, since a worker always reports back.
+- The file is read like `new-agent.json`: at most 64 KiB, secrets the panel knows hidden, read once while it stays the same, and at most 3 requests from one agent wait at a time. One that doesn't fit is refused, and the agent's chat says why. Research agents, and agents in no project, can't ask.
+
+The worker is always in the asker's project: an ephemeral coding agent, without memory, with the project's defaults for its image, model, effort, MCP servers, plugins and skills, its allowed sites and its route. It gets nothing of the asker's, only what the project gives any new agent. Its role is "Worker", its note is the `why`, and its own instructions are the task with a line telling it to write `~/outbox/handoff/reply-<id>.json` and then stop. The files go read-only to its `/inbox/<id>/`, and the task arrives as its first message, framed as a handoff from the asker.
+
+**Approval.** A project's Settings tab has a third switch in the Handoffs card, **Agents here may start worker agents for one job**. It's off unless you turn it on, and only the PC can change it. When it's off, the request waits in your inbox: "coder wants a worker agent: Tester". **Review** shows why, the task, the repository and the files. **Approve** starts the worker and **Dismiss** starts nothing. Only the panel on your PC can approve or dismiss it. When it's on, the worker starts at once, and the asker's chat says "Worker fuzzer-w3 started without review (round 1 of 3)." Each worker counts as one of the rounds handoffs without review count (`research.yolo_rounds`). The request still waits for you when the round limit is reached, when the repository isn't one of the project's, or when `handoff.workers_max` workers (3 by default) already run in the project: "Worker request waits: 3 workers already running." You can approve it anyway.
+
+**The result.** The worker's reply goes back through the handoff reply path: at once when the project lets its agents hand work to each other without your review, else it waits in your inbox like any reply. Then the worker's VM stops and the worker is archived. A worker whose task fails, or that sits idle without a reply for `handoff.workers_idle_minutes` (60 by default), is archived too, and the asker gets "Worker fuzzer-w3 ended without a reply." in its chat and at the end of its next message. An archived worker stays until you delete it. Nothing deletes it on its own.
+
+The sidebar shows a worker under its project with a small "worker" tag, and elsewhere with its role chip. The project's agents, **Who's who** and the other agents' notes list it while it runs. The asker's Research tab lists its worker requests among its handoffs, with their state: waiting, running, replied or ended.
+
 ## MCP servers
 
 You don't set MCP servers up inside the VMs. Keep a library of them in **Claude policy → MCP servers**, and turn them on per agent.
