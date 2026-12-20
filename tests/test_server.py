@@ -2913,6 +2913,39 @@ class ServerTests(unittest.TestCase):
         finally:
             self.app.manager.delete(ag.id)
 
+    def test_the_inject_limit_is_for_one_time_copies_only(self):
+        from cilly.server import ApiError
+        folder = os.path.join(self.tmp.name, "videos")
+        os.makedirs(folder)
+        with open(os.path.join(folder, "clip.bin"), "wb") as f:
+            f.write(b"\0" * 3000)
+        ag = self.app.manager.create(name="v", mode="persistent", repo=None, agent="claude", cpus=1, memory_mb=1024,
+                                     auto_stop=False, branch_prefix="agent/")
+        try:
+            cfg = json.loads(json.dumps(self.app.cfg()))
+            cfg["inject"]["max_bytes"] = 2000
+            self.app.set_cfg(cfg)
+            st, _, b = self.req("POST", "/api/inject/scan", {"path": folder}, headers=self.auth())
+            self.assertEqual(st, 200, b)  # the scan itself has no byte cap
+            mid = json.loads(b)["id"]
+            st, _, b = self.req("POST", f"/api/agents/{ag.id}/inject", {"manifest_id": mid, "mode": "copy"}, headers=self.auth())
+            self.assertEqual(st, 400)
+            self.assertEqual(json.loads(b)["error"], f"{os.path.realpath(folder)} is 3 KB, more than the 2 KB a one-time copy may be. "
+                             "Inject it as a live share, which copies nothing, or raise the limit under Settings, VM limits.")
+            st, _, b = self.req("POST", f"/api/agents/{ag.id}/inject", {"manifest_id": mid, "mode": "share"}, headers=self.auth())
+            self.assertEqual(st, 200, b)
+            self.assertEqual(json.loads(b)["inject_source"]["mode"], "share")
+            m, mode, _ = self.app._inject_for_start(ag, None)  # a remembered share stays fine at the next start
+            self.assertEqual((m.total_bytes, mode), (3000, "share"))
+            cfg["inject"]["allow_live_share"] = False  # without live shares it would become a copy, which is over the limit
+            self.app.set_cfg(cfg)
+            with self.assertRaises(ApiError) as e:
+                self.app._inject_for_start(ag, None)
+            self.assertIn("more than the 2 KB a one-time copy may be", str(e.exception))
+            self.assertEqual(self.app.api_state({})["inject_max_bytes"], 2000)
+        finally:
+            self.app.manager.delete(ag.id)
+
     def test_a_host_folder_saved_without_starting(self):
         from cilly.server import ApiError
         folder, outside = os.path.join(self.tmp.name, "spec"), os.path.join(self.tmp.name, "secret.txt")

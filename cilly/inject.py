@@ -210,7 +210,7 @@ def _resolve_symlink(root: str, parent_rel: str, raw: str) -> str | None:
     return os.path.relpath(real, base)
 
 
-def scan(path: str, *, max_bytes: int = 4 * 1024**3, home: str | None = None) -> Manifest:
+def scan(path: str, *, max_bytes: int | None = None, home: str | None = None) -> Manifest:
     root = check_allowed_root(path, home)
     try:
         root_fd = os.open(root, _O_DIR)
@@ -226,7 +226,7 @@ def scan(path: str, *, max_bytes: int = 4 * 1024**3, home: str | None = None) ->
     return m
 
 
-def _walk(m: Manifest, dfd: int, prefix: str, depth: int, budget: dict, max_bytes: int) -> None:
+def _walk(m: Manifest, dfd: int, prefix: str, depth: int, budget: dict, max_bytes: int | None) -> None:
     if depth > MAX_DEPTH:
         m.issues.append(Issue(prefix, "too_deep", f"deeper than {MAX_DEPTH} levels, skipped", "info"))
         return
@@ -306,7 +306,7 @@ def _walk(m: Manifest, dfd: int, prefix: str, depth: int, budget: dict, max_byte
                                st.st_ino, st.st_nlink))
         m.file_count += 1
         m.total_bytes += st.st_size
-        if m.total_bytes > max_bytes:
+        if max_bytes is not None and m.total_bytes > max_bytes:
             raise InjectError(f"folder is larger than the configured limit ({size_text(max_bytes)})")
 
 

@@ -41,6 +41,12 @@ class InjectTests(unittest.TestCase):
         self.assertEqual(m.file_count, 3)
         self.assertFalse(m.needs_ack)
 
+    def test_the_byte_cap_is_only_applied_when_given(self):
+        self.assertEqual(scan(self.root, home=self.home, max_bytes=10**9).total_bytes, self._scan().total_bytes)
+        with self.assertRaises(InjectError) as e:
+            scan(self.root, home=self.home, max_bytes=4)
+        self.assertIn("larger than the configured limit (4 bytes)", str(e.exception))
+
     def test_symlink_outside_rejected(self):
         os.symlink(os.path.join(self.home, ".ssh", "id_ed25519"), os.path.join(self.root, "key"))
         os.symlink("../../.ssh", os.path.join(self.root, "docs", "ssh"))

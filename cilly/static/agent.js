@@ -3040,7 +3040,10 @@ function makeInjectWidget(scratchAllowed, { onChange = () => {}, mode = "copy", 
       el("div", { class: "muted pretty" }, `${m.root}: ${plural(m.file_count, "file")}, ${plural(m.dir_count, "folder")}, ${plural(m.symlink_count, "internal symlink")}, total ${fmtBytes(m.total_bytes)}. ` +
         `Secret content scan covered ${m.content_scanned_files} text files` + (m.content_scan_truncated ? " (truncated)." : ".")),
       seg([["copy", "One-time copy"], ...(STATE.allow_live_share ? [["share", "Live share"]] : [])], mode, (v) => { mode = v; }),
-      el("div", { class: "muted" }, "Appears inside the VM at /inject (read-only). The original folder is never opened by the VM."),
+      el("div", { class: "muted" }, "Appears inside the VM at /inject (read-only). The original folder is never opened by the VM."
+        + (STATE.allow_live_share ? " A one-time copy goes into a disk file on this PC. A live share copies nothing, has no size limit, and the agent sees later changes." : "")),
+      STATE.inject_max_bytes && m.total_bytes > STATE.inject_max_bytes ? el("div", { class: "warn" },
+        `Over the ${fmtBytes(STATE.inject_max_bytes)} a one-time copy may be: ` + (STATE.allow_live_share ? "pick Live share, or raise the limit under Settings, VM limits." : "raise the limit under Settings, VM limits.")) : "",
       scratchAllowed?.() ? el("div", { class: "row nowrap" }, sw(toScratch, (on, b) => { toScratch = on; setSw(b, on); }),
         el("span", { class: "pretty" }, "Also copy it to ~/scratch so the agent can edit it. Your folder never changes.")) : "",
       warns.length ? el("div", { class: "warn" }, `⚠ ${plural(warns.length, "warning")} to review before injecting`) : "",

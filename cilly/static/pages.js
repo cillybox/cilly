@@ -1038,8 +1038,8 @@ VIEWS.settings = {
           setRow("Default disk (GB)", "For a new agent", P.disk, "A disk is a thin file: this PC only gives up the space an agent writes. "
             + "A bigger disk needs a VM image built with this version of cilly."),
           setRow("Max disk (GB)", "The most an agent may ask for", P.maxd),
-          setRow("Inject limit (GB)", "The most a host folder may hold when you inject it", P.injectMax,
-            "An injected folder is copied into a read-only disk for the VM, so it needs that much free space on this PC while the agent runs."))),
+          setRow("Inject limit (GB)", "The most a host folder may hold as a one-time copy", P.injectMax,
+            "A one-time copy goes into a read-only disk file for the VM, so it needs that much free space on this PC while the agent runs. A live share copies nothing and has no limit."))),
         setCard("Agents on their own", "How long agents keep running, and how far they go, without you.", rows(
           setRow("Stop when idle", "For persistent agents without their own setting", P.idle, "Stop when idle is for persistent agents that don't have their own setting. "
             + "Ephemeral agents, ephemeral agents with memory and research agents start with it off. Change it per agent in its ··· menu."),

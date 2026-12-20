@@ -1185,6 +1185,7 @@ class App:
             "host": HOST.info(tools),  # the distribution, and the command for each missing piece
             "service": L.service_status(),  # starts with your login
             "allow_live_share": cfg["inject"].get("allow_live_share", False),
+            "inject_max_bytes": cfg["inject"]["max_bytes"],
             "mcp_servers": {n: {"type": s.get("type", "stdio"), "hosts": C.mcp_hosts(s), "secrets": C.mcp_vars(s),
                                 **({"oauth": oauth[n]} if n in oauth else {})}
                             for oauth in [self.oauth_states()] for n, s in cfg.get("mcp_servers", {}).items()},
@@ -1345,7 +1346,7 @@ class App:
     def api_inject_scan(self, body) -> dict:
         path = str(body.get("path", ""))
         try:
-            m = scan(path, max_bytes=self.cfg()["inject"]["max_bytes"])
+            m = scan(path)
         except InjectError as e:
             raise ApiError(str(e)) from None
         m.created = time.time()
@@ -1366,7 +1367,15 @@ class App:
             raise ApiError("inject mode must be copy or share")
         if manifest.needs_ack and inject.get("ack_warnings") is not True:
             raise ApiError("the folder has warnings that must be acknowledged")
+        self._check_copy_size(manifest, mode)
         return manifest, mode
+
+    def _check_copy_size(self, manifest, mode: str) -> None:
+        """A one-time copy goes into a disk file on this PC, so it has a limit.  A live share copies nothing."""
+        most = self.cfg()["inject"]["max_bytes"]
+        if mode == "copy" and manifest.total_bytes > most:
+            raise ApiError(f"{manifest.root} is {H.size_text(manifest.total_bytes)}, more than the {H.size_text(most)} a one-time copy "
+                           "may be. Inject it as a live share, which copies nothing, or raise the limit under Settings, VM limits.")
 
     @staticmethod
     def _warn_keys(manifest) -> list:
@@ -1408,7 +1417,7 @@ class App:
         if not src or ag.meta.get("profile") == "research":
             return None, None, False
         try:
-            m = scan(src["root"], max_bytes=self.cfg()["inject"]["max_bytes"])
+            m = scan(src["root"])
         except InjectError as e:
             raise ApiError(f"this agent gets {src['root']} at every start, but it can't be used now ({e}). "
                            "Pick a folder again under Start, or stop injecting it.") from None
@@ -1417,6 +1426,7 @@ class App:
             raise ApiError(f"{src['root']} has {len(new)} new warning(s) since you approved it. "
                            "Pick it again under Start to review them.")
         mode = src.get("mode") if src.get("mode") == "copy" or self.cfg()["inject"].get("allow_live_share") else "copy"
+        self._check_copy_size(m, mode)
         return m, mode, self._to_scratch(ag, {"to_scratch": src.get("to_scratch") is True})
 
     # -- routes -------------------------------------------------------------------
