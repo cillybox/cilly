@@ -795,7 +795,7 @@ def validate(cfg: dict) -> None:
         raise ValueError(f"vm.idle_stop_minutes must be one of {', '.join(map(str, IDLE_STOP_CHOICES))} (0 is off)")
     if not re.fullmatch(r"[A-Za-z0-9_.=,+-]{1,200}", str(vm.get("cpu_model", ""))):
         raise ValueError("vm.cpu_model must look like a QEMU -cpu value, e.g. host or host,pmu=off")
-    for sect, keys in (("exports", ("max_bytes", "max_files")), ("attachments", ("max_file_bytes", "max_files"))):
+    for sect, keys in (("exports", ("max_bytes", "max_files")), ("attachments", ("max_file_bytes", "max_files")), ("inject", ("max_bytes",))):
         for k in keys:
             if not isinstance(cfg[sect][k], int) or cfg[sect][k] <= 0:
                 raise ValueError(f"{sect}.{k} must be a positive integer")

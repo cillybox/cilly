@@ -635,7 +635,7 @@ VIEWS.policy = {
         const files = [...pick.files];
         pick.value = "";
         for (const f of files) {
-          if (f.size > 10 * 1024 * 1024) { toast(`${f.name} is over 10 MiB`, true); continue; }
+          if (f.size > 10 * 1024 * 1024) { toast(`${f.name} is over ${fmtBytes(10 * 1024 * 1024)}`, true); continue; }
           try {
             const r = await api("POST", "/api/skills", { name: f.name, data: await fileToBase64(f) });
             toast(`${r.skill.replaced ? "Updated" : "Added"} ${r.skill.name}. ${r.skill.replaced ? "Agents that have it get the new one." : "Turn it on for an agent from its message box."}`);
@@ -914,7 +914,7 @@ VIEWS.settings = {
     const P = VIEWS.settings.p, R = P.network.routes;
     return { github: JSON.stringify([Object.entries(P.github.chosen).map(([n, set]) => [n, [...set].sort()]), P.branches.mode, P.branches.prefix.value, P.github.idents]),
       network: JSON.stringify([P.network.allow.value, P.network.never, R.routes, R.route, R.own, R.doh, R.keep, R.pushOwn]),
-      vm: JSON.stringify([P.cpus.value, P.mem.value, P.maxc.value, P.maxm.value, P.disk?.value, P.maxd?.value, P.idle.value, P.yolo.value, P.yoloAll.classList.contains("on")]),
+      vm: JSON.stringify([P.cpus.value, P.mem.value, P.maxc.value, P.maxm.value, P.disk?.value, P.maxd?.value, P.injectMax?.value, P.idle.value, P.yolo.value, P.yoloAll.classList.contains("on")]),
       speech: JSON.stringify([P.spOn.classList.contains("on"), P.spUrl.value, P.spMax.value]), host: String(P.shareTz.classList.contains("on")),
       advanced: P.json.value };
   },
@@ -1003,6 +1003,7 @@ VIEWS.settings = {
     // vm
     P.cpus = num(c.vm.cpus, 1); P.mem = num(c.vm.memory_mb, 512, 256); P.maxc = num(c.vm.max_cpus, 1); P.maxm = num(c.vm.max_memory_mb, 512, 256);
     P.disk = num(c.vm.disk_gb ?? 20, 20, 10); P.maxd = num(c.vm.max_disk_gb ?? 200, 20, 10);
+    P.injectMax = num(Math.round((c.inject?.max_bytes ?? 4 * 1024 ** 3) / 1e8) / 10, 1, 1);  // bytes to GB, one decimal
     P.idle = el("select", { class: "input", "aria-label": "Stop when idle" }, IDLE_STOP.map(([v, label]) => el("option", { value: v }, label)));
     P.idle.value = String(c.vm.idle_stop_minutes);
     // YOLO: how many questions in a row an agent may send without you (null = no limit)
@@ -1036,7 +1037,9 @@ VIEWS.settings = {
           setRow("Default memory (MiB)", "For a new agent", P.mem), setRow("Max memory (MiB)", "The most an agent may ask for", P.maxm),
           setRow("Default disk (GB)", "For a new agent", P.disk, "A disk is a thin file: this PC only gives up the space an agent writes. "
             + "A bigger disk needs a VM image built with this version of cilly."),
-          setRow("Max disk (GB)", "The most an agent may ask for", P.maxd))),
+          setRow("Max disk (GB)", "The most an agent may ask for", P.maxd),
+          setRow("Inject limit (GB)", "The most a host folder may hold when you inject it", P.injectMax,
+            "An injected folder is copied into a read-only disk for the VM, so it needs that much free space on this PC while the agent runs."))),
         setCard("Agents on their own", "How long agents keep running, and how far they go, without you.", rows(
           setRow("Stop when idle", "For persistent agents without their own setting", P.idle, "Stop when idle is for persistent agents that don't have their own setting. "
             + "Ephemeral agents, ephemeral agents with memory and research agents start with it off. Change it per agent in its ··· menu."),
@@ -1153,6 +1156,7 @@ VIEWS.settings = {
     c.research.yolo_rounds = P.yoloAll.classList.contains("on") ? null : Math.max(1, Math.min(100, Math.round(+P.yolo.value || 3)));
     c.vm.cpus = +P.cpus.value; c.vm.memory_mb = +P.mem.value; c.vm.max_cpus = +P.maxc.value; c.vm.max_memory_mb = +P.maxm.value;
     c.vm.disk_gb = +P.disk.value; c.vm.max_disk_gb = +P.maxd.value;
+    c.inject.max_bytes = Math.round(+P.injectMax.value * 1e9);
     c.vm.idle_stop_minutes = +P.idle.value;
     c.owner = Object.assign(c.owner || {}, { share_timezone: P.shareTz.classList.contains("on") });
     c.speech = Object.assign(c.speech || {}, { enabled: P.spOn.classList.contains("on"), whisper_url: P.spUrl.value.trim(), max_seconds: +P.spMax.value });

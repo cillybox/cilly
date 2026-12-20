@@ -269,6 +269,20 @@ class ConfigTests(unittest.TestCase):
                 with self.assertRaises(ValueError, msg=f"{key}={bad!r}"):
                     C.validate(cfg)
 
+    def test_the_inject_limit_is_a_number_of_bytes(self):
+        import copy
+        from cilly import config as C
+        self.assertEqual(C.DEFAULT_CONFIG["inject"]["max_bytes"], 4 * 1024**3)
+        for ok in (1, 20 * 1000**3):
+            cfg = copy.deepcopy(C.DEFAULT_CONFIG)
+            cfg["inject"]["max_bytes"] = ok
+            C.validate(cfg)
+        for bad in (0, -1, "4", 2.5, None):
+            cfg = copy.deepcopy(C.DEFAULT_CONFIG)
+            cfg["inject"]["max_bytes"] = bad
+            with self.assertRaises(ValueError, msg=f"max_bytes={bad!r}"):
+                C.validate(cfg)
+
     def test_agent_sudo_is_gone(self):
         cfg = self.cfg()
         cfg["vm"]["agent_sudo"] = False  # left over in saved configs: fine
