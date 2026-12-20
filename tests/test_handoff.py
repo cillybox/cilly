@@ -1023,8 +1023,8 @@ class AgentHandoffTests(unittest.TestCase):
         self.ask(coder, name="secret.json", files=["s.jar"])
         where = "Handoff in ~/outbox/handoff/"
         st = self.status(coder)
-        for line in [f"{where}big.json refused: big.bin is larger than 1000 bytes.",
-                     f"{where}total.json refused: the files are larger than 2.9 KB together.",
+        for line in [f"{where}big.json refused: big.bin is larger than 1 KB.",
+                     f"{where}total.json refused: the files are larger than 3 KB together.",
                      f"{where}secret.json refused: s.jar contains a secret the panel knows.",
                      f"{where}long.json refused: long.md is text larger than 1 MB."]:
             self.assertIn(line, st)
@@ -1110,7 +1110,7 @@ class AgentHandoffTests(unittest.TestCase):
             c["handoff"][k] = bad
             with self.assertRaisesRegex(ValueError, f"handoff.{k} must be"):
                 C.validate(c)
-        self.assertIn("other files (a jar, a zip, an image) up to 64 MB each", self.app.policy_for(self.coder)["claude_md"])
+        self.assertIn("other files (a jar, a zip, an image) up to 67 MB each", self.app.policy_for(self.coder)["claude_md"])
 
 
 def zipped(files: dict, stored: bool = False) -> bytes:

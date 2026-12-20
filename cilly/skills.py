@@ -22,7 +22,7 @@ import threading
 import time
 import zipfile
 
-from .projects import clean_text
+from .projects import clean_text, size_text
 
 NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")  # Claude Code's skill names
 # One folder or file name inside a skill.  A leading - is fine: names never reach a shell here, and the VM
@@ -96,7 +96,7 @@ def _files_from_zip(data: bytes) -> dict:
             raise SkillError(f"A skill can have at most {MAX_ENTRIES} files.")
         total += info.file_size
         if total > MAX_TOTAL:
-            raise SkillError(f"A skill can be at most {MAX_TOTAL >> 20} MiB unpacked.")
+            raise SkillError(f"A skill can be at most {size_text(MAX_TOTAL)} unpacked.")
         try:
             with z.open(info) as f:
                 body = f.read(info.file_size + 1)
@@ -126,7 +126,7 @@ def check(upload_name: str, data: bytes) -> tuple[str, str, dict]:
     if not isinstance(data, bytes) or not data:
         raise SkillError("The file is empty.")
     if len(data) > MAX_UPLOAD:
-        raise SkillError(f"Upload a skill of at most {MAX_UPLOAD >> 20} MiB.")
+        raise SkillError(f"Upload a skill of at most {size_text(MAX_UPLOAD)}.")
     if data[:4] == b"PK\x03\x04":
         files = _files_from_zip(data)
     elif str(upload_name or "").lower().endswith(".md"):

@@ -514,7 +514,7 @@ function backlogOverview(p, owner, all) {
 }
 async function uploadProjectFiles(p, files) {
   for (const f of files) {
-    if (f.size > 25 * 1024 * 1024) { toast(`${f.name} is over 25 MiB`, true); continue; }
+    if (f.size > 25 * 1024 * 1024) { toast(`${f.name} is over ${fmtBytes(25 * 1024 * 1024)}`, true); continue; }
     toast(`Uploading ${f.name}…`);
     try { await api("POST", `/api/projects/${p.id}/files`, { name: f.name, data: await fileToBase64(f) }); }
     catch (e) { toast(`${f.name}: ${e.message}`, true); return; }

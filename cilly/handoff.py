@@ -27,6 +27,8 @@ import shutil
 import time
 from typing import NamedTuple
 
+from .projects import size_text  # noqa: F401 - used here and by the server as H.size_text
+
 MAX_FILES = 200
 MAX_FILE = 1024 * 1024
 _SAFE = re.compile(r"^[A-Za-z0-9._@+=,-][A-Za-z0-9._@+=, -]{0,120}$")
@@ -51,14 +53,6 @@ class Blob(NamedTuple):
     tmp: str
     size: int
     kind: str
-
-
-def size_text(n: int) -> str:
-    """ "64 MB", "1.5 MB", "300 KB", "20 bytes" (1 MB is 1024 KB)."""
-    for unit, size in (("MB", 1 << 20), ("KB", 1 << 10)):
-        if n >= size:
-            return f"{n / size:.1f}".removesuffix(".0") + " " + unit
-    return f"{n} bytes"
 
 
 def kind_of(head: bytes) -> str:

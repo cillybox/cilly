@@ -132,7 +132,7 @@ class TransportTests(unittest.TestCase):
         with mock.patch.object(MO, "_PublicHTTPS", return_value=conn) as cls:
             with self.assertRaises(MO.OAuthError) as e:
                 MO._request("GET", "https://a.example/x")
-        self.assertIn("64 KiB", str(e.exception))
+        self.assertIn("66 KB", str(e.exception))
         self.assertEqual(cls.call_args.kwargs["timeout"], 10)
         conn.getresponse.return_value.read.assert_called_with(64 * 1024 + 1)
         conn.close.assert_called()

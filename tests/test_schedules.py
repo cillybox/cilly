@@ -317,7 +317,7 @@ class SchedulerTests(unittest.TestCase):
         from cilly.vm import VMError
         with mock.patch.object(app.manager, "read_file", side_effect=VMError("larger than 65536 bytes")):
             app.after_task(ca, ca.meta["tasks"][-1]["id"])
-        self.assertIn("Follow-up in ~/outbox/schedule.json refused: the file is larger than 64 KiB.", self.chat_status())
+        self.assertIn("Follow-up in ~/outbox/schedule.json refused: the file is larger than 66 KB.", self.chat_status())
         self.assertNotIn("schedule_proposals", ca.meta)
         self.assertEqual([i for i in app.api_inbox({})["items"] if i["kind"] == "schedule"], [])
 

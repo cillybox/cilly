@@ -26,6 +26,8 @@ import stat
 import tarfile
 from dataclasses import dataclass, field, asdict
 
+from .projects import size_text
+
 # Hard limits so a huge or adversarial folder can't exhaust memory or disk.
 MAX_ENTRIES = 200_000
 MAX_DEPTH = 128
@@ -305,7 +307,7 @@ def _walk(m: Manifest, dfd: int, prefix: str, depth: int, budget: dict, max_byte
         m.file_count += 1
         m.total_bytes += st.st_size
         if m.total_bytes > max_bytes:
-            raise InjectError(f"folder is larger than the configured limit ({max_bytes} bytes)")
+            raise InjectError(f"folder is larger than the configured limit ({size_text(max_bytes)})")
 
 
 def _content_scan(m: Manifest, dfd: int, name: str, rel: str, st: os.stat_result, budget: dict) -> None:

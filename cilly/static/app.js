@@ -109,11 +109,12 @@ function ghLink(url, text) {
   return el("a", { href: url, target: "_blank", rel: "noopener noreferrer" }, text || url);
 }
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
-function fmtBytes(n) {
-  const u = ["B", "KiB", "MiB", "GiB", "TiB"]; let i = 0;
-  n = Number(n) || 0;
-  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
-  return (i ? n.toFixed(1) : n) + " " + u[i];
+function fmtBytes(n) {  // as file managers show it: "985 MB", "1.2 GB" (1 MB is 1000 KB), like size_text in projects.py
+  const u = ["bytes", "KB", "MB", "GB", "TB"]; let i = 0;
+  n = Math.max(0, Math.round(Number(n) || 0));
+  if (n < 1000) return n === 1 ? "1 byte" : `${n} bytes`;
+  while (n >= 1000 && i < u.length - 1) { n /= 1000; i++; }
+  return (n < 10 ? n.toFixed(1).replace(/\.0$/, "") : String(Math.round(n))) + " " + u[i];
 }
 function fmtTime(iso) {  // "2026-10-14T05:12:03Z" -> "05:12" today, "Oct 13 05:12" otherwise (UTC)
   if (!iso) return "";

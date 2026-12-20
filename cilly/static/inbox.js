@@ -422,7 +422,7 @@ function reviewHandoff(it, parts) {
   } }, isPhone() ? "Approve and send" : "Approve");
   return [el("button", { class: "btn", onclick: async () => done(await decideHandoff(it, false)) }, "Dismiss"), approve];
 }
-// A file that isn't text is never shown, only what it is: "zip, 12.4 MiB"
+// A file that isn't text is never shown, only what it is: "zip, 13 MB"
 const blobBody = (f) => el("div", { class: "card-body muted" }, `${f.kind}, ${fmtBytes(f.size)}`);
 // Every field as the agent asked, for you to change before Create. It's persistent, with the project's defaults.
 function reviewNewAgent(it, parts) {

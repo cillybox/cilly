@@ -1747,7 +1747,7 @@ class UiTests(unittest.TestCase):
           console.log(JSON.stringify([composerState("a1").attach.map((f) => f.name), toasts]));
         """)
         self.assertEqual(got[0], ["a.png", "b.png"])
-        self.assertEqual(got[1][0], ["big.xapk is 263.3 MiB. Attached files can be at most 25.0 MiB. For bigger ones, put them in a folder "
+        self.assertEqual(got[1][0], ["big.xapk is 276 MB. Attached files can be at most 26 MB. For bigger ones, put them in a folder "
                                      "and give it to the agent as its Host folder on the Sandbox tab.", True])
         self.assertEqual(got[1][1], ["At most 2 files per message", True])
 
@@ -3537,7 +3537,7 @@ class UiTests(unittest.TestCase):
           attachDialog(a, anchor);
           console.log(JSON.stringify({ sums, desk, sheet: POP.node.className, anchored: POP.anchor === anchor }));
         """)
-        self.assertEqual(got["sums"], ["1 folder, 2 files, 6.6 KiB", "1 folder", "Empty"])
+        self.assertEqual(got["sums"], ["1 folder, 2 files, 6.8 KB", "1 folder", "Empty"])
         self.assertEqual(got["desk"], [True, "modal-back"])  # a dialog on the PC
         self.assertEqual((got["sheet"], got["anchored"]), ("stack tight attach-sheet", True))  # a bottom sheet on a phone
 
@@ -3589,13 +3589,13 @@ class UiTests(unittest.TestCase):
           console.log(JSON.stringify({ rowsWithActs, menu, title, keep, recent, posted, fileTitle, device }));
           process.exit(0);
         """)
-        self.assertEqual(got["rowsWithActs"], ["renders", "report.md2.0 KiB"])  # not the link
+        self.assertEqual(got["rowsWithActs"], ["renders", "report.md2 KB"])  # not the link
         self.assertEqual(got["menu"], ["Export…"])
-        self.assertEqual(got["title"], "Export outbox/renders (2 files, 3.0 KiB)")
+        self.assertEqual(got["title"], "Export outbox/renders (2 files, 3.1 KB)")
         self.assertFalse(got["keep"])  # keeping the whole outbox is for the whole-outbox Export…
         self.assertIn("outbox/renders", got["recent"][0])
         self.assertEqual(got["posted"], ["POST", "/api/agents/a1/export", {"what": "outbox", "dest": "/home/me/out", "path": "renders"}])
-        self.assertEqual(got["fileTitle"], "Export outbox/report.md (2.0 KiB)")
+        self.assertEqual(got["fileTitle"], "Export outbox/report.md (2 KB)")
         self.assertEqual(got["device"], [0, True])
 
     def test_the_project_on_a_phone_is_a_list_of_screens(self):
@@ -3922,7 +3922,7 @@ class UiTests(unittest.TestCase):
           const acts = reviewHandoff(it, parts);
           const page = el("div", {}, ...parts);
           const sel = all(page).find((x) => x.tag === "select");
-          out.push(all(sel).filter((x) => x.tag === "option").map((x) => x.textContent), sel.value, page.textContent.includes("report.md (2.0 KiB)"),
+          out.push(all(sel).filter((x) => x.tag === "option").map((x) => x.textContent), sel.value, page.textContent.includes("report.md (2 KB)"),
             page.textContent.includes("Why"), page.textContent.includes("Asked for."), acts.map((b) => b.textContent));
           sel.value = "a3";
           acts[1].fire("click");
@@ -3953,7 +3953,7 @@ class UiTests(unittest.TestCase):
           await new Promise((r) => setTimeout(r, 10));
           const page = el("div", {}, ...parts).textContent;
           const row = handoffRow(STATE.agents_list[0], { id: "h1", kind: "send", to: "a2", why: "x", files, state: "sent", created: "" }).textContent;
-          console.log(JSON.stringify([page.includes("zip, 12.4 MiB"), page.includes("Plain notes"), row.includes("12.4 MiB")]));
+          console.log(JSON.stringify([page.includes("zip, 13 MB"), page.includes("Plain notes"), row.includes("13 MB")]));
         """)
         self.assertEqual(got, [True, True, True])
 
@@ -4167,7 +4167,7 @@ class UiTests(unittest.TestCase):
           const acts = reviewWorker(it, parts);
           await new Promise((r) => setTimeout(r));
           const page = el("div", {}, ...parts);
-          out.push(["Fuzz the parser.", "The parser needs a fuzz run.", "Lantern", "me/app", "notes.txt (2.0 KiB)", "1. ship it",
+          out.push(["Fuzz the parser.", "The parser needs a fuzz run.", "Lantern", "me/app", "notes.txt (2 KB)", "1. ship it",
             "It waits because 3 workers already running."].map((t) => page.textContent.includes(t)), acts.map((b) => b.textContent));
           acts[1].fire("click");
           await new Promise((r) => setTimeout(r));
@@ -4374,7 +4374,7 @@ class UiTests(unittest.TestCase):
         """)
         self.assertEqual(got[0], ["secrets", "github", "models", "network", "images", "vm", "host", "schedules", "speech", "devices", "notifications",
                                   "appearance", "advanced"])
-        for label in ["secrets/CLAUDE_CODE_OAUTH_TOKEN", "github/Branch names", "network/Never reach", "network/Routes", "vm/Default memory (MiB)",
+        for label in ["secrets/CLAUDE_CODE_OAUTH_TOKEN", "github/Branch names", "network/Never reach", "network/Routes", "vm/Default memory (MiB)", "vm/Inject limit (GB)",
                       "host/Tell agents my time zone", "speech/whisper-server", "appearance/Fonts", "advanced/Full configuration"]:
             self.assertIn(label, got[1])
         self.assertEqual(got[2:], [True, True])  # a row's help text counts, its tip too
@@ -4399,7 +4399,7 @@ class UiTests(unittest.TestCase):
         self.assertEqual(got[0], [["# Network and VMs", "Network"], "network", ["Routes", "Tokens"], True, False])
         self.assertEqual(got[1], [["# Network and VMs", "VM limits"], ["Default memory (MiB)"]])
         self.assertEqual(got[2][0], "vm")
-        self.assertEqual(got[2][1], 8)
+        self.assertEqual(got[2][1], 9)  # the VM limits rows, Inject limit among them
         self.assertEqual(got[3], ["No settings match."])
         self.assertEqual(got[4], ["", 15, True, True, True, "vm"])
 
@@ -4903,7 +4903,7 @@ class UiTests(unittest.TestCase):
           }
           console.log(JSON.stringify(out));
         """)
-        self.assertEqual(got, ["Text, 12 B, 1 line", "Text, 12 B, 3 lines"])
+        self.assertEqual(got, ["Text, 12 bytes, 1 line", "Text, 12 bytes, 3 lines"])
 
     def test_state_icon_marks_follow_the_theme(self):
         got = self.run_js("""

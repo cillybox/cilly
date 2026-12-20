@@ -3255,7 +3255,7 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
             st, res2 = up("big.bin", b"x" * (self.app.cfg()["attachments"]["max_file_bytes"] + 1))
             self.assertEqual(st, 400)
-            self.assertIn("MiB", res2["error"])
+            self.assertIn("MB", res2["error"])
             st, res3 = up("empty", b"")
             self.assertEqual(st, 400)
             # another agent's upload can't be attached here

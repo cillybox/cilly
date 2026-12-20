@@ -22,6 +22,7 @@ import time
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from . import egress_proxy as E
+from .projects import size_text
 
 TIMEOUT = 10
 MAX_BYTES = 64 * 1024
@@ -86,7 +87,7 @@ def _request(method: str, url: str, body: bytes | None = None, ctype: str | None
     finally:
         conn.close()
     if len(data) > MAX_BYTES:
-        raise OAuthError(f"{host} answered with more than 64 KiB")
+        raise OAuthError(f"{host} answered with more than {size_text(MAX_BYTES)}")
     return r.status, r.headers, data
 
 

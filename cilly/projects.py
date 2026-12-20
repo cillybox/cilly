@@ -111,6 +111,16 @@ def _stuck(s) -> dict | None:
             "since": str(s.get("since") or "")[:40], "item": hex8(s.get("item")), "agent": hex8(s.get("agent"))}
 
 
+def size_text(n: int) -> str:
+    """A file size in the units file managers show: "985 MB", "1.2 GB", "20 bytes" (1 MB is 1000 KB)."""
+    n = max(0, int(n))
+    for unit, size in (("TB", 10**12), ("GB", 10**9), ("MB", 10**6), ("KB", 10**3)):
+        if n >= size:
+            v = n / size
+            return (f"{v:.1f}".removesuffix(".0") if v < 10 else f"{round(v)}") + " " + unit
+    return f"{n} byte{'s' if n != 1 else ''}"
+
+
 def note_lines(text: str) -> list[str]:
     """Notes an agent suggested: one per line, list bullets and blank lines dropped."""
     out = []
@@ -347,7 +357,7 @@ class ProjectStore:
     def add_file(self, pid: str, name: str, data: bytes) -> dict:
         name = self.clean_file_name(name)
         if not data or len(data) > MAX_FILE:
-            raise ProjectError(f"Project files must be 1 byte to {MAX_FILE >> 20} MiB.")
+            raise ProjectError(f"Project files must be 1 byte to {size_text(MAX_FILE)}.")
         with self._lock:
             p = self._projects.get(pid)
             if not p:
@@ -356,7 +366,7 @@ class ProjectStore:
             if len(others) >= MAX_FILES:
                 raise ProjectError(f"At most {MAX_FILES} files per project.")
             if sum(f["size"] for f in others) + len(data) > MAX_FILES_TOTAL:
-                raise ProjectError(f"A project's files can be {MAX_FILES_TOTAL >> 20} MiB together.")
+                raise ProjectError(f"A project's files can be {size_text(MAX_FILES_TOTAL)} together.")
             d = self._files_dir(pid)
             os.makedirs(d, mode=0o700, exist_ok=True)
             tmp = os.path.join(d, ".upload-" + secrets.token_hex(4))

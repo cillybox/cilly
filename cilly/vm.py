@@ -38,7 +38,7 @@ from . import host as H
 from . import tlsca
 from .egress_proxy import load_branches
 from .inject import Manifest, build_task_disk
-from .projects import clean_text
+from .projects import clean_text, size_text
 
 PKG_DIR = os.path.dirname(os.path.abspath(__file__))
 GUEST_DIR = os.path.join(PKG_DIR, "guest")  # what goes into the VM: the runner and toolchain helpers
@@ -491,6 +491,11 @@ _CHAT_KINDS = {
     "status": (("text",), (), ()),
     "sub": (("id", "state"), ("desc", "sub", "last", "summary"), ("tools", "tokens", "ms")),  # a subagent or background job
 }
+
+
+def _sizes_in_words(text: str) -> str:
+    """The runner counts in bytes ("more than 67108864 bytes"); the chat shows "more than 67.1 MB"."""
+    return re.sub(r"\b(\d{4,}) bytes\b", lambda m: size_text(int(m.group(1))), text)
 
 
 def deliverable(task: dict, live: dict) -> bool:
@@ -1699,7 +1704,7 @@ class Manager:
         elif typ == "export_end":
             self._export_end(a, msg)
         elif typ == "export_failed":
-            self._export_fail(a, str(msg.get("id", "")), "the VM said: " + str(msg.get("error", ""))[:300])
+            self._export_fail(a, str(msg.get("id", "")), "the VM said: " + _sizes_in_words(str(msg.get("error", ""))[:300]))
         elif typ in ("files_list", "file_chunk", "file_end", "file_failed"):
             self._fileop_msg(a, typ, msg)
         elif typ == "live":  # the running task's Claude Code takes messages while it works

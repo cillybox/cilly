@@ -40,7 +40,7 @@ class FormatTests(unittest.TestCase):
         many = [{"header": "H", "question": "Q?", "options": [{"label": "a"}, {"label": "b"}]}] * 5
         cases = [
             ("../up.json", doc(), "file name"), ("x.txt", doc(), "file name"), (".hidden.json", doc(), "file name"),
-            ("a.json", "x" * (AK.FILE_MAX + 1), "larger than 16 KiB"), ("a.json", "{not json", "valid JSON"),
+            ("a.json", "x" * (AK.FILE_MAX + 1), "larger than 16 KB"), ("a.json", "{not json", "valid JSON"),
             ("a.json", json.dumps({"questions": []}), '"version": 1'), ("a.json", doc().replace('"version": 1', '"version": 2'), '"version": 1'),
             ("a.json", json.dumps({"version": 1, "questions": []}), "1 to 4 questions"),
             ("a.json", json.dumps({"version": 1, "questions": many}), "1 to 4 questions"),
@@ -291,7 +291,7 @@ class RoundTripTests(unittest.TestCase):
         note = told["instructions"].split("\n\n", 1)
         self.assertEqual(note[0], "go on")
         self.assertTrue(note[1].startswith("A note from cilly. The user never saw your questions, because these files were refused:\n"
-                                           "- ~/ask/big.json: the file is larger than 16 KiB\n- the file name must be"), note[1])
+                                           "- ~/ask/big.json: the file is larger than 16 KB\n- the file name must be"), note[1])
         self.assertEqual(note[1].count("\n- "), 5)
         self.assertEqual({r["told"] for r in recs}, {told["id"]})
         self.assertFalse(any("tell" in r for r in recs))

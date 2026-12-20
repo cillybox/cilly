@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 import re
 
-from .projects import clean_text
+from .projects import clean_text, size_text
 
 FILE_MAX = 16 * 1024   # bytes per file
 FILES_MAX = 4          # files per task (more are refused)
@@ -51,7 +51,7 @@ def _load(name, text) -> dict:
     if not isinstance(name, str) or not NAME.fullmatch(name):
         raise AskError("the file name must be letters, digits, dots, dashes or underscores, ending in .json")
     if not isinstance(text, str) or len(text.encode("utf-8", "surrogatepass")) > FILE_MAX:
-        raise AskError(f"the file is larger than {FILE_MAX // 1024} KiB")
+        raise AskError(f"the file is larger than {size_text(FILE_MAX)}")
     try:
         doc = json.loads(text)
     except ValueError:

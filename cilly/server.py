@@ -2297,7 +2297,7 @@ class App:
         except (binascii.Error, ValueError):
             raise ApiError("bad file data") from None
         if not data or len(data) > lim["max_file_bytes"]:
-            raise ApiError(f"files must be 1 byte to {lim['max_file_bytes'] // 1024**2} MiB")
+            raise ApiError(f"files must be 1 byte to {H.size_text(lim['max_file_bytes'])}")
         now = time.time()
         with self._uploads_lock:
             for uid, u in list(self.uploads.items()):
@@ -3410,7 +3410,7 @@ class App:
             return False
         try:
             if too_big:
-                raise H.HandoffError(f"the file is larger than {self.OUTBOX_TEXT_MAX // 1024} KiB")
+                raise H.HandoffError(f"the file is larger than {H.size_text(self.OUTBOX_TEXT_MAX)}")
             if self._handoff_waiting(ag) >= self.MAX_WAITING_HANDOFFS:
                 raise H.HandoffError(f"{self._handoff_waiting(ag)} handoffs already wait for the user")
             req = self.manager.redact_obj(ag, H.parse_request(text))
@@ -4068,7 +4068,7 @@ class App:
             waiting = ag.meta.get("schedule_proposals", [])
             try:
                 if too_big:
-                    raise SC.ScheduleError(f"the file is larger than {self.OUTBOX_TEXT_MAX // 1024} KiB")
+                    raise SC.ScheduleError(f"the file is larger than {H.size_text(self.OUTBOX_TEXT_MAX)}")
                 if len(waiting) >= self.MAX_OPEN_PROPOSALS:
                     raise SC.ScheduleError(f"{len(waiting)} follow-ups already wait for the user")
                 p = SC.proposal(text, time.time())
@@ -4092,7 +4092,7 @@ class App:
             return
         try:
             if too_big:
-                raise ApiError(f"the file is larger than {self.OUTBOX_TEXT_MAX // 1024} KiB")
+                raise ApiError(f"the file is larger than {H.size_text(self.OUTBOX_TEXT_MAX)}")
             waiting = [r for r in ag.meta.get("new_agents", []) if r["state"] == "waiting"]
             if len(waiting) >= MAX_WAITING_NEW_AGENTS:
                 raise ApiError(f"{len(waiting)} new agents already wait for the user")
@@ -4207,7 +4207,7 @@ class App:
         p = self._project_of(ag)
         try:
             if too_big:
-                raise ApiError(f"the file is larger than {self.OUTBOX_TEXT_MAX // 1024} KiB")
+                raise ApiError(f"the file is larger than {H.size_text(self.OUTBOX_TEXT_MAX)}")
             if not p:
                 raise ApiError("only an agent in a project can start worker agents")
             waiting = [r for r in ag.meta.get("workers", []) if r["state"] == "waiting"]
