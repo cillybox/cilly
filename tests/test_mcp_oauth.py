@@ -157,6 +157,30 @@ class RegistrationTests(unittest.TestCase):
         self.assertIn("client ID", str(e.exception))
         self.assertIn(REDIRECT, str(e.exception))
 
+    def test_a_provider_that_takes_a_client_metadata_document_gets_cillys(self):
+        meta = {k: v for k, v in AS_META.items() if k != "registration_endpoint"}
+        meta = MO.parse_server_metadata(dict(meta, client_id_metadata_document_supported=True), meta["issuer"])
+        self.assertTrue(meta["client_id_metadata_document_supported"])
+        self.assertEqual(MO.register(meta, REDIRECT), {"client_id": MO.CLIENT_METADATA_URL})
+        self.assertNotIn("client_id_metadata_document_supported", MO.parse_server_metadata(dict(meta, client_id_metadata_document_supported="yes"), meta["issuer"]))
+        # registration comes first where a provider offers both
+        fake, p = provider({("POST", AS_META["registration_endpoint"]): (201, {"client_id": "abc123"}, {})})
+        self.addCleanup(p.stop)
+        self.assertEqual(MO.register(dict(AS_META, client_id_metadata_document_supported=True), REDIRECT), {"client_id": "abc123"})
+
+    def test_the_document_in_the_repository_is_the_one_the_client_id_names(self):
+        import json, os
+        with open(os.path.join(os.path.dirname(__file__), "..", "docs", "oauth-client.json"), encoding="utf-8") as f:
+            doc = json.load(f)
+        self.assertEqual(doc["client_id"], MO.CLIENT_METADATA_URL)
+        self.assertEqual(MO.CLIENT_METADATA_URL, "https://cillybox.github.io/cilly/oauth-client.json")
+        self.assertEqual((doc["client_name"], doc["token_endpoint_auth_method"], doc["response_types"]), ("cilly", "none", ["code"]))
+        # portless first, the RFC 8252 7.3 form for a native app (Claude Code's document does the same); the
+        # standard port too, for a provider that compares ports
+        self.assertEqual(doc["redirect_uris"], ["http://127.0.0.1/oauth/callback", "http://127.0.0.1:8765/oauth/callback"])
+        self.assertEqual(doc["application_type"], "native")
+        self.assertEqual(doc["grant_types"], ["authorization_code", "refresh_token"])
+
     def test_a_refused_registration(self):
         fake, p = provider({("POST", AS_META["registration_endpoint"]): (400, {"error": "invalid_redirect_uri", "client_id": "x"}, {})})
         self.addCleanup(p.stop)

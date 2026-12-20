@@ -1,0 +1,18 @@
+{
+ "client_id": "https://cillybox.github.io/cilly/oauth-client.json",
+ "client_name": "cilly",
+ "client_uri": "https://github.com/cillybox/cilly",
+ "redirect_uris": [
+  "http://127.0.0.1/oauth/callback",
+  "http://127.0.0.1:8765/oauth/callback"
+ ],
+ "grant_types": [
+  "authorization_code",
+  "refresh_token"
+ ],
+ "response_types": [
+  "code"
+ ],
+ "application_type": "native",
+ "token_endpoint_auth_method": "none"
+}

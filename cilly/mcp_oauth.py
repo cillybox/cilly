@@ -174,6 +174,8 @@ def parse_server_metadata(obj: dict, issuer: str) -> dict:
     if obj.get("registration_endpoint") is not None:
         check_url(obj["registration_endpoint"])
         out["registration_endpoint"] = obj["registration_endpoint"]
+    if obj.get("client_id_metadata_document_supported") is True:
+        out["client_id_metadata_document_supported"] = True
     methods = obj.get("code_challenge_methods_supported")
     if methods is not None and (not isinstance(methods, list) or "S256" not in methods):
         raise OAuthError("the provider doesn't support PKCE with S256")
@@ -203,14 +205,22 @@ def discover(server_url: str) -> dict:
     raise OAuthError(f"no sign-in found for {check_url(server_url)[0]} ({last})")
 
 
+# cilly's client metadata document (draft-ietf-oauth-client-id-metadata-document), docs/oauth-client.json on the
+# project's GitHub Pages site: a provider that registers no clients reads it instead, as it does Claude Code's.
+CLIENT_METADATA_URL = "https://cillybox.github.io/cilly/oauth-client.json"
+
+
 def registration_body(redirect_uri: str) -> dict:
     return {"redirect_uris": [redirect_uri], "client_name": "cilly", "token_endpoint_auth_method": "none",
             "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"]}
 
 
 def register(meta: dict, redirect_uri: str) -> dict:
-    """A client of our own, with dynamic client registration (RFC 7591)."""
+    """A client of our own: dynamic client registration (RFC 7591) where the provider offers it, else cilly's
+    client metadata document, whose address is the client ID."""
     if not meta.get("registration_endpoint"):
+        if meta.get("client_id_metadata_document_supported"):
+            return {"client_id": CLIENT_METADATA_URL}
         raise OAuthError("the provider needs a client ID. Register cilly there with the redirect address "
                          f"{redirect_uri}, and give the server its client ID")
     status, obj = fetch_json("POST", meta["registration_endpoint"], doc=registration_body(redirect_uri))
