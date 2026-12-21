@@ -173,7 +173,7 @@ class RegistrationTests(unittest.TestCase):
         with open(os.path.join(os.path.dirname(__file__), "..", "docs", "oauth-client.json"), encoding="utf-8") as f:
             doc = json.load(f)
         self.assertEqual(doc["client_id"], MO.CLIENT_METADATA_URL)
-        self.assertEqual(MO.CLIENT_METADATA_URL, "https://cillybox.github.io/cilly/oauth-client.json")
+        self.assertEqual(MO.CLIENT_METADATA_URL, "https://cilly.sh/oauth-client.json")
         self.assertEqual((doc["client_name"], doc["token_endpoint_auth_method"], doc["response_types"]), ("cilly", "none", ["code"]))
         # portless first, the RFC 8252 7.3 form for a native app (Claude Code's document does the same); the
         # standard port too, for a provider that compares ports

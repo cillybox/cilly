@@ -206,9 +206,9 @@ def discover(server_url: str) -> dict:
     raise OAuthError(f"no sign-in found for {check_url(server_url)[0]} ({last})")
 
 
-# cilly's client metadata document (draft-ietf-oauth-client-id-metadata-document), docs/oauth-client.json on the
-# project's GitHub Pages site: a provider that registers no clients reads it instead, as it does Claude Code's.
-CLIENT_METADATA_URL = "https://cillybox.github.io/cilly/oauth-client.json"
+# cilly's client metadata document (draft-ietf-oauth-client-id-metadata-document), a copy of docs/oauth-client.json
+# served at the project's site: a provider that registers no clients reads it instead, as it does Claude Code's.
+CLIENT_METADATA_URL = "https://cilly.sh/oauth-client.json"
 
 
 def registration_body(redirect_uri: str) -> dict:

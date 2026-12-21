@@ -1,5 +1,5 @@
 {
- "client_id": "https://cillybox.github.io/cilly/oauth-client.json",
+ "client_id": "https://cilly.sh/oauth-client.json",
  "client_name": "cilly",
  "client_uri": "https://github.com/cillybox/cilly",
  "redirect_uris": [
