@@ -2135,7 +2135,7 @@ class UiTests(unittest.TestCase):
           console.log(JSON.stringify(out));
         """)
         self.assertEqual(got, [
-            ["jump", "asks", "running-strip", "queued-cards", "fr-row", "composer", "caption"],  # ask, subagents, queued, a fresh agent's row, then the box
+            ["jump", "asks", "running-strip", "probe", "queued-cards", "fr-row", "composer", "caption"],  # ask, subagents, how it goes, queued, a fresh agent's row, then the box
             [["Continue conversation ▾", "chip"], ["Default model · Default effort ▾", "chip model-chip"], ["New branch", "chip"]],  # nothing teal by default
             ["", True, "Message coder…"],
             ["New conversation ▾", "chip on"], ["Earlier conversation ▾", "chip on"],
@@ -2487,6 +2487,104 @@ class UiTests(unittest.TestCase):
             ["first", "msg t2", "kept start"],
             [["Sent into a task", "Sent into task t1 while it ran", ""],
              ["Sent into a task", "Sent into task t1 while it ran", "Sent into task t1 while it ran. Claude Code refused it."]]])
+
+    PROBE = r"""
+      a.tasks = [{ id: "t1", state: "running", instructions: "go", created: at(1925), started: at(1920), tokens: { in: 150000, out: 30000 }, checkins: 2 }];
+      a.summary = "Fixing the login timeout, tests next";
+      CHAT.a1 = { last: 7, events: [
+        { seq: 1, task: "t1", k: "text", text: "I'll start with the tests.", ts: at(1900) },
+        { seq: 2, task: "t1", k: "tool", id: "ag1", tool: "Agent", verb: "Delegated", target: "Find the callers", sub: "Explore", ts: at(125) },
+        { seq: 3, task: "t1", k: "sub", id: "ag1", state: "running", desc: "Find the callers", sub: "Explore", summary: "Reading auth.py", ts: at(60) },
+        { seq: 4, task: "t1", k: "tool", id: "c1", tool: "Grep", verb: "Searched", target: "login", parent: "ag1", ts: at(30) },
+        { seq: 5, task: "t1", k: "text", text: "The timeout is set\n\nin two places. " + "x".repeat(400), ts: at(50) },
+        { seq: 6, task: "t1", k: "tool", id: "b1", tool: "Bash", verb: "Ran", target: "./gradlew test", bg: true, ts: at(40) },
+        { seq: 7, task: "t1", k: "text", text: "a subagent's words", parent: "ag1", ts: at(5) }] };
+      const walk = (n, f, out = []) => { if (n instanceof Node) { if (f(n)) out.push(n); n.kids.forEach((k) => walk(k, f, out)); } return out; };
+      const button = (root, label) => walk(root, (n) => n.tag === "button" && n.textContent === label)[0];
+      const chips = () => AV.c.chips.kids.filter((k) => k.tag).map((k) => k.textContent);
+      const card = () => AV.c.probe.hidden ? null : AV.c.probe.kids[0].kids.filter((k) => k.tag).map((k) => k.textContent);
+    """
+
+    def test_hows_it_going_shows_only_while_a_task_runs(self):
+        got = self.run_js(self.COMPOSER + self.PROBE + r"""
+          const out = [];
+          redraw(); out.push(chips().includes("How's it going?"));
+          a.state = "ready"; a.tasks[0].state = "done"; redraw(); out.push(chips().includes("How's it going?"));
+          const menu = (busy) => { a.state = busy ? "busy" : "ready"; a.tasks[0].state = busy ? "running" : "done"; window.matchMedia = (q) => ({ matches: q === PHONE_QUERY });
+            const items = walk(agentMenu(a), (n) => n.className.startsWith("menu-item")).map((n) => n.textContent);
+            window.matchMedia = () => ({ matches: false }); return items.some((t) => t.startsWith("How's it going?")); };
+          out.push(menu(true), menu(false));
+          console.log(JSON.stringify(out));
+        """)
+        self.assertEqual(got, [True, False, True, False])
+
+    def test_hows_it_going_tells_what_the_panel_knows(self):
+        got = self.run_js(self.COMPOSER + self.PROBE + r"""
+          const calls = []; api = async (m, path) => { calls.push(path); return {}; };
+          const out = [];
+          redraw(); out.push(card());
+          button(AV.c.chips, "How's it going?").fire("click");
+          out.push(card(), AV.c.chips.kids.find((k) => k.textContent === "How's it going?").className);
+          delete a.summary; a.tasks[0].checkins = 1; delete a.tasks[0].tokens;
+          CHAT.a1.events = CHAT.a1.events.filter((e) => e.k === "text" && !e.parent); redraw();  // a poll: it updates itself
+          out.push(card(), calls);
+          console.log(JSON.stringify(out));
+        """)
+        self.assertEqual(got[0], None)
+        self.assertEqual(got[1][:4], [
+            "How's it going?Refresh×",
+            "Fixing the login timeout, tests next",
+            "Working for 32 min 0 s · 180k tokens · 2 check-ins",
+            "Find the callersReading auth.py2 min 5 s./gradlew testrunning40 s"])
+        self.assertEqual(got[1][4], "Last tool: Ran ./gradlew test, 40 s ago")
+        words = got[1][5]
+        self.assertTrue(words.startswith("The timeout is set in two places. xxx"), words)  # Claude's own words, on one line
+        self.assertTrue(words.endswith("… Show in chat"), words)
+        self.assertEqual(len(words), 300 + len(" Show in chat"))
+        self.assertEqual(got[1][6:], ["Ask Claude"])
+        self.assertEqual(got[2], "chip on")
+        self.assertEqual(got[3][1:4], ["No status line yet", "Working for 32 min 0 s · 1 check-in", "Nothing in the background"])
+        self.assertEqual(got[3][4:], [got[1][5], "Ask Claude"])  # no tool call yet: no line for it
+        self.assertEqual(got[4], [])  # all from what the panel has, Claude isn't asked
+
+    def test_hows_it_going_refreshes_asks_and_closes(self):
+        got = self.run_js(self.COMPOSER + self.PROBE + r"""
+          Node.prototype.dispatchEvent = function (e) { this.fire(e.type); };
+          const calls = []; api = async (m, path) => { calls.push(path); return {}; };
+          openProbe(a);
+          const out = [], n = AV.c.probe.redraws;
+          updateComposer(a); out.push(AV.c.probe.redraws - n);  // a poll with nothing new: left alone
+          button(AV.c.probe, "Refresh").fire("click"); out.push(AV.c.probe.redraws - n);
+          composerState("a1").draft = "";
+          button(AV.c.probe, "Ask Claude").fire("click");
+          out.push(AV.c.ta.value, calls, card() !== null);
+          button(AV.c.probe, "×").fire("click"); out.push(card(), PROBE.id);
+          openProbe(a); a.state = "ready"; a.tasks[0].state = "done"; redraw(); out.push(card());  // the task ended
+          console.log(JSON.stringify(out));
+        """)
+        self.assertEqual(got, [0, 1, "How's it going? Say in one short message where you are and what's left.", [], True, None, None, None])
+
+    def test_a_queued_message_says_when_the_run_is_finishing(self):
+        """Claude's turn was over, then `background` went away without a message going in: the run is
+        ending, so the queued message can't go in and runs after it."""
+        got = self.run_js(self.COMPOSER + r"""
+          a.tasks = [{ id: "t1", state: "running", instructions: "first", created: at(60), started: at(60), live: true, background: 1 },
+            { id: "t2", state: "queued", instructions: "then this", created: at(5) }, { id: "t3", state: "queued", instructions: "and this", created: at(4) }];
+          a.queue = ["t2", "t3"]; a.deliver = ["t2", "t3"];
+          const lines = () => AV.c.queued.kids.filter((k) => k.tag).map((k) => k.kids[0].kids.filter((x) => x.tag && x.className.startsWith("when")).map((x) => x.textContent));
+          const out = [];
+          updateComposer(a); out.push(lines());
+          delete a.tasks[0].background; updateComposer(a); out.push(lines());  // a poll, no forced redraw
+          // a message went in instead: a new turn, not the end of the run
+          a.tasks[0].background = 1; updateComposer(a);
+          a.tasks.push({ id: "t4", state: "delivered", into: "t1", instructions: "x", created: at(3) }); delete a.tasks[0].background;
+          updateComposer(a); out.push(lines());
+          console.log(JSON.stringify(out));
+        """)
+        self.assertEqual(got, [
+            [["Going in now. Background work keeps running."], ["Queued. It runs after the one above."]],
+            [["Queued. It runs after the current task.", "The current task is finishing up. Your message runs next."], ["Queued. It runs after the one above."]],
+            [["Queued. It runs after the current task."], ["Queued. It runs after the one above."]]])
 
     def test_the_subagent_strip_opens_to_what_each_is_doing(self):
         """Older runners send no parent ids: still a flat list, one row per job."""

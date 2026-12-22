@@ -535,6 +535,17 @@ details.adv > summary::-webkit-details-marker { display: none; }
 @media (hover: hover) { .q-act.danger:hover { color: var(--err-text); } }
 .queued-card .btn.small { padding: 5px 12px; font-size: round(calc(13px * var(--text-scale)), var(--text-step)); background: var(--surface-2); flex: none; }
 @media (hover: hover) { .queued-card .btn.small:hover { background: var(--line-strong); } }
+.probe { max-width: 780px; margin: 0 auto 8px; }
+.probe-card { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px 10px 14px; border-radius: 14px; background: var(--surface-soft); border: 1px solid var(--line-strong); min-width: 0; color: var(--fg-2); font-size: round(calc(14px * var(--text-scale)), var(--text-step)); }
+.probe-head { display: flex; align-items: center; gap: 10px; }
+.probe-title { font-weight: 600; color: var(--fg); }
+.probe-status { color: var(--fg); }
+.probe-jobs { display: flex; flex-direction: column; gap: 2px; }
+.probe-job { display: flex; gap: 10px; min-width: 0; }
+.probe-name { flex: 0 1 auto; max-width: 45%; }
+.probe-words { color: var(--fg-3); overflow-wrap: anywhere; }
+.probe-foot { display: flex; justify-content: flex-end; }
+.probe-foot .btn.small { padding: 5px 12px; font-size: round(calc(13px * var(--text-scale)), var(--text-step)); background: var(--surface-2); }
 .tool-line.clickable { cursor: pointer; border-radius: 6px; margin: 0 -6px; padding: 1px 6px; }
 @media (hover: hover) { .tool-line.clickable:hover { background: var(--surface); } }
 .tool-wrap { display: flex; flex-direction: column; gap: 6px; }

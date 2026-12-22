@@ -853,6 +853,7 @@ function agentMenu(a) {
     box.append(item("Model", modelLabel(a), true, () => openModelMenu(AV.head, a)));
     if (!isResearch(a) && a.repo) box.append(el("div", { class: "menu-item" }, el("span", { class: "grow" }, "New branch", el("span", { class: "sub" }, "for the next message")),
       sw(c.newBranch, (on, b) => { c.newBranch = on; setSw(b, on); SIGS.composer = null; updateComposer(agentById(a.id) || a); })));
+    if (canProbe(a)) box.append(item("How's it going?", "What it's doing now", true, () => openProbe(a)));
     box.append(el("div", { class: "sep" }));
   }
   box.append(item("Stop this task", a.state === "busy" ? "The agent stays on" : "Nothing is running", a.state === "busy", () => interruptTask(a)));
@@ -1106,7 +1107,7 @@ const queuedMessages = (a) => a.tasks.filter((t) => t.state === "queued" && !t.a
   .sort((x, y) => (a.queue || []).indexOf(x.id) - (a.queue || []).indexOf(y.id));
 function renderQueued(a) {
   const list = queuedMessages(a), max = isPhone() ? 1 : 2, shown = list.slice(0, max);
-  if (!changed("queued", [a.id, a.state, list.length, shown.map((t) => [t.id, t.instructions, (t.attachments || []).length, goesIn(a, t), SENDING_NOW.has(t.id)]), isPhone()])) return;
+  if (!changed("queued", [a.id, a.state, turnOver(a), finishing(a), list.length, shown.map((t) => [t.id, t.instructions, (t.attachments || []).length, goesIn(a, t), SENDING_NOW.has(t.id)]), isPhone()])) return;
   AV.c.queued.hidden = !list.length;
   AV.c.queued.replaceChildren(...shown.map((t, i) => queuedCard(a, t, i)),
     list.length > max ? el("button", { class: "link", onclick: () => switchTab("tasks") }, `${list.length - max} more queued`) : "");
@@ -1117,6 +1118,7 @@ function queuedCard(a, t, i) {
   const n = (t.attachments || []).length;
   return el("div", { class: "queued-card" },
     el("div", { class: "grow" }, el("div", { class: "when" }, when),
+      !i && finishing(a) ? el("div", { class: "when muted" }, "The current task is finishing up. Your message runs next.") : "",
       el("div", { class: "row nowrap" }, el("span", { class: "ellipsis", title: t.instructions.slice(0, 600) }, t.instructions.replace(/\s+/g, " ")),
         n ? el("span", { class: "muted nowrap" }, `${n} file${n === 1 ? "" : "s"}`) : "")),
     el("button", { class: "q-act", onclick: () => takeBack(a, t, true) }, "Edit"),
@@ -1124,6 +1126,63 @@ function queuedCard(a, t, i) {
     el("button", { class: "btn small", title: sendNowTip(a, t), disabled: SENDING_NOW.has(t.id),
       onclick: (e) => sendNow(agentById(a.id) || a, t, e.currentTarget) }, SENDING_NOW.has(t.id) ? "Sending…" : "Send now"),
     onTouch() || isPhone() ? el("div", { class: "muted small q-tip" }, sendNowTip(a, t)) : "");
+}
+// The run is ending: Claude's turn was over, and `background` went away without a message going in
+const TURN_OVER_AT = {};  // running task id -> messages delivered into it when its turn was last over
+function finishing(a) {
+  const run = a.state === "busy" && a.tasks.find((t) => t.state === "running");
+  if (!run) return false;
+  const into = a.tasks.filter((t) => t.into === run.id).length;
+  if (run.background) { TURN_OVER_AT[run.id] = into; return false; }
+  return TURN_OVER_AT[run.id] === into;
+}
+// How's it going: what the panel already knows about the running task, without asking Claude
+const PROBE = { id: null };  // the agent whose card is open, one at a time
+const canProbe = (a) => a.state === "busy" && a.tasks.some((t) => t.state === "running");
+const PROBE_ASK = "How's it going? Say in one short message where you are and what's left.";
+const secsSince = (iso) => Math.max(0, Math.round((Date.now() - new Date(iso)) / 1000));
+function openProbe(a, open = true) {
+  PROBE.id = open ? a.id : null;
+  if (open && UI.tab !== "chat") switchTab("chat");
+  SIGS.probe = null; SIGS.composer = null;
+  updateComposer(agentById(a.id) || a);
+}
+function probeData(a) {
+  const t = a.tasks.find((x) => x.state === "running");
+  const evs = (t && chatEventsByTask(a)[t.id] || []).filter((e) => !e.parent);
+  return { t, jobs: runningJobs(a), tool: evs.findLast((e) => e.k === "tool"), words: evs.findLast((e) => e.k === "text") };
+}
+function probeWorking(t) {  // "Working for 32 min 5 s · 180k tokens · 2 check-ins"
+  return [`Working for ${fmtSecs(secsSince(t.started || t.created))}`, t.tokens ? `${fmtTokens(t.tokens.in + t.tokens.out)} tokens` : "",
+    t.checkins ? `${t.checkins} check-in${t.checkins === 1 ? "" : "s"}` : ""].filter(Boolean).join(" · ");
+}
+function renderProbe(a) {
+  const open = PROBE.id === a.id && canProbe(a);
+  const { t, jobs, tool, words } = open ? probeData(a) : {};
+  if (!changed("probe", [a.id, open, a.summary, t?.id, t?.tokens, t?.checkins, (jobs || []).map((s) => [s.id, s.progress, s.last, s.now, s.since]),
+    tool?.seq, words?.seq])) return;
+  AV.c.probe.hidden = !open;
+  if (AV.c.probe.hidden) { AV.c.probe.replaceChildren(); return; }
+  const show = () => {
+    if (UI.tab !== "chat") switchTab("chat");
+    AV.chat.querySelector(`[data-ck="${CSS.escape("e" + words.seq)}"]`)?.scrollIntoView({ block: "center", behavior: SMOOTH });
+  };
+  AV.c.probe.replaceChildren(el("div", { class: "probe-card" },
+    el("div", { class: "probe-head" }, el("span", { class: "grow probe-title" }, "How's it going?"),
+      el("button", { class: "link", type: "button", onclick: () => { SIGS.probe = null; renderProbe(agentById(a.id) || a); } }, "Refresh"),
+      el("button", { class: "icon-btn", type: "button", title: "Close", "aria-label": "Close", onclick: () => openProbe(a, false) }, "×")),
+    el("div", { class: a.summary ? "probe-status" : "probe-status muted" }, a.summary || "No status line yet"),
+    el("div", { class: "muted" }, probeWorking(t)),
+    jobs.length ? el("div", { class: "probe-jobs" }, jobs.map((s) => el("div", { class: "probe-job" },
+      el("span", { class: "ellipsis probe-name", title: s.desc }, s.desc),
+      el("span", { class: "grow ellipsis dim" }, s.isAgent ? subActivity(s) : s.now || "running"),
+      el("span", { class: "mono dim nowrap" }, fmtSecs(secsSince(s.since))))))
+      : el("div", { class: "muted" }, "Nothing in the background"),
+    tool ? el("div", { class: "ellipsis" }, `Last tool: ${tool.verb} ${tool.target}, ${fmtSecs(secsSince(tool.ts))} ago`) : "",
+    words ? el("div", { class: "probe-words" }, el("span", {}, cut(words.text.replace(/\s+/g, " ").trim(), 300)), " ",
+      el("button", { class: "link", type: "button", onclick: show }, "Show in chat")) : "",
+    el("div", { class: "probe-foot" }, el("button", { class: "btn small", type: "button", title: "Puts a question into the message box. It isn't sent.",
+      onclick: () => prefill(a, PROBE_ASK) }, "Ask Claude"))));
 }
 async function takeBack(a, t, intoBox) {
   try { await api("POST", `/api/agents/${a.id}/tasks/${t.id}/cancel`, {}); }
@@ -1747,14 +1806,14 @@ function composer(a) {
   const voiceChanged = () => { if (AV?.c?.ta !== ta) return; SIGS.composer = null; updateComposer(agentById(a.id)); };
   AV.c = { ta, box, attachRow: el("div", { class: "attach-row" }), chips: el("div", { class: "chips" }), send: el("span"),
            mic: micButton(ta, voiceChanged, "agent:" + a.id), resumeRow: el("div", { class: "resume-row" }), asks: el("div", { class: "asks" }),
-           running: el("div", { class: "running-strip" }), queued: el("div", { class: "queued-cards", hidden: true }), firstRow: el("div", { class: "fr-row", hidden: true }),
+           running: el("div", { class: "running-strip" }), probe: el("div", { class: "probe", hidden: true }), queued: el("div", { class: "queued-cards", hidden: true }), firstRow: el("div", { class: "fr-row", hidden: true }),
            jump: el("button", { class: "jump", hidden: true, "aria-label": "Jump to the latest message", onclick: jumpDown }, "↓") };
   // two groups, so the buttons stay together on the right however many chips there are
   box.append(AV.c.resumeRow, AV.c.attachRow, ta, el("div", { class: "bottom" }, AV.c.chips, el("div", { class: "acts" },
     el("button", { class: "round", title: "Attach files (read-only in the VM)", "aria-label": "Attach files", onclick: () => files.click() }, "+"), files,
     AV.c.mic, AV.c.send)));
   setTimeout(grow);
-  return [AV.c.jump, AV.c.asks, AV.c.running, AV.c.queued, AV.c.firstRow, box, AV.c.caption = el("div", { class: "caption", hidden: true })];
+  return [AV.c.jump, AV.c.asks, AV.c.running, AV.c.probe, AV.c.queued, AV.c.firstRow, box, AV.c.caption = el("div", { class: "caption", hidden: true })];
 }
 // What this agent is waiting on you for (blocked sites, research questions), right above
 // the message box. Same rules as the inbox: Allow means this agent only, and a long
@@ -1851,6 +1910,7 @@ function updateComposer(a) {
   if (!AV?.c || !a) return;
   renderAsks(a);
   renderRunning(a);
+  renderProbe(a);
   renderQueued(a);
   const c = composerState(a.id), stopped = isStopped(a), recording = recordingInto(AV.c.ta);
   const talking = VOICE.area === AV.c.ta;  // recording, or still turning it into text: a message is coming
@@ -1859,7 +1919,7 @@ function updateComposer(a) {
   const fresh = a.mode === "ephemeral" && stopped;
   const first = !a.tasks.length;  // a fresh agent: where it works and with what, in one row
   AV.c.ta.placeholder = recording ? "Listening…" : composerHint(a);
-  if (changed("composer", [a.id, a.state, a.mode, a.auto_stop, c.attach.map((f) => f.name + f.size), c.cont, c.resume, c.newBranch, canBranch, (a.mcp || []).length, !!c.draft.trim(), AV.sending, AV.interrupting, STATE.speech, a.model, a.effort, isPhone(), recording, talking,
+  if (changed("composer", [a.id, a.state, canProbe(a), PROBE.id === a.id, a.mode, a.auto_stop, c.attach.map((f) => f.name + f.size), c.cont, c.resume, c.newBranch, canBranch, (a.mcp || []).length, !!c.draft.trim(), AV.sending, AV.interrupting, STATE.speech, a.model, a.effort, isPhone(), recording, talking,
     first && [a.project, projectName(a.project), a.profile]])) {
     const from = c.resume && a.tasks.find((t) => t.id === c.resume);
     if (c.resume && !from) c.resume = null;
@@ -1882,6 +1942,7 @@ function updateComposer(a) {
     const mcp = Object.keys(STATE.mcp_servers || {}).length ? mcpChip : "";
     const branchChip = canBranch ? chip("New branch", c.newBranch, () => { c.newBranch = !c.newBranch; SIGS.composer = null; updateComposer(a); }) : "";
     const prIn = canBranch && c.newBranch ? pr : "";
+    const probe = canProbe(a) ? chip("How's it going?", PROBE.id === a.id, () => openProbe(a, PROBE.id !== a.id), "What it's doing now, from what the panel knows") : "";
     const row = first ? [projectChip(a), branchChip, modelChip, sandboxRowChip(a), mcp] : [];
     AV.c.firstRow.replaceChildren(...(isPhone() ? row : []));  // a phone's box is too narrow: the row sits above it and scrolls sideways
     AV.c.firstRow.hidden = !(first && isPhone());
@@ -1892,7 +1953,7 @@ function updateComposer(a) {
         : (convChip = chip([c.resume ? "Earlier conversation" : c.cont ? (isPhone() ? "Continue" : "Continue conversation") : "New conversation", " ", foldMark(true)],
           !c.cont || !!c.resume, () => openPop(convChip, convPop(a), { width: 400, above: true, align: "left" }), "Which conversation your next message goes into")),
       isPhone() ? "" : modelChip,  // on a phone, Model and New branch are in ···
-      mcp, isPhone() ? "" : branchChip, prIn);
+      mcp, isPhone() ? "" : branchChip, probe, prIn);
     const has = !!c.draft.trim() || c.attach.length > 0;  // a file alone is a message too
     // Claude's turn is over and only background work runs: a plain message goes straight in, like a normal send
     const run = a.tasks.find((t) => t.state === "running");
