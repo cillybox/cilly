@@ -2139,7 +2139,7 @@ class UiTests(unittest.TestCase):
             [["Continue conversation ▾", "chip"], ["Default model · Default effort ▾", "chip model-chip"], ["New branch", "chip"]],  # nothing teal by default
             ["", True, "Message coder…"],
             ["New conversation ▾", "chip on"], ["Earlier conversation ▾", "chip on"],
-            ["Opus 5.5 · Extra ▾", "chip model-chip on"], ["claude-opus-5-5 · Default effort ▾", "chip model-chip on"],
+            ["Opus · Extra ▾", "chip model-chip on"], ["claude-opus-5-5 · Default effort ▾", "chip model-chip on"],
             ["Qwen-27B-GGUF:Q8_0 · Medium ▾", "chip model-chip on",
              "Model and effort for the next message: hf.co/huihui-ai/Qwen-27B-GGUF:Q8_0 · vast · Medium"],
             ["Files are copied in read-only at /attachments.", False, "Message coder…"],
@@ -2313,8 +2313,8 @@ class UiTests(unittest.TestCase):
           console.log(JSON.stringify(out));
         """)
         self.assertEqual(got, [
-            [["Default model", False, "1", ""], ["Opus 5.5", False, "2", ""], ["Fable 5.2", False, "3", ""],
-             ["Sonnet 5.5", True, "✓", ""], ["Haiku 5.5", False, "5", ""], ["hf.co/org/Qwen-27B:Q8_0", False, "6", ""]],
+            [["Default model", False, "1", ""], ["Opus", False, "2", ""], ["Fable", False, "3", ""],
+             ["Sonnet", True, "✓", ""], ["Haiku", False, "5", ""], ["hf.co/org/Qwen-27B:Q8_0", False, "6", ""]],
             ["Your models"], 1,
             False, False, False, 1,  # typing in a field, with a modifier, or past the last model: left alone
             True, True,
@@ -2357,8 +2357,8 @@ class UiTests(unittest.TestCase):
           console.log(JSON.stringify([rows(node).slice(0, 4).map((r) => r[0]), walk(node, (k) => k.textContent === "More models…" && k.tag === "button").length,
             walk(select, (k) => k.tag === "option").map((o) => o.textContent)]));
         """)
-        self.assertEqual(got, [["Default model", "Opus 5.5", "Haiku 5.5", "claude-sonnet-5-5"], 0,
-                               ["Default", "Opus 5.5", "Haiku 5.5", "claude-sonnet-5-5"]])
+        self.assertEqual(got, [["Default model", "Opus", "Haiku", "claude-sonnet-5-5"], 0,
+                               ["Default", "Opus", "Haiku", "claude-sonnet-5-5"]])
 
     def test_the_model_menu_takes_number_keys_only_while_open(self):
         got = self.run_js(self.COMPOSER + self.MODEL_MENU + r"""

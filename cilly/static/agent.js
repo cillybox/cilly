@@ -1978,9 +1978,9 @@ function fileToBase64(f) {
 function fileBody(f) {
   return /\.(md|markdown)$/i.test(f.path) ? el("div", { class: "card-body" }, renderMarkdown(f.content)) : el("pre", { class: "block flat" }, f.content);
 }
-// the aliases follow Claude Code's newest of each, so the versions here need updating when it moves on
-const MODELS = [["", "Default", "What your plan gets"], ["opus", "Opus 5.5", "Most capable"], ["fable", "Fable 5.2", "If your plan includes it"],
-  ["sonnet", "Sonnet 5.5", "Fast and capable"], ["haiku", "Haiku 5.5", "Fastest"]];
+// an alias is Claude Code's newest of that family, whatever its version; a full model id pins one
+const MODELS = [["", "Default", "What your plan gets"], ["opus", "Opus", "Most capable, the newest"], ["fable", "Fable", "If your plan includes it"],
+  ["sonnet", "Sonnet", "Fast and capable"], ["haiku", "Haiku", "Fastest"]];
 const EFFORTS = [["", "Default"], ["low", "Low"], ["medium", "Medium"], ["high", "High"], ["xhigh", "Extra"], ["max", "Max"]];
 // Claude's models that the policy's availableModels lets agents use: all of them when it has none
 function claudeModels() {
